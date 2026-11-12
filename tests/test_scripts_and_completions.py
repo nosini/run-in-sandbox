@@ -1249,7 +1249,7 @@ class CompletionTests(ScriptTestCase):
                           "--nwjs-version", "--pgmmv", "--renpy", "--godot", "--kiri", "--dotnet", "--with-proton",
                           "--net", "--allow-lan", "--lan", "--mac-vendor", "--hosts",
                           "--add-host", "--hosts-writable", "--ro", "--ro-folder", "--require",
-                          "--name", "--env", "--mangohud", "--hdr", "--discord", "--discord-app-id", "--list", "--stop",
+                          "--name", "--env", "--mangohud", "--hdr", "--virtual-gpu", "--discord", "--discord-app-id", "--list", "--stop",
                           "--stop-all", "--reset-install", "--remove-prefix", "--delete", "--print-name",
                           "--list-proton", "--list-nwjs", "--check", "--help"])
 

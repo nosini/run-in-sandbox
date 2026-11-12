@@ -292,7 +292,7 @@ _sandbox_game()
     if [[ $cur == -* ]]; then
         _sandbox_game_matches --wayland --wayland-x11 --x11-backend --x11-exe --gamescope --host-x11 --headless \
             --proton --mod-loaders --steam --hide-tray --gamescope-frames --mkxp --nwjs-version --pgmmv --renpy --godot --kiri --dotnet --with-proton --net --allow-lan \
-            --lan --mac-vendor --hosts --add-host --hosts-writable --ro --ro-folder --require --name --env --mangohud --hdr --discord --discord-app-id --list --stop \
+            --lan --mac-vendor --hosts --add-host --hosts-writable --ro --ro-folder --require --name --env --mangohud --hdr --virtual-gpu --discord --discord-app-id --list --stop \
             --stop-all --reset-install --remove-prefix --delete --print-name --list-proton --list-nwjs --check --help
         return
     fi
