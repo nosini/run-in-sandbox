@@ -82,7 +82,7 @@ What goes where:
 | File | Installed to |
 |---|---|
 | `sandbox-manager`, `sandbox-game`, `sandbox-attach` | `~/.local/bin/` |
-| `sandbox-seccomp`, `sandbox-landlock`, `sandbox-game-lib` and `nwjs-casefold.js` (mode 644) | `~/.local/lib/sandbox-game/` |
+| `sandbox-seccomp`, `sandbox-landlock`, `sandbox-game-lib`, `nwjs-casefold.js` and `sandbox-evb-unpack` (mode 644) | `~/.local/lib/sandbox-game/` |
 | `sandbox-game-dialog`, `sandbox-game-icon` | `~/.local/lib/sandbox-game/` |
 | `sandbox-manager-lib.py` | `~/.local/lib/sandbox-game/` |
 | `eu.nosini.SandboxManager.desktop` | `~/.local/share/applications/` |
@@ -94,7 +94,8 @@ The helpers are nothing to run by hand, so they stay off `PATH`, in the place
 for a program's private files. `sandbox-game-lib` holds the parts the launcher,
 the preferences dialog and `sandbox-game` must agree on; it is kept out of the
 scripts directory, where Nautilus would list it as a menu entry of its own.
-`nwjs-casefold.js` goes into RPG Maker MV/MZ games (see below).
+`nwjs-casefold.js` goes into RPG Maker MV/MZ games, and `sandbox-evb-unpack`
+unpacks the ones that come packed into their `.exe` (see below).
 Each of them is looked for beside the script using it first, so a checkout
 runs as it is, then there, then on `PATH`. An earlier install kept them in
 `~/.local/bin/`; `install.sh` clears those copies out.
@@ -329,6 +330,28 @@ build from [nwjs.io](https://nwjs.io/) and unpacking it into
 RPG Maker ships `package.json` with an empty `"name"`, which NW.js refuses to
 start with. The launcher fills it in with the game's folder name; the edited
 copy is a captured write in `overlay/rw/`, and a name that is already set is left alone.
+
+Some MV/MZ games come as a single `Game.exe`: NW.js for Windows with the
+game's files packed inside by [Enigma Virtual Box](https://enigmaprotector.com/en/aboutvb.html).
+The launcher recognises such an `.exe` (its `.enigma1` section and a packed
+`package.json` or `index.html`) and runs the game with the Linux NW.js instead
+of Proton, as long as the folder has no Linux build or other NW.js app first.
+Before NW.js starts, `sandbox-evb-unpack` takes the packed files out, inside
+the game's sandbox, into `/game`: they become captured writes in
+`overlay/rw/`, and the install stays as it came. That happens on the first
+start and again only when the `.exe` changes. **Reset install** removes the
+unpacked files along with the rest of `overlay/rw/`, so the next start
+unpacks them again. Save files are kept, as for any game.
+
+Only what Enigma Virtual Box puts in the `.exe`'s own folder is unpacked.
+Files it maps to Windows folders such as `%Application Data%` are left out, and
+so are the Windows NW.js runtime's files beside the `.exe` (`*.exe`, `*.dll`,
+`*.pak`, `locales/`, `swiftshader/`), which the Linux NW.js replaces. Names
+that would leave the game folder, and links in place of a folder, stop the
+unpacking with an error in the log. The format follows
+[evbunpack](https://github.com/mos9527/evbunpack) (Apache-2.0); files packed
+with compression take longer to unpack than stored ones. **Launch with**
+Proton in the preferences runs the `.exe` itself instead, as before.
 
 RPG Maker games are made on Windows, where file names ignore case, and plenty
 ask for `img/pictures/B.png` when the file is `b.png`. Wine lets that pass;

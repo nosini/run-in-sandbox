@@ -4,7 +4,8 @@
 # sudo ./install.sh --uninstall-systemd-backend
 # sudo ./install.sh --selinux | --uninstall-selinux
 #   Install sandbox-game and sandbox-attach into ~/.local/bin, their helpers
-#   (sandbox-seccomp, sandbox-landlock, sandbox-game-lib, nwjs-casefold.js) into
+#   (sandbox-seccomp, sandbox-landlock, sandbox-game-lib, nwjs-casefold.js,
+#   sandbox-evb-unpack) into
 #   ~/.local/lib/sandbox-game, and the Nautilus scripts, for the current user.
 #   No root needed; nothing outside ~/.local is touched.
 #   The separate --systemd-backend mode installs administrator services and
@@ -56,6 +57,7 @@ each() {
     "$@" 644 sandbox-manager-lib.py   "$HELPERS"
     "$@" 755 sandbox-game-icon        "$HELPERS"
     "$@" 644 nwjs-casefold.js         "$HELPERS"
+    "$@" 644 sandbox-evb-unpack       "$HELPERS"
     "$@" 755 "Sandbox game"             "$SCRIPTS"
     "$@" 755 "Sandbox game preferences" "$SCRIPTS"
     "$@" 755 "Stop sandboxed game"      "$SCRIPTS"

@@ -114,6 +114,18 @@ NAME_ARGS=()
 NAME="$("$SANDBOX" --print-name "${NAME_ARGS[@]}" "$GAMEDIR" 2>/dev/null)" \
     || die "Cannot derive a sandbox name for:"$'\n'"$GAMEDIR"
 
+# An NW.js game packed into its .exe by Enigma Virtual Box is one too, once
+# sandbox-evb-unpack has taken it out in the sandbox. game_engine weighs that
+# against a Linux build and the rest, as the preferences and the manager do.
+EVB_EXE=""
+if [ -z "$APPDIR" ] && [ "$(cfg_get launch_with auto)" != proton ]; then
+    game_engine "$SEL"
+    if [ "$R_ENGINE" = nwjs ]; then
+        if [ -d "$SEL" ]; then EVB_EXE="$(evb_nwapp "$GAMEDIR")"; else EVB_EXE="${SEL##*/}"; fi
+        APPDIR="$GAMEDIR"
+    fi
+fi
+
 if [ "$(cfg_get launch_with auto)" = proton ]; then
     # A saved override skips NW.js and the native replacement players, even
     # when a data folder or Linux launcher was selected.
@@ -138,6 +150,16 @@ elif [ -n "$APPDIR" ]; then
     ALLOW_MANGOHUD=0
     GAMEDIR="$R_GAMEDIR"
     if [ "$(basename "$APPDIR")" = www ]; then APP_IN="/game/www"; else APP_IN="/game"; fi
+    if [ -n "$EVB_EXE" ]; then
+        # Its files are unpacked into /game, where the game's own writes go: a
+        # captured write in overlay/rw/, so the install stays as it came. Once
+        # per version of the .exe; "Reset install" makes it unpack again.
+        EVB_UNPACK="$(dirname "$LIB")/sandbox-evb-unpack"
+        [ -f "$EVB_UNPACK" ] \
+            || die "$EVB_EXE holds an RPG Maker MV/MZ game packed by Enigma Virtual Box, and sandbox-evb-unpack, which unpacks it, is not installed beside sandbox-game-lib. Run install.sh again."
+        RO+=( --ro "$EVB_UNPACK" /sandbox-evb-unpack )
+        APP_IN=""     # /game or /game/www, whichever the unpacked files make the app
+    fi
     NWJS_CHOICE="${NWJS_CLI:-$(cfg_get nwjs auto)}"
     if [ -n "${NWJS_DIR:-}" ]; then
         NW_DIR="$NWJS_DIR"
@@ -171,7 +193,7 @@ elif [ -n "$APPDIR" ]; then
             break
         done
     fi
-    RO=( --ro "$NW_DIR" /nwjs --ro "$NW_DIR/nw" "$NW_EXEC" )
+    RO+=( --ro "$NW_DIR" /nwjs --ro "$NW_DIR/nw" "$NW_EXEC" )
     # Windows ignores case in file names, and so do the games made on it:
     # asking for img/pictures/B.png when the file is b.png leaves an invisible
     # character or a "Failed to load" on Linux. nwjs-casefold.js, run ahead of
@@ -222,9 +244,10 @@ if changed:
         json.dump(pkg, f, indent=2, ensure_ascii=False)
     os.replace(path + ".tmp", path)
 EOF
-    # Inside the sandbox: fix up package.json, link the rest of the runtime in
-    # beside nw, then exec it against the app. $1=name $2=app-path $3=the fix
-    # above $4=the executable's path in /tmp/nwrun $5=ozone platform, then any
+    # Inside the sandbox: unpack a packed game, fix up package.json, link the
+    # rest of the runtime in beside nw, then exec it against the app. $1=name
+    # $2=app-path, empty for a packed game $3=the fix above $4=the executable's
+    # path in /tmp/nwrun $5=the packed .exe, if any $6=ozone platform, then any
     # further NW.js options, appended below once the display preferences are
     # known.
     # Chromium tells the sound server it is "Chromium", like every Chromium
@@ -240,14 +263,22 @@ EOF
         set -e
         export PULSE_PROP_OVERRIDE="application.name=$1"
         casefold=; [ ! -f /nwjs-casefold.js ] || casefold=1
-        [ ! -f "$2/package.json" ] || python3 -I -c "$3" "$2/package.json" "$1" "$casefold" || true
+        name=$1 app=$2 fix=$3 exe=$4 packed=$5 ozone=$6; shift 6
+        if [ -n "$packed" ]; then
+            python3 -I /sandbox-evb-unpack "/game/$packed" /game
+            # As resolve_selection would have found it unpacked.
+            for app in /game /game/www ""; do
+                [ -n "$app" ] || { echo "sandbox-game: $packed holds no NW.js app" >&2; exit 1; }
+                [ ! -e "$app/package.json" ] && [ ! -e "$app/index.html" ] || break
+            done
+        fi
+        [ ! -f "$app/package.json" ] || python3 -I -c "$fix" "$app/package.json" "$name" "$casefold" || true
         d=/tmp/nwrun
         for f in /nwjs/*; do
             b=${f##*/}; [ "$b" = nw ] || ln -sf "$f" "$d/$b"
         done
-        name=$1 app=$2 exe=$4 ozone=$5; shift 5
         exec "$exe" "$app" --ozone-platform="$ozone" --no-sandbox "$@"
-    ' _ "$NW_NAME" "$APP_IN" "$NW_FIX_PKG" "$NW_EXEC" )
+    ' _ "$NW_NAME" "$APP_IN" "$NW_FIX_PKG" "$NW_EXEC" "$EVB_EXE" )
 else
     # ----- native, else PGMMV/RGSS, else Windows (.exe) via Proton ------------
     # A .sh launcher always wins: Ren'Py and Unity ship both a .sh and a .exe
@@ -353,7 +384,11 @@ BOUNDARY="$LAUNCH_DIR/boundary"
 RUN=( env "SANDBOX_WARNING_BOUNDARY=$BOUNDARY" "$SANDBOX" )
 [ "$ALLOW_MANGOHUD" = 1 ] || RUN=( env -u MANGOHUD "SANDBOX_WARNING_BOUNDARY=$BOUNDARY" "$SANDBOX" )
 
-msg "Launching ${BASE}…"
+if [ -n "$EVB_EXE" ] && [ ! -e "$CAP/overlay/rw/.evb-unpacked" ]; then
+    msg "Unpacking ${BASE} before its first start; a large game can take a few minutes…"
+else
+    msg "Launching ${BASE}…"
+fi
 "${RUN[@]}" "${FLAG[@]}" "${RO[@]}" "$GAMEDIR" "${CMD[@]}" >"$NEWLOG" 2>&1 &
 GAME=$!
 while kill -0 "$GAME" 2>/dev/null; do

@@ -429,6 +429,41 @@ has_windows_exe() {
     [ -n "$(find "$(find_root "$1")" -maxdepth 5 -type f -iname '*.exe' -print -quit 2>/dev/null || true)" ]
 }
 
+# An RPG Maker MV/MZ game packed into its .exe by Enigma Virtual Box: NW.js for
+# Windows with the game's files inside, which sandbox-evb-unpack takes out in
+# the sandbox for the Linux NW.js to run. Told by byte searches alone, since
+# the .exe is the game's: the section table near the start names .enigma1,
+# and the file table after EVB's magic lists package.json, as UTF-16. grep -c
+# reads to the end, where -q would leave its writer a SIGPIPE under pipefail.
+is_evb_nwapp() {                               # $1 = .exe
+    local at count
+    [ -f "$1" ] || return 1
+    count="$(head -c 4096 -- "$1" 2>/dev/null | LC_ALL=C grep -acF .enigma1 || true)"
+    [ "${count:-0}" != 0 ] || return 1
+    at="$(LC_ALL=C grep -m1 -aboP 'EVB(?=\x00)' -- "$1" 2>/dev/null || true)"
+    at="${at%%:*}"
+    [[ "$at" =~ ^[0-9]+$ ]] || return 1
+    # The table comes first in every version since 2018; older ones list each
+    # file's data after its entry, so look well past the start of it.
+    count="$(dd if="$1" bs=1M iflag=skip_bytes,count_bytes skip="$at" count=64M status=none 2>/dev/null \
+        | LC_ALL=C grep -acP '(?i)p\x00a\x00c\x00k\x00a\x00g\x00e\x00\.\x00j\x00s\x00o\x00n\x00\x00\x00|i\x00n\x00d\x00e\x00x\x00\.\x00h\x00t\x00m\x00l\x00\x00\x00' \
+        || true)"
+    [ "${count:-0}" != 0 ]
+}
+
+# The packed NW.js game's .exe at the top of a game folder, by name, if any:
+# it unpacks into the folder it runs from, so only one there will do.
+evb_nwapp() {                                  # $1 = game dir -> stdout
+    local exe
+    while IFS= read -r -d '' exe; do
+        if is_evb_nwapp "$exe"; then
+            printf '%s\n' "${exe##*/}"
+            return 0
+        fi
+    done < <(find "$(find_root "$1")" -maxdepth 1 -type f -iname '*.exe' -print0 2>/dev/null | sort -z || true)
+    return 1
+}
+
 # RPG Maker XP / VX / VX Ace, i.e. the RGSS engines mkxp-z reimplements. Game.ini
 # names the runtime it wants; the data files and encrypted archives catch dumps
 # that arrived without one. MV/MZ never match -- those are the NW.js case.
@@ -440,8 +475,8 @@ is_rgss() {
 }
 
 # What "Sandbox game" will run a selection with, in the order it goes by: an
-# NW.js app, a .sh launcher, a PGMMV or RGSS game, a Linux program, a Windows
-# .exe under Proton. For the preferences, which offer only what that engine can do.
+# NW.js app, a .sh launcher, a PGMMV or RGSS game, a Linux program, an NW.js
+# app packed into its .exe, a Windows .exe under Proton. For the preferences, which offer only what that engine can do.
 # Sets R_ENGINE to nwjs, native, pgmmv, mkxp, proton, or empty when nothing is found.
 # shellcheck disable=SC2034  # an output, read by whoever sourced this
 game_engine() {                                # $1 = selection, $2 = optional launch_with override
@@ -463,13 +498,16 @@ game_engine() {                                # $1 = selection, $2 = optional l
             R_ENGINE=mkxp
         elif [ -n "$(native_binaries "$R_GAMEDIR")" ]; then
             R_ENGINE=native
+        elif evb_nwapp "$R_GAMEDIR" >/dev/null; then
+            R_ENGINE=nwjs
         elif has_windows_exe "$R_GAMEDIR"; then
             R_ENGINE=proton
         fi
     else
         case "${1,,}" in
             *.exe) if is_pgmmv "$R_GAMEDIR"; then R_ENGINE=pgmmv
-                   elif is_rgss "$R_GAMEDIR"; then R_ENGINE=mkxp; else R_ENGINE=proton; fi ;;
+                   elif is_rgss "$R_GAMEDIR"; then R_ENGINE=mkxp
+                   elif is_evb_nwapp "$1"; then R_ENGINE=nwjs; else R_ENGINE=proton; fi ;;
             *.json) if is_pgmmv "$R_GAMEDIR"; then R_ENGINE=pgmmv; else R_ENGINE=native; fi ;;
             *)     R_ENGINE=native ;;
         esac

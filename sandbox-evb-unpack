@@ -1,0 +1,491 @@
+#!/usr/bin/env -S python3 -I
+"""Unpack the files an Enigma Virtual Box program carries inside its .exe.
+
+Many RPG Maker MV/MZ games ship as one Game.exe: NW.js for Windows with the
+game's files packed in by Enigma Virtual Box (EVB). Unpacked, the game is an
+ordinary NW.js app that the Linux NW.js can run, with no Wine at all.
+
+    sandbox-evb-unpack [--list] EXE DEST
+
+writes what EXE carries in its "%DEFAULT FOLDER%" -- the folder EXE runs
+from -- into DEST, then records EXE's size and time in DEST/.evb-unpacked, so
+that the next run with an unchanged EXE does nothing. Run inside the game's
+sandbox: the .exe is the game's, untrusted, and DEST is its /game, whose
+writes land in the capture's overlay/rw/ and never in the install.
+
+Folders EVB maps elsewhere (%System Folder%, %Application Data% ...) are not
+unpacked, nor are the Windows NW.js runtime's own files beside the .exe: the
+Linux NW.js replaces them. Exits 3 when EXE is not an EVB package, 1 on any
+other failure.
+
+The format follows evbunpack (https://github.com/mos9527/evbunpack,
+Apache-2.0): a file table of nodes, then the files, each stored as is or as
+aPLib-compressed chunks.
+"""
+import json
+import mmap
+import os
+import stat
+import struct
+import sys
+
+MAGIC = b"EVB\x00"
+NOT_EVB = 3
+
+FILE, FOLDER, MAIN = 2, 3, 0
+DEFAULT_FOLDER = "%DEFAULT FOLDER%"
+MARKER = ".evb-unpacked"
+# What follows a file's name: sizes, times and padding, laid out per version.
+TABLE_FILE = "<2sI4s8s8s8s15sI"
+LEGACY_FILE = "<2sI4s8s8s8s7sI4s"
+
+MAX_NODES = 1_000_000
+MAX_NAME = 1024                      # characters; Windows allows 255 per name
+MAX_DEPTH = 64
+MAX_TOTAL = 64 * 1024 ** 3           # unpacked bytes, all files together
+COPY = 1024 * 1024
+
+# Windows NW.js's own files beside Game.exe. Only at the top: a game's data
+# never sits there under these names, and the Linux runtime brings its own.
+RUNTIME_SUFFIXES = (".exe", ".dll", ".pak")
+RUNTIME_FOLDERS = ("locales", "swiftshader")
+
+
+class NotEVB(Exception):
+    """The file has no Enigma Virtual Box file table."""
+
+
+class Corrupt(Exception):
+    """The file table or a file's data is not what EVB writes."""
+
+
+# ---- aPLib -----------------------------------------------------------------
+
+def _gamma(src, pos, tag, bits):
+    """An Elias-gamma number from the bit stream: (value, pos, tag, bits)."""
+    value = 1
+    while True:
+        if not bits:
+            tag = src[pos]
+            pos += 1
+            bits = 8
+        bits -= 1
+        tag <<= 1
+        value = (value << 1) | ((tag >> 8) & 1)
+        tag &= 0xFF
+        if not bits:
+            tag = src[pos]
+            pos += 1
+            bits = 8
+        bits -= 1
+        tag <<= 1
+        more = tag & 0x100
+        tag &= 0xFF
+        if not more:
+            return value, pos, tag, bits
+        if value > 0xFFFFFFFF:
+            raise Corrupt("aPLib length out of range")
+
+
+def aplib_depack(src, limit):
+    """Decompress one raw aPLib block, refusing to make more than LIMIT bytes.
+
+    The bit reads are written out in the loop: a call per bit would make this
+    several times slower, and a large game can hold hundreds of megabytes."""
+    out = bytearray()
+    if not src:
+        return out
+    append = out.append
+    append(src[0])
+    pos, tag, bits = 1, 0, 0
+    last = 0          # the offset of the last match, for a repeated one
+    after_match = False
+    try:
+        while True:
+            if not bits:
+                tag = src[pos]
+                pos += 1
+                bits = 8
+            bits -= 1
+            tag <<= 1
+            if not tag & 0x100:                     # 0: a literal byte
+                tag &= 0xFF
+                append(src[pos])
+                pos += 1
+                after_match = False
+                continue
+            tag &= 0xFF
+            if not bits:
+                tag = src[pos]
+                pos += 1
+                bits = 8
+            bits -= 1
+            tag <<= 1
+            if not tag & 0x100:                     # 10: a longer match
+                tag &= 0xFF
+                offset, pos, tag, bits = _gamma(src, pos, tag, bits)
+                if not after_match and offset == 2:
+                    offset = last
+                    length, pos, tag, bits = _gamma(src, pos, tag, bits)
+                else:
+                    offset = ((offset - (2 if after_match else 3)) << 8) + src[pos]
+                    pos += 1
+                    length, pos, tag, bits = _gamma(src, pos, tag, bits)
+                    length += (offset >= 32000) + (offset >= 1280) + 2 * (offset < 128)
+                    last = offset
+                after_match = True
+            else:
+                tag &= 0xFF
+                if not bits:
+                    tag = src[pos]
+                    pos += 1
+                    bits = 8
+                bits -= 1
+                tag <<= 1
+                if not tag & 0x100:                 # 110: a short match, or the end
+                    tag &= 0xFF
+                    offset = src[pos]
+                    pos += 1
+                    if not offset:
+                        break
+                    length = 2 + (offset & 1)
+                    offset >>= 1
+                    last = offset
+                    after_match = True
+                else:                               # 111: one byte from close by
+                    tag &= 0xFF
+                    offset = 0
+                    for _ in range(4):
+                        if not bits:
+                            tag = src[pos]
+                            pos += 1
+                            bits = 8
+                        bits -= 1
+                        tag <<= 1
+                        offset = (offset << 1) | ((tag >> 8) & 1)
+                        tag &= 0xFF
+                    after_match = False
+                    if not offset:
+                        append(0)
+                        continue
+                    length = 1
+            size = len(out)
+            if offset <= 0 or offset > size:
+                raise Corrupt("aPLib match before the start")
+            if size + length > limit:
+                raise Corrupt("aPLib data larger than recorded")
+            start = size - offset
+            if offset >= length:
+                out += out[start:start + length]
+            else:
+                for index in range(start, start + length):
+                    append(out[index])
+    except IndexError:
+        raise Corrupt("aPLib data ends early") from None
+    # Literals each take a byte of the input, so only matches could make
+    # much more than that; this catches the rest.
+    if len(out) > limit:
+        raise Corrupt("aPLib data larger than recorded")
+    return out
+
+
+# ---- the file table ----------------------------------------------------------
+
+class Table:
+    """The nodes of an EVB file table, read from the mapped .exe."""
+
+    def __init__(self, data, start):
+        self.data = data
+        self.pos = start
+
+    def take(self, count):
+        if count < 0 or self.pos + count > len(self.data):
+            raise Corrupt("file table ends early")
+        chunk = self.data[self.pos:self.pos + count]
+        self.pos += count
+        return chunk
+
+    def unpack(self, fmt):
+        return struct.unpack(fmt, self.take(struct.calcsize(fmt)))
+
+    def name(self):
+        end = self.pos
+        while True:
+            if end + 2 > len(self.data):
+                raise Corrupt("file table ends early")
+            if self.data[end] == 0 and self.data[end + 1] == 0:
+                break
+            end += 2
+            if end - self.pos > 2 * MAX_NAME:
+                raise Corrupt("name too long")
+        raw = self.take(end - self.pos)
+        self.pos += 2
+        try:
+            return raw.decode("utf-16-le")
+        except UnicodeDecodeError:
+            raise Corrupt("name is not UTF-16") from None
+
+
+def table_nodes(data, start):
+    """(name, type, count, offset, original size, stored size) for each node,
+    in the order the table lists them, as EVB has written them since about
+    2018. Read only as far as asked: the folders' counts say where it ends."""
+    table = Table(data, start)
+    if table.take(64)[:4] != MAGIC:
+        raise NotEVB()
+    size, _, count = table.unpack("<I8sI")
+    offset = table.pos + size - 12          # the files come right after the table
+    table.pos -= 1
+    yield "", MAIN, count, 0, 0, 0
+    for _ in range(MAX_NODES):
+        _, _, count = table.unpack("<I8sI")
+        name = table.name()
+        kind, = table.unpack("<B")
+        if kind == FILE:
+            _, original, _, _, _, _, _, stored = table.unpack(TABLE_FILE)
+            yield name, kind, 0, offset, original, stored
+            offset += stored
+        elif kind == FOLDER:
+            table.take(25)
+            yield name, kind, count, 0, 0, 0
+        else:
+            raise Corrupt("unknown entry in the file table")
+    raise Corrupt("too many entries in the file table")
+
+
+def legacy_nodes(data, start):
+    """The same, as older EVB wrote it: each file's data right after its node."""
+    table = Table(data, start)
+    if table.take(64)[:4] != MAGIC:
+        raise NotEVB()
+    for _ in range(MAX_NODES):
+        origin = table.pos
+        size, _, count = table.unpack("<I8sI")
+        name = table.name()
+        kind, = table.unpack("<B")
+        if kind == FILE:
+            table.pos = origin + size + 4 - struct.calcsize(LEGACY_FILE)
+            if table.pos < origin:
+                raise Corrupt("file entry too short")
+            _, original, _, _, _, _, _, stored, _ = table.unpack(LEGACY_FILE)
+            yield name, kind, 0, table.pos, original, stored
+            table.pos += stored
+        elif kind in (FOLDER, MAIN):
+            yield name, kind, count, 0, 0, 0
+            table.pos = origin + size + 4
+        else:
+            raise Corrupt("unknown entry in the file table")
+    raise Corrupt("too many entries in the file table")
+
+
+def valid_name(name):
+    return bool(name) and name not in (".", "..") and len(name) <= 255 \
+        and not any(char in name for char in "/\\:\0")
+
+
+def tree(nodes, size):
+    """The table as nested (name, children) folders and (name, node) files,
+    checked whole before anything is written."""
+    nodes = iter(nodes)
+    total = 0
+
+    def node():
+        return next(nodes)
+
+    def build(count, depth):
+        nonlocal total
+        if depth > MAX_DEPTH:
+            raise Corrupt("folders nested too deep")
+        children = []
+        for _ in range(count):
+            entry = node()
+            name, kind, inner, offset, original, stored = entry
+            if kind == FOLDER:
+                children.append((name, build(inner, depth + 1)))
+            elif kind == FILE:
+                if offset < 0 or stored < 0 or offset + stored > size:
+                    raise Corrupt(f"{name}: data lies outside the file")
+                total += original
+                if total > MAX_TOTAL:
+                    raise Corrupt("more data than any game needs")
+                children.append((name, entry))
+            else:
+                raise Corrupt("unexpected node in the file table")
+        return children
+
+    main = node()
+    if main[1] != MAIN:
+        raise Corrupt("file table has no root")
+    return build(main[2], 0)
+
+
+def read_tree(data):
+    start = data.find(MAGIC)
+    if start < 0:
+        raise NotEVB()
+    failure = None
+    for reader in (table_nodes, legacy_nodes):
+        try:
+            return tree(reader(data, start), len(data))
+        except Corrupt as error:
+            failure = failure or error
+    raise failure
+
+
+# ---- writing -------------------------------------------------------------------
+
+def file_data(data, node, write):
+    """Hand node's contents to WRITE, decompressing them if stored compressed."""
+    name, _, _, offset, original, stored = node
+    if original == stored:
+        for start in range(offset, offset + stored, COPY):
+            write(data[start:min(start + COPY, offset + stored)])
+        return
+    if stored < 8:
+        raise Corrupt(f"{name}: compressed data too short")
+    table_size, = struct.unpack_from("<I", data, offset)
+    if table_size < 8 or table_size > stored or (table_size - 8) % 4:
+        raise Corrupt(f"{name}: chunk table out of range")
+    entries = struct.unpack_from(f"<{(table_size - 8) // 4}I", data, offset + 8)
+    position, end = offset + table_size, offset + stored
+    written = 0
+    # Each chunk is described by its compressed size, its size unpacked and
+    # padding; the last one by its compressed size alone.
+    for chunk in entries[::3]:
+        if chunk > end - position:
+            raise Corrupt(f"{name}: chunk out of range")
+        block = aplib_depack(data[position:position + chunk], original - written)
+        position += chunk
+        written += len(block)
+        write(block)
+    if written != original or position != end:
+        raise Corrupt(f"{name}: unpacked size does not match")
+
+
+def open_folder(parent, name):
+    try:
+        os.mkdir(name, 0o755, dir_fd=parent)
+    except FileExistsError:
+        pass
+    # Never through a link: the game may have left one where a folder goes.
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+
+
+def write_file(parent, name, data, node):
+    temporary = f".evb-{os.getpid()}.tmp"
+    try:
+        os.unlink(temporary, dir_fd=parent)
+    except FileNotFoundError:
+        pass
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 0o644, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb", closefd=False) as output:
+            file_data(data, node, output.write)
+        # Replaced, not written through: a link in its place is what goes.
+        os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+    except BaseException:
+        os.unlink(temporary, dir_fd=parent)
+        raise
+    finally:
+        os.close(fd)
+
+
+def runtime_file(name, is_folder):
+    lower = name.casefold()
+    return lower in RUNTIME_FOLDERS if is_folder else lower.endswith(RUNTIME_SUFFIXES)
+
+
+def extract(data, children, folder, path="", top=True):
+    for name, child in children:
+        is_folder = isinstance(child, list)
+        if not valid_name(name):
+            raise Corrupt(f"refusing the file name {name!r}")
+        where = f"{path}{name}"
+        if top and runtime_file(name, is_folder):
+            continue
+        if is_folder:
+            inner = open_folder(folder, name)
+            try:
+                extract(data, child, inner, where + "/", False)
+            finally:
+                os.close(inner)
+        else:
+            write_file(folder, name, data, child)
+
+
+def contents(children):
+    """What the .exe's own folder holds: the default folder, merged."""
+    found = []
+    for name, child in children:
+        if name == DEFAULT_FOLDER and isinstance(child, list):
+            found.extend(child)
+        elif name.startswith("%") and name.endswith("%"):
+            print(f"sandbox-evb-unpack: not unpacking {name}, outside the game folder", file=sys.stderr)
+        else:
+            found.append((name, child))
+    return found
+
+
+def listing(children, path=""):
+    for name, child in children:
+        if isinstance(child, list):
+            print(f"{path}{name}/")
+            listing(child, f"{path}{name}/")
+        else:
+            print(f"{path}{name}")
+
+
+def identity(info):
+    return {"size": info.st_size, "mtime_ns": info.st_mtime_ns}
+
+
+def main(arguments):
+    show = arguments[:1] == ["--list"]
+    if show:
+        arguments = arguments[1:]
+    if len(arguments) != (1 if show else 2):
+        print("usage: sandbox-evb-unpack [--list] EXE [DEST]", file=sys.stderr)
+        return 2
+    with open(arguments[0], "rb") as packed:
+        info = os.fstat(packed.fileno())
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            raise NotEVB()
+        with mmap.mmap(packed.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            if show:
+                listing(contents(read_tree(data)))
+                return 0
+            dest = os.open(arguments[1], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                marker = {"exe": os.path.basename(arguments[0]), **identity(info)}
+                try:
+                    with open(MARKER, encoding="utf-8", opener=lambda path, flags: os.open(
+                            path, flags | os.O_NOFOLLOW, dir_fd=dest)) as saved:
+                        if json.load(saved) == marker:
+                            return 0
+                except (OSError, ValueError):
+                    pass
+                children = contents(read_tree(data))
+                print(f"sandbox-evb-unpack: unpacking {marker['exe']}", file=sys.stderr)
+                extract(data, children, dest)
+                temporary = f".evb-{os.getpid()}.tmp"
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+                             | os.O_CLOEXEC, 0o644, dir_fd=dest)
+                with os.fdopen(fd, "w", encoding="utf-8") as output:
+                    json.dump(marker, output)
+                os.replace(temporary, MARKER, src_dir_fd=dest, dst_dir_fd=dest)
+            finally:
+                os.close(dest)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except NotEVB:
+        print(f"sandbox-evb-unpack: {sys.argv[-1] if '--list' in sys.argv else sys.argv[1]}"
+              " is not an Enigma Virtual Box package", file=sys.stderr)
+        sys.exit(NOT_EVB)
+    except (Corrupt, OSError, ValueError) as error:
+        print(f"sandbox-evb-unpack: {error}", file=sys.stderr)
+        sys.exit(1)

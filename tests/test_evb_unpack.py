@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""sandbox-evb-unpack, the detection of Enigma Virtual Box packages in
+sandbox-game-lib, and how "Sandbox game" launches such a game.
+
+Run on the host: python3 -m unittest tests.test_evb_unpack -v
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import random
+import shlex
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+UNPACK = ROOT / "sandbox-evb-unpack"
+
+loader = importlib.machinery.SourceFileLoader("sandbox_evb_unpack", str(UNPACK))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+evb = importlib.util.module_from_spec(spec)
+loader.exec_module(evb)
+
+
+# ---- an aPLib encoder, enough to reach every kind of token ------------------
+
+class Bits:
+    def __init__(self):
+        self.out = bytearray()
+        self.tag = 0
+        self.left = 0
+
+    def bit(self, value):
+        if not self.left:
+            self.tag = len(self.out)
+            self.out.append(0)
+            self.left = 8
+        self.left -= 1
+        if value:
+            self.out[self.tag] |= 1 << self.left
+
+    def gamma(self, value):
+        assert value >= 2
+        digits = bin(value)[3:]
+        for index, digit in enumerate(digits):
+            self.bit(digit == "1")
+            self.bit(index < len(digits) - 1)
+
+
+def aplib_pack(data):
+    """Greedy aPLib: literals, 4-bit single bytes, short, long and repeated matches."""
+    bits = Bits()
+    if not data:
+        return bytes(bits.out)
+    bits.out.append(data[0])
+    position, last, after_match = 1, 0, False
+    chains = {}
+
+    def remember(at):
+        if at + 3 <= len(data):
+            chains.setdefault(bytes(data[at:at + 3]), []).append(at)
+
+    def length_at(offset):
+        length = 0
+        while position + length < len(data) and data[position + length] == data[position + length - offset]:
+            length += 1
+        return length
+
+    remember(0)
+    while position < len(data):
+        best, best_offset = 0, 0
+        for start in reversed(chains.get(bytes(data[position:position + 3]), [])[-64:]):
+            length = length_at(position - start)
+            if length > best:
+                best, best_offset = length, position - start
+        repeat = length_at(last) if last and not after_match else 0
+        step = 1
+        if repeat >= 2 and repeat >= best:
+            bits.bit(1), bits.bit(0)
+            bits.gamma(2)
+            bits.gamma(repeat)
+            step, after_match = repeat, True
+        elif best >= 2 and best_offset < 128 and best <= 3:
+            bits.bit(1), bits.bit(1), bits.bit(0)
+            bits.out.append(best_offset << 1 | (best - 2))
+            last, step, after_match = best_offset, best, True
+        elif best >= 4 or (best >= 2 and 128 <= best_offset < 1280) or (best >= 3 and best_offset < 32000):
+            extra = (best_offset >= 32000) + (best_offset >= 1280) + 2 * (best_offset < 128)
+            if best - extra >= 2:
+                bits.bit(1), bits.bit(0)
+                bits.gamma((best_offset >> 8) + (2 if after_match else 3))
+                bits.out.append(best_offset & 0xFF)
+                bits.gamma(best - extra)
+                last, step, after_match = best_offset, best, True
+            else:
+                best = 0
+        if step == 1 and not (repeat >= 2 and repeat >= best) and not (best >= 2 and step > 1):
+            near = next((offset for offset in range(1, 16)
+                         if offset <= position and data[position - offset] == data[position]), 0)
+            if data[position] == 0 or near:
+                bits.bit(1), bits.bit(1), bits.bit(1)
+                for shift in (3, 2, 1, 0):
+                    bits.bit((near >> shift) & 1)
+            else:
+                bits.bit(0)
+                bits.out.append(data[position])
+            after_match = False
+        for at in range(position, position + step):
+            remember(at)
+        position += step
+    bits.bit(1), bits.bit(1), bits.bit(0)
+    bits.out.append(0)
+    return bytes(bits.out)
+
+
+class AplibTests(unittest.TestCase):
+    def samples(self):
+        rng = random.Random(7)
+        words = [bytes(rng.choice(b"abcdefgh") for _ in range(rng.randint(2, 9))) for _ in range(40)]
+        text = b" ".join(rng.choice(words) for _ in range(6000))
+        far = bytes(rng.randrange(256) for _ in range(40000))
+        yield b"x"
+        yield b"\0" * 300
+        yield bytes(range(256)) * 3
+        yield text
+        # Matches 1280 and 32000 bytes back or more take longer encodings.
+        yield far[:2000] + far[:2000] + far + far[:500]
+        yield bytes(rng.randrange(256) for _ in range(5000))
+
+    def test_round_trip(self):
+        for sample in self.samples():
+            with self.subTest(size=len(sample)):
+                packed = aplib_pack(sample)
+                self.assertEqual(bytes(evb.aplib_depack(packed, len(sample))), sample)
+
+    def test_more_than_recorded_is_refused(self):
+        packed = aplib_pack(b"\0" * 1000)
+        with self.assertRaises(evb.Corrupt):
+            evb.aplib_depack(packed, 999)
+
+    def test_truncated_and_backward_data_is_refused(self):
+        packed = aplib_pack(b"hello hello hello hello")
+        with self.assertRaises(evb.Corrupt):
+            evb.aplib_depack(packed[:-3], 100)
+        # A short match five bytes back, with one byte written.
+        with self.assertRaises(evb.Corrupt):
+            evb.aplib_depack(bytes([ord("a"), 0b11000000, 5 << 1]), 100)
+
+
+# ---- Enigma Virtual Box packages, as EVB has written them since 2018 ---------
+
+def folder(name, *children):
+    return (name, list(children))
+
+
+def stored(name, data, compress=False):
+    return (name, bytes(data), compress)
+
+
+def evb_exe(entries, magic=b"EVB\x00", sections=b".enigma1"):
+    """A PE-like file with a .enigma1 section name and an EVB file table."""
+    table, blobs = bytearray(), bytearray()
+
+    def node(name, kind, count, extra):
+        table.extend(struct.pack("<I8sI", 0, b"", count))
+        table.extend(name.encode("utf-16-le") + b"\0\0" + bytes([kind]) + extra)
+
+    def walk(items):
+        for item in items:
+            if isinstance(item[1], list):
+                node(item[0], evb.FOLDER, len(item[1]), bytes(25))
+                walk(item[1])
+            else:
+                name, data, compress = item
+                blob = data
+                if compress:
+                    chunks = [aplib_pack(data[i:i + 4096]) for i in range(0, len(data), 4096)]
+                    sizes = []
+                    for index, chunk in enumerate(chunks):
+                        sizes += [len(chunk)] if index == len(chunks) - 1 else [len(chunk), 4096, 0]
+                    head = struct.pack("<II", 8 + 4 * len(sizes), 0) + struct.pack(f"<{len(sizes)}I", *sizes)
+                    blob = head + b"".join(chunks)
+                node(name, evb.FILE, 0, struct.pack(evb.TABLE_FILE, b"", len(data), b"", b"", b"", b"",
+                                                    b"", len(blob)))
+                blobs.extend(blob)
+
+    walk(entries)
+    # The root's node is read four bytes long and its last byte read again:
+    # it overlaps the first entry's size, left zero here.
+    main = struct.pack("<I8s", len(table) + 11, b"") + struct.pack("<I", len(entries))[:3]
+    header = b"MZ" + bytes(126) + b"PE\0\0" + bytes(100) + sections + bytes(200)
+    return header + magic + bytes(60) + main + bytes(table) + bytes(blobs)
+
+
+class UnpackTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="evb-")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.dest = self.base / "game"
+        self.dest.mkdir()
+
+    def pack(self, *entries, **options):
+        exe = self.base / "Game.exe"
+        exe.write_bytes(evb_exe(list(entries), **options))
+        return exe
+
+    def unpack(self, exe, *extra):
+        return subprocess.run(["python3", "-I", str(UNPACK), *extra, str(exe), str(self.dest)],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_unpacks_the_default_folder_and_skips_the_rest(self):
+        text = b"plugin data " * 3000
+        exe = self.pack(
+            folder("%DEFAULT FOLDER%",
+                   stored("package.json", b'{"name": "", "main": "www/index.html"}'),
+                   stored("nw.dll", b"windows runtime"),
+                   stored("Game.exe", b"not this one"),
+                   folder("locales", stored("en-US.pak", b"x")),
+                   folder("www",
+                          stored("index.html", b"<html></html>"),
+                          folder("js", stored("plugins.js", text, compress=True),
+                                 stored("empty.js", b"")),
+                          # Runtime names count only at the top.
+                          folder("locales", stored("readme.dll", b"kept")))),
+            folder("%Application Data%", stored("elsewhere.txt", b"no")))
+        result = self.unpack(exe)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("%Application Data%", result.stderr)
+        found = sorted(str(p.relative_to(self.dest)) for p in self.dest.rglob("*"))
+        self.assertEqual(found, [".evb-unpacked", "package.json", "www", "www/index.html", "www/js",
+                                 "www/js/empty.js", "www/js/plugins.js", "www/locales",
+                                 "www/locales/readme.dll"])
+        self.assertEqual((self.dest / "www/js/plugins.js").read_bytes(), text)
+        self.assertEqual((self.dest / "www/js/empty.js").read_bytes(), b"")
+
+    def test_an_unchanged_exe_is_not_unpacked_again(self):
+        exe = self.pack(folder("%DEFAULT FOLDER%", stored("index.html", b"one")))
+        self.assertEqual(self.unpack(exe).returncode, 0)
+        marker = json.loads((self.dest / ".evb-unpacked").read_text())
+        self.assertEqual(marker["exe"], "Game.exe")
+        (self.dest / "index.html").write_text("the game's own change")
+        again = self.unpack(exe)
+        self.assertEqual((again.returncode, again.stderr), (0, ""))
+        self.assertEqual((self.dest / "index.html").read_text(), "the game's own change")
+        # A new version of the game is unpacked over the old.
+        exe.write_bytes(evb_exe([folder("%DEFAULT FOLDER%", stored("index.html", b"two!"))]))
+        self.assertEqual(self.unpack(exe).returncode, 0)
+        self.assertEqual((self.dest / "index.html").read_bytes(), b"two!")
+
+    def test_a_link_in_place_of_a_folder_or_file_is_not_followed(self):
+        outside = self.base / "outside"
+        outside.mkdir()
+        (self.dest / "www").symlink_to(outside)
+        exe = self.pack(folder("%DEFAULT FOLDER%", folder("www", stored("index.html", b"x"))))
+        result = self.unpack(exe)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((self.dest / ".evb-unpacked").exists())
+
+        (self.dest / "www").unlink()
+        (self.dest / "index.html").symlink_to(outside / "target")
+        exe = self.pack(folder("%DEFAULT FOLDER%", stored("index.html", b"x")))
+        self.assertEqual(self.unpack(exe).returncode, 0)
+        self.assertFalse((self.dest / "index.html").is_symlink())
+        self.assertFalse((outside / "target").exists())
+
+    def test_names_that_leave_the_folder_are_refused(self):
+        for name in ("..", ".", "a/b", "a\\b", "C:x", ""):
+            with self.subTest(name=name):
+                exe = self.pack(folder("%DEFAULT FOLDER%", stored(name, b"x")))
+                result = self.unpack(exe)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(sorted(os.listdir(self.dest)), [])
+                self.assertEqual(sorted(os.listdir(self.base)), ["Game.exe", "game"])
+
+    def test_damaged_tables_and_data_are_refused(self):
+        good = evb_exe([folder("%DEFAULT FOLDER%", stored("index.html", b"x" * 100))])
+        exe = self.base / "Game.exe"
+        for label, data in (("data cut off", good[:-10]),
+                            ("table cut off", good[:len(good) - 160])):
+            with self.subTest(label):
+                exe.write_bytes(data)
+                result = self.unpack(exe)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse((self.dest / ".evb-unpacked").exists())
+
+    def test_not_an_evb_package(self):
+        exe = self.base / "Game.exe"
+        exe.write_bytes(b"MZ" + bytes(1000))
+        result = self.unpack(exe)
+        self.assertEqual(result.returncode, evb.NOT_EVB)
+        self.assertIn("not an Enigma Virtual Box package", result.stderr)
+
+    def test_list(self):
+        exe = self.pack(folder("%DEFAULT FOLDER%", stored("package.json", b"{}"),
+                               folder("www", stored("index.html", b""))))
+        result = subprocess.run(["python3", "-I", str(UNPACK), "--list", str(exe)],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.stdout.splitlines(), ["package.json", "www/", "www/index.html"])
+
+
+class DetectionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="evb-lib-")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def lib(self, body, *args):
+        script = f". {shlex.quote(str(ROOT / 'sandbox-game-lib'))}\n" + body
+        return subprocess.run(["bash", "-c", script, "lib", *args], capture_output=True, text=True,
+                              env={**os.environ, "HOME": str(self.base)}, timeout=60)
+
+    def engine(self, selection):
+        result = self.lib('set -o pipefail\nresolve_selection "$1"\ngame_engine "$1" auto\n'
+                          'printf "%s\\n" "$R_ENGINE"\n', str(selection))
+        self.assertEqual(result.stderr, "")
+        return result.stdout.strip()
+
+    def test_a_packed_nwjs_game_runs_on_nwjs(self):
+        game = self.base / "Packed Game"
+        game.mkdir()
+        (game / "Game.exe").write_bytes(evb_exe([folder("%DEFAULT FOLDER%",
+                                                        stored("Package.JSON", b"{}"))]))
+        (game / "a-helper.exe").write_bytes(b"MZ" + bytes(100))
+        self.assertEqual(self.lib('evb_nwapp "$1"', str(game)).stdout, "Game.exe\n")
+        self.assertEqual(self.engine(game), "nwjs")
+        self.assertEqual(self.engine(game / "Game.exe"), "nwjs")
+        self.assertEqual(self.engine(game / "a-helper.exe"), "proton")
+
+    def test_other_packed_programs_and_linux_builds_are_not_taken_for_it(self):
+        game = self.base / "Other"
+        game.mkdir()
+        exe = game / "Game.exe"
+        exe.write_bytes(evb_exe([folder("%DEFAULT FOLDER%", stored("data.bin", b"x"))]))
+        self.assertEqual(self.engine(game), "proton")
+        # The section name alone, or the table alone, is not enough.
+        exe.write_bytes(evb_exe([folder("%DEFAULT FOLDER%", stored("package.json", b"{}"))],
+                                sections=b".text"))
+        self.assertEqual(self.engine(game), "proton")
+        exe.write_bytes(evb_exe([folder("%DEFAULT FOLDER%", stored("package.json", b"{}"))],
+                                magic=b"EVX\x00"))
+        self.assertEqual(self.engine(game), "proton")
+        # A Linux build beside it still wins.
+        exe.write_bytes(evb_exe([folder("%DEFAULT FOLDER%", stored("package.json", b"{}"))]))
+        (game / "start.sh").write_text("#!/bin/sh\n")
+        self.assertEqual(self.engine(game), "native")
+
+
+class LauncherTests(unittest.TestCase):
+    """What "Sandbox game" hands sandbox-game for a packed game."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="evb-launch-")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        helpers = self.home / ".local/lib/sandbox-game"
+        helpers.mkdir(parents=True)
+        for name in ("sandbox-game-lib", "sandbox-evb-unpack"):
+            (helpers / name).symlink_to(ROOT / name)
+        self.game = self.home / "Packed"
+        self.game.mkdir()
+        (self.game / "Game.exe").write_bytes(evb_exe([folder("%DEFAULT FOLDER%",
+                                                             stored("package.json", b"{}"))]))
+        self.nwjs = self.home / "nwjs"
+        self.nwjs.mkdir()
+        (self.nwjs / "nw").write_text("#!/bin/sh\n")
+        (self.nwjs / "nw").chmod(0o755)
+        self.record = self.home / "record"
+        self.backend = self.home / "backend"
+        self.backend.write_text(f"""#!/bin/bash
+[ "$1" != --print-name ] || {{ echo packed; exit 0; }}
+printf '%s\\0' "$@" > {shlex.quote(str(self.record))}
+""")
+        self.backend.chmod(0o755)
+
+    def launch(self, selection):
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin",
+               "XDG_CONFIG_HOME": str(self.home / ".config"), "NWJS_DIR": str(self.nwjs),
+               "SANDBOX_BACKEND": str(self.backend), "SANDBOX_DIALOG": "/bin/false",
+               "NAUTILUS_SCRIPT_SELECTED_FILE_PATHS": f"{selection}\n"}
+        result = subprocess.run([str(ROOT / "Sandbox game")], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.record.read_bytes().split(b"\0")[:-1]
+
+    def test_the_unpacker_is_bound_in_and_named_to_the_nwjs_command(self):
+        for selection in (self.game, self.game / "Game.exe"):
+            with self.subTest(selection=selection.name):
+                args = [arg.decode() for arg in self.launch(selection)]
+                at = args.index("/sandbox-evb-unpack")
+                self.assertEqual(args[at - 2:at],
+                                 ["--ro", str(self.home / ".local/lib/sandbox-game/sandbox-evb-unpack")])
+                self.assertNotIn("--proton", args)
+                game = args.index(str(self.game))
+                command = args[game + 1:]
+                self.assertEqual(command[:2], ["sh", "-c"])
+                # name, app (chosen in the sandbox), fix, nw, packed .exe, display
+                self.assertEqual(command[3:5], ["_", "Packed"])
+                self.assertEqual(command[5], "")
+                self.assertEqual(command[8], "Game.exe")
+                self.assertIn(command[9], ("wayland", "x11"))
+
+    def test_launch_with_proton_runs_the_exe_itself(self):
+        config = self.home / ".config/sandbox-game/games"
+        config.mkdir(parents=True)
+        (config / "packed").write_text("launch_with=proton\n")
+        args = [arg.decode() for arg in self.launch(self.game)]
+        self.assertNotIn("/sandbox-evb-unpack", args)
+        self.assertEqual(args[-1], "/game/Game.exe")
+
+
+if __name__ == "__main__":
+    unittest.main()
