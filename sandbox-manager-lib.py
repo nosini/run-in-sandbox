@@ -148,8 +148,11 @@ class Library:
         self.data = Path(data) if data is not None else Path(
             os.environ.get("XDG_DATA_HOME") or self.home / ".local/share")
         self.desktop = Path(desktop) if desktop is not None else None
-        # One folder search or reconnect at a time, each over what the last saved.
+        # Held briefly around each write, so each one is over what the last saved.
         self.lock = threading.RLock()
+        # One folder search at a time. It walks the folders without the lock
+        # above: a game started meanwhile must not wait for the walk.
+        self.search_lock = threading.Lock()
 
     def capture(self, name):
         if not valid_name(name):
@@ -400,47 +403,54 @@ class Library:
 
     def refresh(self):
         """entries(), once missing games found in the game folders are reconnected."""
-        with self.lock:
+        with self.search_lock:
             entries = self.entries()
             states = {entry["name"]: self.folder_state(entry) for entry in entries
                       if entry.get("kind") == "existing"}
             found = self.search_game_folders([entry for entry in entries
                                               if states.get(entry["name"]) == "missing"])
-            # A folder several sandboxes match, or another one uses, is left to
-            # Locate game: two sandboxes would otherwise share one game folder.
-            claims = {}
-            for matches in found.values():
-                for folder in set(matches.values()):
-                    claims[folder] = claims.get(folder, 0) + 1
-            for entry in entries:
-                if states.get(entry["name"]) != "missing" and entry.get("directory"):
-                    resolved = safe_resolve(entry["directory"])
-                    if resolved is not None:
-                        claims[str(resolved)] = 2
-            for index, entry in enumerate(entries):
-                matches = found.get(entry["name"], {})
-                if len(matches) != 1:
+            with self.lock:
+                return self.apply_search(entries, states, found)
+
+    def apply_search(self, entries, states, found):
+        """refresh()'s reconnections, under the lock, over what was saved during the walk."""
+        # A folder several sandboxes match, or another one uses, is left to
+        # Locate game: two sandboxes would otherwise share one game folder.
+        # Uses are read again: one may have been located by hand during the walk.
+        claims = {}
+        for matches in found.values():
+            for folder in set(matches.values()):
+                claims[folder] = claims.get(folder, 0) + 1
+        for entry in self.entries():
+            if entry.get("directory") and (entry.get("kind") != "existing"
+                                           or self.folder_state(entry) != "missing"):
+                resolved = safe_resolve(entry["directory"])
+                if resolved is not None:
+                    claims[str(resolved)] = 2
+        for index, entry in enumerate(entries):
+            matches = found.get(entry["name"], {})
+            if len(matches) != 1:
+                continue
+            (selection, folder), = matches.items()
+            if claims[folder] > 1:
+                continue
+            try:
+                latest = self.entry(entry["name"])
+                if any(latest.get(key) != entry.get(key) for key in ("kind", "directory", "selection")):
+                    entries[index] = latest  # located by hand meanwhile
                     continue
-                (selection, folder), = matches.items()
-                if claims[folder] > 1:
-                    continue
+                entries[index] = self.reconnect(entry, selection)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass  # a drive may disappear during scanning
+        # Which drive each game is on, to tell it missing from unplugged later.
+        for index, entry in enumerate(entries):
+            if states.get(entry["name"]) == "present" and entry.get("directory") and not entry.get("volume"):
                 try:
-                    latest = self.entry(entry["name"])
-                    if any(latest.get(key) != entry.get(key) for key in ("kind", "directory", "selection")):
-                        entries[index] = latest  # located by hand meanwhile
-                        continue
-                    entries[index] = self.reconnect(entry, selection)
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    pass  # a drive may disappear during scanning
-            # Which drive each game is on, to tell it missing from unplugged later.
-            for index, entry in enumerate(entries):
-                if states.get(entry["name"]) == "present" and entry.get("directory") and not entry.get("volume"):
-                    try:
-                        entries[index] = self.update_entry(entry["name"],
-                                                           volume=str(mount_point(entry["directory"])))
-                    except (OSError, ValueError):
-                        pass
-            return sorted(entries, key=lambda entry: entry["title"].casefold())
+                    entries[index] = self.update_entry(entry["name"],
+                                                       volume=str(mount_point(entry["directory"])))
+                except (OSError, ValueError):
+                    pass
+        return sorted(entries, key=lambda entry: entry["title"].casefold())
 
     def icon_sources(self, entry):
         """Only the selected executable and nearby files; never search the host."""

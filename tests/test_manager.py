@@ -338,6 +338,42 @@ class LibraryTests(unittest.TestCase):
             updated, = self.library.refresh()
         self.assertEqual(updated["directory"], str(manual))
 
+    def test_writes_do_not_wait_for_a_folder_search(self):
+        # A game started during the first search of the day must not wait for it.
+        self.library.capture("game").mkdir(parents=True)
+        walking, release = threading.Event(), threading.Event()
+        def search(entries):
+            walking.set()
+            release.wait(10)
+            return {}
+        with patch.object(self.library, "search_game_folders", side_effect=search):
+            refresh = threading.Thread(target=self.library.refresh)
+            refresh.start()
+            try:
+                self.assertTrue(walking.wait(10))
+                writer = threading.Thread(target=self.library.update_entry, args=("game",),
+                                          kwargs={"arguments": "--x"})
+                writer.start()
+                writer.join(5)
+                self.assertFalse(writer.is_alive(), "update_entry waited for the folder search")
+            finally:
+                release.set()
+                refresh.join(10)
+        self.assertEqual(self.library.entry("game")["arguments"], "--x")
+
+    def test_a_folder_located_by_hand_during_search_is_not_taken(self):
+        for name in ("foo", "bar"):
+            self.library.capture(name).mkdir(parents=True)
+        game = self.native_game(self.home / "Games/Foo")
+        foo, bar = (self.library.entry(name) for name in ("foo", "bar"))
+        def search(entries):
+            self.library.reconnect(bar, game)
+            return {"foo": {str(game): str(game)}, "bar": {}}
+        with patch.object(self.library, "search_game_folders", side_effect=search):
+            entries = {e["name"]: e for e in self.library.refresh()}
+        self.assertEqual(entries["foo"]["directory"], "")
+        self.assertEqual(self.library.entry("bar")["directory"], str(game))
+
     def test_game_on_an_unplugged_drive_keeps_its_location(self):
         drive = self.home / "drive"
         entry = self.library.add_existing(self.native_game(drive / "Games/Foo"))

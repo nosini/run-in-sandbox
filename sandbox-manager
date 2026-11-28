@@ -640,9 +640,9 @@ def main():
                     changes["arguments"] = args.get_text()
                 if not changes:
                     return
-                # A refresh or folder search holds the library's lock over
-                # slow scans: save off the main thread, so the window stays
-                # responsive, and keep this from being submitted twice.
+                # Saving can wait for the library's lock or a slow disk: save
+                # off the main thread, so the window stays responsive, and
+                # keep this from being submitted twice.
                 save_button.set_sensitive(False)
                 def done(updated, error):
                     save_button.set_sensitive(True)
@@ -785,9 +785,8 @@ def main():
                     select = Gtk.Button(label="Selected" if chosen else "Use for Play", valign=Gtk.Align.CENTER)
                     select.set_sensitive(not chosen)
                     def choose(*_, program=target):
-                        # update_entry takes the library's lock, which a
-                        # refresh or folder search can hold over a slow scan:
-                        # choose off the main thread, once at a time.
+                        # update_entry takes the library's lock and writes to
+                        # disk: choose off the main thread, once at a time.
                         select.set_sensitive(False)
                         def done(updated, error):
                             select.set_sensitive(True)
