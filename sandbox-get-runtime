@@ -1,0 +1,638 @@
+#!/usr/bin/env -S python3 -I
+"""Download the Linux runtime a Windows-only Ren'Py or Godot game needs.
+
+  sandbox-get-runtime GAME_FOLDER       the runtime that game needs
+  sandbox-get-runtime godot VERSION     Godot's official Linux runtime (4.3, 3.6, 4.4.1)
+  sandbox-get-runtime renpy VERSION     the Ren'Py SDK (8.3.7, 7.3.5)
+
+Each goes where sandbox-game looks for it, so the game runs natively from its
+next start; Refresh library updates its label in the manager.
+
+- Godot: only the Linux release runtime and version.txt are read out of the
+  release's export templates (a zip of about 1 GB, of which this is about
+  25 MB), through HTTP range requests, into ~/.local/share/godot-VERSION-STATUS-
+  runtime/. The editor's own export_templates/ folder is left alone: a folder
+  there with only these two files would look to the editor like a complete
+  install. The zip's CRC-32 of each file is checked. The release's
+  SHA512-SUMS.txt covers the whole zip only, and comes from the same GitHub
+  release over the same HTTPS, so it would add no assurance this lacks.
+- Ren'Py: the SDK archive is downloaded, checked against the SHA-256 the
+  release's checksums.txt gives (old releases without one get a note), and
+  unpacked into ~/.local/share/renpy-VERSION-sdk/, every entry checked to
+  stay inside that folder.
+
+For Sandbox Manager, and anything else that wants to ask:
+
+  sandbox-get-runtime --list            installed runtimes: ENGINE VERSION STATUS
+                                        KIND FOLDER REMOVABLE, tab-separated
+  sandbox-get-runtime --needs GAME_FOLDER
+                                        what a game needs: ENGINE VERSION REASON
+                                        INSTALLED (REASON: why it cannot run
+                                        natively; INSTALLED: the runtime found);
+                                        exit 3 for a game that needs none
+  sandbox-get-runtime --remove FOLDER   remove a runtime --list calls removable
+  sandbox-get-runtime --progress ...    also print "progress DONE TOTAL" lines
+                                        (bytes; TOTAL 0 while unknown)
+
+Nothing is run from what is downloaded. SANDBOX_GODOT_DOWNLOADS and
+SANDBOX_RENPY_DOWNLOADS replace the download sites (godot-builds' release
+download URL and renpy.org/dl), for a mirror.
+"""
+import hashlib
+import io
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+GODOT_DOWNLOADS = "https://github.com/godotengine/godot-builds/releases/download"
+RENPY_DOWNLOADS = "https://www.renpy.org/dl"
+USER_AGENT = "sandbox-get-runtime"
+CHUNK = 4 << 20
+TIMEOUT = 60
+
+
+class Failure(Exception):
+    """A message for the user; exits 1."""
+
+
+# ---- HTTP -------------------------------------------------------------------
+
+class NoDowngrade(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but never from HTTPS to anything else."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.full_url.startswith("https:") and not newurl.startswith("https:"):
+            raise urllib.error.HTTPError(newurl, code, "redirect away from HTTPS refused",
+                                         headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+OPENER = urllib.request.build_opener(NoDowngrade())
+
+
+def request(url, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+    return OPENER.open(req, timeout=TIMEOUT)
+
+
+def fetch_text(url):
+    """The body of URL as text, or None when the server says 404."""
+    try:
+        with request(url) as response:
+            return response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+# --progress: report as "progress DONE TOTAL" lines on stdout.
+MACHINE_PROGRESS = False
+
+
+class Progress:
+    def __init__(self, label, total):
+        self.label, self.total, self.done = label, total, 0
+        self.tty = sys.stderr.isatty()
+        self.shown = -1
+
+    def add(self, count):
+        self.done += count
+        mb = self.done >> 20
+        if mb == self.shown:
+            return
+        self.shown = mb
+        if MACHINE_PROGRESS:
+            # Reading ahead can fetch a little past an estimated total.
+            print(f"progress {self.done} {max(self.total, self.done) if self.total else 0}")
+        if self.tty:
+            total = f" / {self.total / 1e6:.0f}" if self.total else ""
+            sys.stderr.write(f"\r  {self.label}: {self.done / 1e6:.0f}{total} MB ")
+            sys.stderr.flush()
+
+    def finish(self):
+        if MACHINE_PROGRESS:
+            print(f"progress {self.done} {self.done}")
+        if self.tty and self.shown >= 0:
+            sys.stderr.write("\n")
+
+
+class RangeFile(io.RawIOBase):
+    """A remote file read through HTTP range requests, for zipfile: it
+    reads a zip's directory at the end and then one member's bytes, which
+    is all that is fetched."""
+
+    def __init__(self, url, label):
+        self.url = url
+        try:
+            with request(url, {"Range": "bytes=0-0"}) as response:
+                ranged = response.status == 206
+                content_range = response.headers.get("Content-Range", "")
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                raise FileNotFoundError(url) from None
+            raise
+        match = re.fullmatch(r"bytes 0-0/(\d+)", content_range.strip())
+        if not ranged or not match:
+            raise Failure(f"{url} is not served in byte ranges; download it whole and "
+                          "unpack its Linux runtime by hand (see the README)")
+        self.size = int(match.group(1))
+        self.pos = 0
+        self.buf_start, self.buf = 0, b""
+        self.progress = Progress(label, None)
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=0):
+        base = {0: 0, 1: self.pos, 2: self.size}[whence]
+        self.pos = max(0, base + offset)
+        return self.pos
+
+    def _fill(self, want):
+        # Read ahead a chunk only where reading goes on from the last one: the
+        # zip's directory and headers are small reads far apart.
+        ahead = CHUNK if self.buf and self.pos == self.buf_start + len(self.buf) else 1 << 16
+        end = min(self.size, self.pos + max(want, ahead)) - 1
+        with request(self.url, {"Range": f"bytes={self.pos}-{end}"}) as response:
+            got = response.headers.get("Content-Range", "")
+            if response.status != 206 or not got.startswith(f"bytes {self.pos}-"):
+                raise Failure(f"{self.url}: the server answered a range request "
+                              f"with something else ({response.status} {got!r})")
+            data = response.read()
+        self.progress.add(len(data))
+        self.buf_start, self.buf = self.pos, data
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = self.size - self.pos
+        size = min(size, self.size - self.pos)
+        if size <= 0:
+            return b""
+        data = b""
+        offset = self.pos - self.buf_start
+        if 0 <= offset < len(self.buf):
+            # What the buffer holds of it, then the rest from where it ends.
+            data = self.buf[offset:offset + size]
+            self.pos += len(data)
+            size -= len(data)
+        if size:
+            self._fill(size)
+            data += self.buf[:size]
+            self.pos += min(size, len(self.buf))
+        return data
+
+    def readinto(self, b):
+        data = self.read(len(b))
+        b[:len(data)] = data
+        return len(data)
+
+
+def download(url, dest, label):
+    """URL into the file DEST; returns its SHA-256, or None on a 404."""
+    digest = hashlib.sha256()
+    try:
+        response = request(url)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+    print(f"Downloading {url}")
+    with response, open(dest, "wb") as out:
+        length = response.headers.get("Content-Length")
+        progress = Progress(label, int(length) if length and length.isdigit() else None)
+        while True:
+            data = response.read(1 << 20)
+            if not data:
+                break
+            out.write(data)
+            digest.update(data)
+            progress.add(len(data))
+        progress.finish()
+    return digest.hexdigest()
+
+
+# ---- sandbox-game-lib ------------------------------------------------------
+# What counts as a game's runtime, where runtimes are looked for and what
+# version one is: the library sandbox-game itself uses answers all three.
+
+def find_lib():
+    for folder in (Path(os.path.realpath(__file__)).parent,
+                   Path.home() / ".local/lib/sandbox-game"):
+        if (folder / "sandbox-game-lib").is_file():
+            return folder / "sandbox-game-lib"
+    raise Failure("sandbox-game-lib not found; run install.sh")
+
+
+def lib(script, *args, strip=True):
+    """Run SCRIPT in bash with sandbox-game-lib sourced; ARGS are $2 on.
+    Returns (exit status, stdout)."""
+    result = subprocess.run(["bash", "--noprofile", "--norc", "-c", '. "$1"; shift\n' + script,
+                             "bash", str(find_lib()), *args],
+                            stdout=subprocess.PIPE, text=True)
+    return result.returncode, result.stdout.strip() if strip else result.stdout
+
+
+def data_home():
+    xdg = os.environ.get("XDG_DATA_HOME", "")
+    return Path(xdg) if os.path.isabs(xdg) else Path.home() / ".local/share"
+
+
+def staging(parent):
+    """A scratch folder beside where the runtime goes, so it can be renamed
+    into place; its leading dot keeps it out of the runtime searches."""
+    parent.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=".sandbox-get-runtime-", dir=parent))
+
+
+# ---- Godot ------------------------------------------------------------------
+
+def godot_version(text):
+    """4.3, 4.3.0, 4.4.1, 4.5-rc2 -> (release, status, X.Y.Z)."""
+    match = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?(?:[-.]([A-Za-z][A-Za-z0-9]*))?", text)
+    if not match:
+        raise Failure(f"not a Godot version: {text!r} (for example 4.3, 4.4.1 or 3.6)")
+    major, minor, patch, status = match.groups()
+    patch = str(int(patch)) if patch else "0"
+    release = f"{int(major)}.{int(minor)}" + (f".{patch}" if patch != "0" else "")
+    return release, (status or "stable"), f"{int(major)}.{int(minor)}.{patch}"
+
+
+def godot_runtime_name(major):
+    arm = platform.machine() in ("aarch64", "arm64")
+    if major >= 4:
+        return "linux_release.arm64" if arm else "linux_release.x86_64"
+    return "linux_x11_arm64_release" if arm else "linux_x11_64_release"
+
+
+def get_godot(text):
+    release, status, version = godot_version(text)
+    status_found, found = lib('find_godot_runtime "$1"', version)
+    if status_found == 0 and found:
+        print(f"Godot {version} runtime already installed: {found}")
+        return
+    name = f"Godot_v{release}-{status}_export_templates.tpz"
+    base = os.environ.get("SANDBOX_GODOT_DOWNLOADS") or GODOT_DOWNLOADS
+    url = f"{base.rstrip('/')}/{release}-{status}/{name}"
+    runtime = godot_runtime_name(int(version.split(".")[0]))
+    target = data_home() / f"godot-{release}-{status}-runtime"
+    if target.exists():
+        raise Failure(f"{target} is in the way but holds no runtime of Godot {version}; "
+                      "remove it first")
+
+    print(f"Getting the Godot {release}-{status} Linux runtime from {url}")
+    try:
+        remote = RangeFile(url, runtime)
+    except FileNotFoundError:
+        raise Failure(f"no Godot {release}-{status} export templates at {url}; check the "
+                      "version (the game's own is in sandbox-game's message)") from None
+    stage = staging(target.parent)
+    try:
+        folder = stage / target.name
+        folder.mkdir()
+        with zipfile.ZipFile(remote) as archive:
+            members = set(archive.namelist())
+            for member in ("templates/version.txt", f"templates/{runtime}"):
+                if member not in members:
+                    raise Failure(f"{name} has no {member}")
+            # What is left to fetch: the runtime, compressed.
+            remote.progress.total = (remote.progress.done
+                                     + archive.getinfo(f"templates/{runtime}").compress_size)
+            # ZipExtFile checks each member's CRC-32 when it reaches its end.
+            for member, mode in (("templates/version.txt", 0o644),
+                                 (f"templates/{runtime}", 0o755)):
+                out_path = folder / member.split("/", 1)[1]
+                with archive.open(member) as src, open(out_path, "wb") as out:
+                    shutil.copyfileobj(src, out, CHUNK)
+                out_path.chmod(mode)
+        remote.progress.finish()
+        status_entry, entry = lib('godot_template_entry "$1"', str(folder))
+        got = entry.split("\t")[0] if status_entry == 0 else ""
+        if got != version:
+            raise Failure(f"{name} holds Godot {got or 'of an unreadable version'}, "
+                          f"not {version}")
+        folder.rename(target)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    print(f"Installed the Godot {version} runtime in {target}")
+
+
+# ---- Ren'Py -----------------------------------------------------------------
+
+def renpy_release(text):
+    parts = text.split(".")
+    return ".".join((parts + ["0", "0"])[:3])
+
+
+def renpy_folders(text, base):
+    """Download folders to try for a version, best first: the version as
+    given (6.99.14.3), its release (8.3.7 for 8.3.7.24061811), then the
+    newest release.N the index lists (6.99.14.3 for 6.99.14)."""
+    release = renpy_release(text)
+    tried = list(dict.fromkeys([text, release]))
+    yield from tried
+    index = fetch_text(f"{base}/") or ""
+    builds = set(re.findall(rf'href="({re.escape(release)}\.\d+)/"', index))
+    for folder in sorted(builds - set(tried),
+                         key=lambda v: [int(p) for p in v.split(".")], reverse=True):
+        yield folder
+
+
+def sha256_of(checksums, name):
+    """NAME's SHA-256 from a release's checksums.txt, or None."""
+    section = None
+    for line in checksums.splitlines():
+        line = line.strip()
+        if line.startswith("#"):
+            section = line.lstrip("# ").lower()
+        elif section == "sha256":
+            fields = line.split()
+            if len(fields) == 2 and fields[1] == name and re.fullmatch(r"[0-9a-f]{64}", fields[0]):
+                return fields[0]
+    return None
+
+
+def inside(path, root):
+    return path == root or path.startswith(root + os.sep)
+
+
+def safe_members(archive, dest, tops):
+    """The archive's members, streamed, all under one top-level folder. Each
+    is checked against what is on disk by then, as tarfile's data filter
+    does (which is applied too where this Python has it): only files,
+    folders and links, nothing that lands or points outside DEST, not even
+    through a link unpacked before, and no setuid or group/other write bits."""
+    root = os.path.realpath(dest)
+    for member in archive:
+        name = member.name
+        while name.startswith("./"):
+            name = name[2:]
+        if name in ("", "."):
+            continue
+        top = name.split("/", 1)[0]
+        tops.add(top)
+        if len(tops) > 1:
+            raise Failure(f"the SDK archive has more than one top folder: {sorted(tops)}")
+        if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+            raise Failure(f"unexpected kind of entry in the SDK archive: {member.name!r}")
+        target = os.path.realpath(os.path.join(root, name))
+        if os.path.isabs(name) or not inside(target, root):
+            raise Failure(f"entry outside the SDK folder: {member.name!r}")
+        if member.issym():
+            link = os.path.realpath(os.path.join(os.path.dirname(target), member.linkname))
+            if os.path.isabs(member.linkname) or not inside(link, root):
+                raise Failure(f"link out of the SDK folder: {member.name!r} -> {member.linkname!r}")
+        if member.islnk():
+            link = os.path.realpath(os.path.join(root, member.linkname))
+            if os.path.isabs(member.linkname) or not inside(link, root):
+                raise Failure(f"link out of the SDK folder: {member.name!r} -> {member.linkname!r}")
+        member.mode &= 0o755
+        yield member
+
+
+def get_renpy(text):
+    if not re.fullmatch(r"\d+(\.\d+){1,3}", text):
+        raise Failure(f"not a Ren'Py version: {text!r} (for example 8.3.7 or 7.3.5)")
+    release = renpy_release(text)
+    status_found, found = lib('find_renpy_sdk "$1"', text)
+    if status_found == 0 and found:
+        print(f"Ren'Py {release} SDK already installed: {found}")
+        return
+    base = (os.environ.get("SANDBOX_RENPY_DOWNLOADS") or RENPY_DOWNLOADS).rstrip("/")
+    flavours = ["sdkarm", "sdk"] if platform.machine() in ("aarch64", "arm64") else ["sdk"]
+    data = data_home()
+    stage = staging(data)
+    try:
+        archive_path = stage / "sdk.tar.bz2"
+        for folder in renpy_folders(text, base):
+            checksums = fetch_text(f"{base}/{folder}/checksums.txt") or ""
+            for flavour in flavours:
+                name = f"renpy-{folder}-{flavour}.tar.bz2"
+                url = f"{base}/{folder}/{name}"
+                digest = download(url, archive_path, name)
+                if digest is not None:
+                    break
+            else:
+                continue
+            break
+        else:
+            raise Failure(f"no Ren'Py {release} SDK found under {base}/; check the version")
+
+        want = sha256_of(checksums, name)
+        if want is None:
+            print(f"note: {base}/{folder}/ publishes no SHA-256 for {name}; "
+                  "relying on HTTPS alone", file=sys.stderr)
+        elif digest != want:
+            raise Failure(f"{name} does not match the SHA-256 in its checksums.txt; "
+                          "not installing it")
+
+        print(f"Unpacking {name}")
+        unpacked = stage / "unpacked"
+        unpacked.mkdir()
+        tops = set()
+        extra = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+        with tarfile.open(archive_path, "r|bz2") as archive:
+            archive.extractall(unpacked, members=safe_members(archive, unpacked, tops), **extra)
+        if not tops:
+            raise Failure(f"{name} is empty")
+        sdk = unpacked / tops.pop()
+        archive_path.unlink()
+
+        status_sdk, sdk_version = lib('is_renpy_sdk "$1" && renpy_version "$1"', str(sdk))
+        if status_sdk != 0:
+            raise Failure(f"{name} holds no Ren'Py SDK with a Linux runtime for "
+                          f"{platform.machine()}")
+        if renpy_release(sdk_version) != release:
+            raise Failure(f"{name} holds Ren'Py {sdk_version}, not {release}")
+        target = data / (sdk.name if sdk.name.startswith("renpy") else f"renpy-{folder}-sdk")
+        if target.exists():
+            raise Failure(f"{target} is in the way but is no Ren'Py {release} SDK; "
+                          "remove it first")
+        sdk.rename(target)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    print(f"Installed the Ren'Py {sdk_version} SDK in {target}")
+
+
+# ---- a game folder ----------------------------------------------------------
+
+NEED_QUERY = r'''
+d="$1"
+if renpy_windows_only "$d"; then
+    v="$(renpy_version "$d")"
+    printf 'renpy\t%s\t\t%s\n' "$(renpy_release "$v")" "$(find_renpy_sdk "$v" || true)"
+elif godot_windows_only "$d"; then
+    printf 'godot\t%s\t%s\t%s\n' "$(godot_release "$R_GODOT_VERSION")" "$R_GODOT_UNSUPPORTED" \
+        "$(find_godot_runtime "$R_GODOT_VERSION" || true)"
+else
+    exit 3
+fi
+'''
+
+GODOT_WHY = {
+    "encrypted": "its pack is encrypted",
+    "extension": "it ships the Windows library of a native extension",
+    "dotnet": "it is a C#/.NET build",
+    "format": "its pack format is not one sandbox-game can read",
+}
+
+
+def game_need(folder):
+    """What a Windows-only Ren'Py or Godot game needs to run natively:
+    {engine, version (the download's), reason (why it cannot, or ""),
+    installed (the runtime found, or "")}, or None for any other game."""
+    if not os.path.isdir(folder):
+        raise Failure(f"not a folder: {folder}")
+    status, out = lib(NEED_QUERY, os.path.abspath(folder), strip=False)
+    if status != 0:
+        return None
+    engine, version, reason, installed = (out.rstrip("\n").split("\t") + [""] * 4)[:4]
+    if reason.startswith("dll "):
+        reason = f"it ships a Windows DLL of its own ({reason[4:]})"
+    else:
+        reason = GODOT_WHY.get(reason, reason)
+    return dict(engine=engine, version=version, reason=reason, installed=installed)
+
+
+def get_for_game(folder):
+    need = game_need(folder)
+    if need is None:
+        raise Failure("not a Windows-only Ren'Py or Godot game, so it needs no runtime "
+                      f"from here: {folder}")
+    if need["reason"]:
+        raise Failure(f"this Godot {need['version']} game cannot run on the official runtime: "
+                      f"{need['reason']}. It runs under Proton instead.")
+    (get_renpy if need["engine"] == "renpy" else get_godot)(need["version"])
+
+
+# ---- what is installed ------------------------------------------------------
+
+LIST_QUERY = r'''
+godot_runtime_entries | while IFS=$'\t' read -r v k s p; do
+    printf 'godot\t%s\t%s\t%s\t%s\n' "$v" "$s" "$k" "$p"
+done
+renpy_sdks | while IFS= read -r d; do
+    printf 'renpy\t%s\tsdk\tsdk\t%s\n' "$(renpy_version "$d" || true)" "$d"
+done
+'''
+
+
+def removable(folder):
+    """Only what this installs, or what was unpacked the same way by hand:
+    godot-*-runtime/ and renpy-*/ directly in the data folder. The Godot
+    editor's templates and runtimes elsewhere are not this tool's to remove."""
+    path = Path(folder)
+    if path.is_symlink() or not path.is_dir():
+        return False
+    if os.path.realpath(path.parent) != os.path.realpath(data_home()):
+        return False
+    return bool(re.fullmatch(r"godot-.+-runtime|renpy-.+", path.name))
+
+
+def installed():
+    """Every runtime sandbox-game would find, as dicts: engine, version,
+    status, kind, folder (a template folder, an SDK, or an editor binary)
+    and removable."""
+    _, out = lib(LIST_QUERY)
+    found = []
+    for line in out.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 5:
+            continue
+        engine, version, status, kind, path = fields
+        folder = os.path.dirname(path) if engine == "godot" and kind == "template" else path
+        found.append(dict(engine=engine, version=version, status=status, kind=kind,
+                          folder=folder, removable=removable(folder)))
+    return found
+
+
+def remove(folder):
+    # The folder itself, as --list names it: never what a link leads to.
+    want = os.path.abspath(folder)
+    for entry in installed():
+        if entry["removable"] and os.path.abspath(entry["folder"]) == want \
+                and not os.path.islink(want):
+            break
+    else:
+        raise Failure(f"not a runtime this can remove: {folder}")
+    # Out of the way first, so no half-removed runtime is ever found.
+    stage = staging(data_home())
+    try:
+        os.rename(want, stage / "old")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    print(f"Removed {want}")
+
+
+USAGE = """usage: sandbox-get-runtime [--progress] GAME_FOLDER
+       sandbox-get-runtime [--progress] godot VERSION
+       sandbox-get-runtime [--progress] renpy VERSION
+       sandbox-get-runtime --list | --needs GAME_FOLDER | --remove FOLDER"""
+
+
+def main(argv):
+    sys.stdout.reconfigure(line_buffering=True)
+    if argv in (["-h"], ["--help"]):
+        print(USAGE)
+        print(__doc__.split("\n\n", 2)[2])
+        return 0
+    global MACHINE_PROGRESS
+    if argv[:1] == ["--progress"]:
+        MACHINE_PROGRESS = True
+        argv = argv[1:]
+    folder_only = argv[:1] == ["--"]
+    if folder_only:
+        argv = argv[1:]
+    # --needs and --remove take one folder, after an optional "--".
+    one_folder = len(argv) == 2 or (len(argv) == 3 and argv[1] == "--")
+    try:
+        if argv == ["--list"] and not folder_only:
+            for entry in installed():
+                print("\t".join((entry["engine"], entry["version"], entry["status"], entry["kind"],
+                                 entry["folder"], "1" if entry["removable"] else "0")))
+        elif argv[:1] == ["--needs"] and not folder_only and one_folder:
+            need = game_need(argv[-1])
+            if need is None:
+                return 3
+            print("\t".join((need["engine"], need["version"], need["reason"], need["installed"])))
+        elif argv[:1] == ["--remove"] and not folder_only and one_folder:
+            remove(argv[-1])
+        elif len(argv) == 2 and argv[0] == "godot" and not folder_only:
+            get_godot(argv[1])
+        elif len(argv) == 2 and argv[0] == "renpy" and not folder_only:
+            get_renpy(argv[1])
+        elif len(argv) == 1 and argv[0] in ("godot", "renpy") and not folder_only \
+                and not os.path.isdir(argv[0]):
+            print(USAGE, file=sys.stderr)
+            return 2
+        elif len(argv) == 1 and (folder_only or not argv[0].startswith("-")):
+            get_for_game(argv[0])
+        else:
+            print(USAGE, file=sys.stderr)
+            return 2
+    except Failure as e:
+        print(f"sandbox-get-runtime: {e}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, OSError, zipfile.BadZipFile, tarfile.TarError) as e:
+        print(f"sandbox-get-runtime: download failed: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

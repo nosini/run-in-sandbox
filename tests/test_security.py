@@ -294,7 +294,8 @@ class HostPythonTests(unittest.TestCase):
                "Stop sandboxed game", "sandbox-attach", "sandbox-manager-lib.py", "install.sh",
                "get-satellite.sh", "completions/sandbox-game", "completions/sandbox-attach")
     PYTHON_SCRIPTS = ("sandbox-seccomp", "sandbox-landlock", "sandbox-uid", "sandbox-game-icon",
-                      "sandbox-game-dialog", "sandbox-manager", "systemd-backend/install-systemd.py")
+                      "sandbox-game-dialog", "sandbox-manager", "sandbox-get-runtime",
+                      "systemd-backend/install-systemd.py")
 
     def test_every_python3_run_is_isolated(self):
         for name in self.SCRIPTS:
@@ -2530,6 +2531,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.recorded_args("--headless")             # makes the recorder
         result = self.cli("--headless", "--renpy", self.game, check=False)
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sandbox-get-runtime renpy 8.3.7", result.stderr)
         self.assertIn("https://www.renpy.org/dl/8.3.7/", result.stderr)
         self.assertIn("renpy-8.3.7-sdk.tar.bz2", result.stderr)
         # Another release will not do, named or found.
@@ -2641,6 +2643,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         result = self.cli("--headless", "--godot", self.game, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no Godot 4.2.2 runtime found", result.stderr)
+        self.assertIn("sandbox-get-runtime godot 4.2.2", result.stderr)
         self.assertIn("Godot_v4.2.2-stable_export_templates.tpz", result.stderr)
         self.assertIn("https://github.com/godotengine/godot-builds/releases/tag/4.2.2-stable",
                       result.stderr)

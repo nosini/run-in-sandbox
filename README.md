@@ -40,7 +40,7 @@ via mkxp-z — no Wine), Pixel Game Maker MV (natively, including encrypted
 games), and Windows `.exe` games via Proton. Ren'Py games released for Windows
 only run natively too, once the Ren'Py SDK of their version is unpacked, and
 so do Godot games exported for Windows only, once the official Linux runtime
-of their exact version is installed.
+of their exact version is installed. `sandbox-get-runtime` downloads either.
 
 ## Install
 
@@ -84,7 +84,7 @@ What goes where:
 
 | File | Installed to |
 |---|---|
-| `sandbox-manager`, `sandbox-game`, `sandbox-attach` | `~/.local/bin/` |
+| `sandbox-manager`, `sandbox-game`, `sandbox-attach`, `sandbox-get-runtime` | `~/.local/bin/` |
 | `sandbox-seccomp`, `sandbox-landlock`, `sandbox-game-lib`, `nwjs-casefold.js`, `sandbox-evb-unpack` and `sandbox-godot-pack` (mode 644) | `~/.local/lib/sandbox-game/` |
 | `sandbox-game-dialog`, `sandbox-game-icon` | `~/.local/lib/sandbox-game/` |
 | `sandbox-manager-lib.py` | `~/.local/lib/sandbox-game/` |
@@ -692,7 +692,16 @@ launcher. Everything else — the engine's own Python in `renpy/`, the game in
 `game/`, `NAME.py` and the Python library in `lib/` — is the same on every
 platform. The Ren'Py SDK of the same version holds both missing parts.
 
-Download the SDK of the game's version from
+`sandbox-get-runtime` downloads the SDK the game needs, checks it against the
+SHA-256 in the release's `checksums.txt`, and unpacks it into
+`~/.local/share/renpy-VERSION-sdk/`:
+
+```sh
+sandbox-get-runtime ~/Games/SomeRenpyGame     # reads the version from the game
+sandbox-get-runtime renpy 8.3.7               # or names it
+```
+
+By hand: download the SDK of the game's version from
 [renpy.org/dl](https://www.renpy.org/dl/), as `renpy-VERSION-sdk.tar.bz2`, and
 unpack it into `~/.local/share/`, which makes `renpy-VERSION-sdk/` there. The
 version is the first three numbers of `version` in the game's
@@ -734,11 +743,23 @@ such a game needs Proton.
 A Godot game exported for Windows is `NAME.exe` beside `NAME.pck`, or with the
 pack embedded at the end of `NAME.exe`. The official Linux release runtime
 loads `NAME.pck` from the folder of its own executable, so the game runs
-natively with the runtime of the same engine version. Install the export
-templates of that version; the Godot editor does it from **Editor > Manage
-Export Templates**, and the release archive works by hand.
+natively with the runtime of the same engine version.
 
-For Godot 4.x, download `Godot_v4.3-stable_export_templates.tpz` (or the
+`sandbox-get-runtime` installs that runtime. It reads only the Linux release
+runtime and `version.txt` out of the version's export templates on
+[godot-builds](https://github.com/godotengine/godot-builds/releases), about
+25 MB of the 1 GB archive, and checks each file's CRC-32 from the archive. They
+go into `~/.local/share/godot-VERSION-stable-runtime/`, apart from the Godot
+editor's own templates folder:
+
+```sh
+sandbox-get-runtime ~/Games/SomeGodotGame     # reads the version from the game
+sandbox-get-runtime godot 4.3                 # or names it: 4.4.1, 3.6, 4.5-rc2
+```
+
+The export templates of that version, installed by the Godot editor from
+**Editor > Manage Export Templates**, work as well. By hand, for Godot 4.x,
+download `Godot_v4.3-stable_export_templates.tpz` (or the
 game's version) from
 [godot-builds](https://github.com/godotengine/godot-builds/releases), then
 unpack its Linux runtime into the templates folder:

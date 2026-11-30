@@ -427,11 +427,11 @@ if [ -n "$EVB_EXE" ] && [ ! -e "$CAP/overlay/rw/.evb-unpacked" ]; then
 elif [ -n "$RENPY_MISSING" ]; then
     # A Ren'Py game released for Windows only runs under Proton until the SDK
     # of its version is unpacked; then it runs natively, as a Linux release.
-    msg "Launching ${BASE} under Proton. Unpacking the Ren'Py $RENPY_MISSING SDK into ~/.local/share/ runs it natively instead."
+    msg "Launching ${BASE} under Proton. To run it natively instead, get the Ren'Py $RENPY_MISSING SDK with: sandbox-get-runtime renpy $RENPY_MISSING"
 elif [ -n "$GODOT_MISSING" ]; then
     # The official runtime of the game's exact version runs it natively; until
     # its export templates are installed, Proton runs the Windows build.
-    msg "Launching ${BASE} under Proton. Installing the Godot $GODOT_MISSING export templates runs it natively instead."
+    msg "Launching ${BASE} under Proton. To run it natively instead, get the Godot $GODOT_MISSING runtime with: sandbox-get-runtime godot $GODOT_MISSING"
 else
     msg "Launching ${BASE}…"
 fi

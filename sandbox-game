@@ -1482,7 +1482,9 @@ if [ -n "$RENPY_SPEC" ]; then
     RENPY_RELEASE="$(renpy_release "$RENPY_VERSION")"
     [ -n "$RENPY_SDK" ] || {
         echo "no Ren'Py $RENPY_RELEASE SDK found; this game needs that version's" >&2
-        echo "Linux runtime. Download renpy-$RENPY_RELEASE-sdk.tar.bz2 from" >&2
+        echo "Linux runtime. Get it with" >&2
+        echo "  sandbox-get-runtime renpy $RENPY_RELEASE" >&2
+        echo "or download renpy-$RENPY_RELEASE-sdk.tar.bz2 from" >&2
         echo "  https://www.renpy.org/dl/$RENPY_RELEASE/" >&2
         echo "and unpack it into ~/.local/share/ (it makes renpy-$RENPY_RELEASE-sdk/ there)," >&2
         echo "or set RENPY_SDK_DIR=/path/to/the/sdk" >&2; exit 1; }
@@ -1571,7 +1573,9 @@ if [ -n "$GODOT_SPEC" ]; then
             godot_runtime_name="$(godot_runtime_names "${GODOT_VERSION%%.*}")"
             godot_runtime_name="${godot_runtime_name%%$'\n'*}"
             echo "no Godot $godot_release_name runtime found; this game needs that exact version's" >&2
-            echo "Linux runtime. Download Godot_v$godot_release_name-stable_export_templates.tpz from" >&2
+            echo "Linux runtime. Get it with" >&2
+            echo "  sandbox-get-runtime godot $godot_release_name" >&2
+            echo "or download Godot_v$godot_release_name-stable_export_templates.tpz from" >&2
             echo "  https://github.com/godotengine/godot-builds/releases/tag/$godot_release_name-stable" >&2
             echo "and unpack its Linux runtime into ~/.local/share/godot/$godot_tree/:" >&2
             echo "  unzip -j Godot_v$godot_release_name-stable_export_templates.tpz templates/$godot_runtime_name templates/version.txt -d ~/.local/share/godot/$godot_tree" >&2

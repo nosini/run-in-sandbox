@@ -3,7 +3,8 @@
 # sudo ./install.sh --systemd-backend UID...
 # sudo ./install.sh --uninstall-systemd-backend
 # sudo ./install.sh --selinux | --uninstall-selinux
-#   Install sandbox-game and sandbox-attach into ~/.local/bin, their helpers
+#   Install sandbox-game, sandbox-attach, sandbox-manager and
+#   sandbox-get-runtime into ~/.local/bin, their helpers
 #   (sandbox-seccomp, sandbox-landlock, sandbox-game-lib, nwjs-casefold.js,
 #   sandbox-evb-unpack) into
 #   ~/.local/lib/sandbox-game, and the Nautilus scripts, for the current user.
@@ -49,6 +50,7 @@ each() {
     "$@" 755 sandbox-game             "$BIN"
     "$@" 755 sandbox-attach           "$BIN"
     "$@" 755 sandbox-manager          "$BIN"
+    "$@" 755 sandbox-get-runtime      "$BIN"
     "$@" 755 sandbox-seccomp          "$HELPERS"
     "$@" 755 sandbox-landlock         "$HELPERS"
     "$@" 755 sandbox-uid              "$HELPERS"

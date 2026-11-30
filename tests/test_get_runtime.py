@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""sandbox-get-runtime against a local download site serving made-up Godot
+export templates and Ren'Py SDKs, honest and otherwise.
+
+Run: python3 -m unittest tests.test_get_runtime -v
+"""
+import hashlib
+import http.server
+import io
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_scripts_and_completions import godot_pack  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+ARCH = os.uname().machine
+
+
+class Site(http.server.ThreadingHTTPServer):
+    """FILES maps a path to bytes; RANGES says whether byte ranges are
+    served. REQUESTS records (path, Range header) per request."""
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.files, self.ranges, self.requests = {}, True, []
+
+    def handle_error(self, request, client_address):
+        # A client that read what it needed and hung up is no error.
+        if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            super().handle_error(request, client_address)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        site = self.server
+        rng = self.headers.get("Range")
+        site.requests.append((self.path, rng))
+        if self.path.endswith("/") and self.path not in site.files:
+            names = sorted({p[len(self.path):].split("/", 1)[0] + "/"
+                            for p in site.files if p.startswith(self.path)
+                            and "/" in p[len(self.path):]})
+            body = "".join(f'<a href="{n}">{n}</a>\n' for n in names).encode()
+        else:
+            body = site.files.get(self.path)
+        if body is None:
+            self.send_error(404)
+            return
+        match = re.fullmatch(r"bytes=(\d+)-(\d+)", rng or "")
+        if match and site.ranges:
+            start, end = int(match.group(1)), min(int(match.group(2)), len(body) - 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(body)}")
+            body = body[start:end + 1]
+        else:
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def templates_zip(version_txt, runtimes=None, padding=3 << 20):
+    """An export templates .tpz: version.txt, the Linux runtimes and a large
+    member that a ranged download must never fetch."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("templates/windows_release_x86_64.exe", os.urandom(padding))
+        for name in runtimes if runtimes is not None else (
+                "linux_release.x86_64", "linux_release.arm64",
+                "linux_x11_64_release", "linux_x11_arm64_release"):
+            z.writestr(f"templates/{name}", b"\x7fELF runtime " + name.encode())
+        z.writestr("templates/version.txt", version_txt)
+    return out.getvalue()
+
+
+def sdk_tar(top, version, extra=()):
+    """A Ren'Py SDK .tar.bz2 whose top folder is TOP; EXTRA are TarInfo,
+    bytes pairs appended after it."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:bz2") as tar:
+        def add(name, data=b"", mode=0o644, kind=tarfile.REGTYPE, link=""):
+            info = tarfile.TarInfo(name)
+            info.type, info.mode, info.linkname = kind, mode, link
+            info.size = len(data) if kind == tarfile.REGTYPE else 0
+            tar.addfile(info, io.BytesIO(data) if kind == tarfile.REGTYPE else None)
+        add(top, kind=tarfile.DIRTYPE, mode=0o755)
+        add(f"{top}/renpy.sh", b"#!/bin/sh\n", 0o4755)
+        add(f"{top}/renpy", kind=tarfile.DIRTYPE, mode=0o755)
+        add(f"{top}/renpy/vc_version.py", f"version = '{version}'\n".encode())
+        add(f"{top}/lib", kind=tarfile.DIRTYPE, mode=0o755)
+        add(f"{top}/lib/py3-linux-{ARCH}", kind=tarfile.DIRTYPE, mode=0o755)
+        add(f"{top}/lib/py3-linux-{ARCH}/renpy", b"\x7fELF", 0o775)
+        add(f"{top}/lib/python", kind=tarfile.SYMTYPE, link=f"py3-linux-{ARCH}")
+        for args in extra:
+            add(**args)
+    return out.getvalue()
+
+
+def checksums(name, data):
+    return (f"-----BEGIN PGP SIGNED MESSAGE-----\n\n# md5\n"
+            f"{hashlib.md5(data).hexdigest()} {name}\n\n# sha256\n"
+            f"{hashlib.sha256(data).hexdigest()} {name}\n")
+
+
+class GetRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="sandbox-get-runtime-")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.home = self.base / "home"
+        self.data = self.home / ".local" / "share"
+        self.data.mkdir(parents=True)
+        self.site = Site()
+        threading.Thread(target=self.site.serve_forever, daemon=True).start()
+        self.addCleanup(self.site.server_close)
+        self.addCleanup(self.site.shutdown)
+        url = f"http://127.0.0.1:{self.site.server_address[1]}"
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home),
+                    "SANDBOX_GODOT_DOWNLOADS": f"{url}/godot",
+                    "SANDBOX_RENPY_DOWNLOADS": f"{url}/renpy",
+                    "SANDBOX_GODOT_PACK": str(ROOT / "sandbox-godot-pack")}
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), *args],
+                              env=self.env, capture_output=True, text=True, timeout=60)
+
+    def lib(self, script, *args):
+        return subprocess.run(["bash", "-c", f'. "$1"; shift; {script}', "bash",
+                               str(ROOT / "sandbox-game-lib"), *args],
+                              env=self.env, capture_output=True, text=True).stdout.strip()
+
+    def serve_godot(self, tag, data):
+        name = f"Godot_v{tag}_export_templates.tpz"
+        self.site.files[f"/godot/{tag}/{name}"] = data
+
+    def serve_renpy(self, folder, data, sums=True, flavour="sdk"):
+        name = f"renpy-{folder}-{flavour}.tar.bz2"
+        self.site.files[f"/renpy/{folder}/{name}"] = data
+        if sums:
+            self.site.files[f"/renpy/{folder}/checksums.txt"] = checksums(name, data).encode()
+
+    # ---- Godot --------------------------------------------------------------
+
+    def test_godot_runtime_is_read_out_of_the_templates_by_range(self):
+        data = templates_zip("4.2.2.stable")
+        self.serve_godot("4.2.2-stable", data)
+        result = self.run_tool("godot", "4.2.2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        folder = self.data / "godot-4.2.2-stable-runtime"
+        runtime = folder / ("linux_release.arm64" if ARCH in ("aarch64", "arm64")
+                            else "linux_release.x86_64")
+        self.assertTrue(runtime.read_bytes().startswith(b"\x7fELF"))
+        self.assertEqual(runtime.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted([runtime.name, "version.txt"]))
+        self.assertEqual([p.name for p in self.data.iterdir()], [folder.name])
+        # sandbox-game finds it for a game of that version.
+        self.assertEqual(self.lib('find_godot_runtime "$1"', "4.2.2"), str(runtime))
+        # Every request was a range, and the padding was never fetched whole.
+        fetched = 0
+        for path, rng in self.site.requests:
+            self.assertIsNotNone(rng, path)
+            start, end = map(int, rng.removeprefix("bytes=").split("-"))
+            fetched += min(end, len(data) - 1) - start + 1
+        self.assertLess(fetched, len(data))
+        # Again: nothing to do.
+        self.site.requests.clear()
+        result = self.run_tool("godot", "4.2.2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already installed", result.stdout)
+        self.assertEqual(self.site.requests, [])
+
+    def test_godot_versions_name_the_release_and_3x_runtime(self):
+        self.serve_godot("3.6-stable", templates_zip("3.6.stable"))
+        self.serve_godot("4.5-rc2", templates_zip("4.5.rc2"))
+        self.assertEqual(self.run_tool("godot", "3.6.0").returncode, 0)
+        name = "linux_x11_arm64_release" if ARCH in ("aarch64", "arm64") else "linux_x11_64_release"
+        self.assertTrue((self.data / "godot-3.6-stable-runtime" / name).is_file())
+        self.assertEqual(self.run_tool("godot", "4.5-rc2").returncode, 0)
+        self.assertTrue((self.data / "godot-4.5-rc2-runtime" / "version.txt").is_file())
+        for bad in ("4", "4.x", "../4.3", "4.3-stable/../x"):
+            with self.subTest(bad):
+                result = self.run_tool("godot", bad)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("not a Godot version", result.stderr)
+
+    def test_godot_templates_that_do_not_fit_install_nothing(self):
+        cases = [
+            ("4.2.2", templates_zip("4.2.1.stable"), "holds Godot 4.2.1"),
+            ("4.2.3", templates_zip("4.2.3.stable", runtimes=()), "has no templates/"),
+            ("4.2.4", b"not a zip at all" * 100, "download failed"),
+            ("4.2.5", None, "no Godot 4.2.5-stable export templates"),
+        ]
+        for version, data, message in cases:
+            with self.subTest(version):
+                if data is not None:
+                    self.serve_godot(f"{version}-stable", data)
+                result = self.run_tool("godot", version)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_godot_without_byte_ranges_says_so(self):
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
+        self.site.ranges = False
+        result = self.run_tool("godot", "4.2.2")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not served in byte ranges", result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    # ---- Ren'Py -------------------------------------------------------------
+
+    def test_renpy_sdk_is_checked_and_unpacked(self):
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.24061811"))
+        # A full build number finds its release's folder.
+        result = self.run_tool("renpy", "8.3.7.24061811")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sdk = self.data / "renpy-8.3.7-sdk"
+        self.assertEqual(self.lib('find_renpy_sdk "$1"', "8.3.7"), str(sdk))
+        self.assertEqual(os.readlink(sdk / "lib" / "python"), f"py3-linux-{ARCH}")
+        # No setuid and no group write survive.
+        self.assertEqual((sdk / "renpy.sh").stat().st_mode & 0o7777, 0o755)
+        self.assertEqual((sdk / "lib" / f"py3-linux-{ARCH}" / "renpy").stat().st_mode & 0o777, 0o755)
+        self.assertEqual([p.name for p in self.data.iterdir()], [sdk.name])
+        result = self.run_tool("renpy", "8.3.7")
+        self.assertIn("already installed", result.stdout)
+
+    def test_renpy_build_folders_are_found_from_the_index(self):
+        # 6.99.14.3 is its own download folder; a game says 6.99.14.
+        self.serve_renpy("6.99.14.1", sdk_tar("renpy-6.99.14.1-sdk", "6.99.14.1"))
+        self.serve_renpy("6.99.14.3", sdk_tar("renpy-6.99.14.3-sdk", "6.99.14.3"), sums=False)
+        result = self.run_tool("renpy", "6.99.14")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("publishes no SHA-256", result.stderr)
+        self.assertTrue((self.data / "renpy-6.99.14.3-sdk" / "renpy.sh").is_file())
+
+    def test_renpy_archives_that_do_not_fit_install_nothing(self):
+        good = sdk_tar("renpy-8.3.7-sdk", "8.3.7.1")
+        outside = self.base / "outside"
+        cases = [
+            ("checksum", None, "does not match the SHA-256"),
+            ("version", sdk_tar("renpy-8.3.7-sdk", "8.3.6.1"), "holds Ren'Py 8.3.6.1, not 8.3.7"),
+            ("two tops", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1",
+                                 [dict(name="other/file", data=b"x")]), "more than one top folder"),
+            ("dot-dot", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1",
+                                [dict(name="renpy-8.3.7-sdk/../../outside", data=b"x")]),
+             "outside the SDK folder"),
+            ("absolute link", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1",
+                                      [dict(name="renpy-8.3.7-sdk/out", kind=tarfile.SYMTYPE,
+                                            link=str(outside))]), "link out of the SDK folder"),
+            ("link then through it", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
+                dict(name="renpy-8.3.7-sdk/up", kind=tarfile.SYMTYPE, link="../../../.."),
+            ]), "link out of the SDK folder"),
+            ("device", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1",
+                               [dict(name="renpy-8.3.7-sdk/dev", kind=tarfile.CHRTYPE)]),
+             "unexpected kind of entry"),
+            ("no linux runtime", None, "no Ren'Py SDK with a Linux runtime"),
+        ]
+        for label, data, message in cases:
+            with self.subTest(label):
+                if label == "checksum":
+                    self.serve_renpy("8.3.7", good)
+                    self.site.files["/renpy/8.3.7/checksums.txt"] = checksums(
+                        "renpy-8.3.7-sdk.tar.bz2", b"something else").encode()
+                elif label == "no linux runtime":
+                    out = io.BytesIO()
+                    with tarfile.open(fileobj=out, mode="w:bz2") as tar:
+                        info = tarfile.TarInfo("renpy-8.3.7-sdk/renpy.sh")
+                        tar.addfile(info, io.BytesIO(b""))
+                    self.serve_renpy("8.3.7", out.getvalue())
+                else:
+                    self.serve_renpy("8.3.7", data)
+                result = self.run_tool("renpy", "8.3.7")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(list(self.data.iterdir()), [])
+                self.assertFalse(outside.exists())
+
+    # ---- a game folder ------------------------------------------------------
+
+    def test_a_game_folder_gets_the_runtime_it_needs(self):
+        renpy = self.base / "-Novel"
+        for folder in ("renpy", "game"):
+            (renpy / folder).mkdir(parents=True)
+        (renpy / "Novel.py").write_text("")
+        (renpy / "Novel.exe").write_bytes(b"MZ")
+        (renpy / "renpy" / "vc_version.py").write_text("version = u'8.3.7.24061811'\n")
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.24061811"))
+        result = self.run_tool("--", str(renpy))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.data / "renpy-8.3.7-sdk").is_dir())
+
+        godot = self.base / "Quest"
+        godot.mkdir()
+        (godot / "Quest.exe").write_bytes(b"MZ")
+        (godot / "Quest.pck").write_bytes(godot_pack((4, 2, 2), files=[("res://project.binary", 0)]))
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
+        result = self.run_tool(str(godot))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.data / "godot-4.2.2-stable-runtime" / "version.txt").is_file())
+
+        (godot / "Quest.pck").write_bytes(godot_pack((4, 2, 2), flags=1))
+        result = self.run_tool(str(godot))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("its pack is encrypted", result.stderr)
+
+        other = self.base / "Other"
+        other.mkdir()
+        (other / "Other.exe").write_bytes(b"MZ")
+        result = self.run_tool(str(other))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not a Windows-only Ren'Py or Godot game", result.stderr)
+
+    # ---- the manager's interface --------------------------------------------
+
+    def godot_game(self, name="Quest", version=(4, 2, 2), flags=0):
+        game = self.base / name
+        game.mkdir()
+        (game / f"{name}.exe").write_bytes(b"MZ")
+        (game / f"{name}.pck").write_bytes(
+            godot_pack(version, files=[("res://project.binary", 0)], flags=flags))
+        return game
+
+    def test_needs_says_what_a_game_needs_and_whether_it_is_there(self):
+        game = self.godot_game()
+        result = self.run_tool("--needs", "--", str(game))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "godot\t4.2.2\t\t\n")
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
+        self.assertEqual(self.run_tool("godot", "4.2.2").returncode, 0)
+        fields = self.run_tool("--needs", str(game)).stdout.rstrip("\n").split("\t")
+        self.assertEqual(fields[:3], ["godot", "4.2.2", ""])
+        self.assertTrue(fields[3].startswith(str(self.data / "godot-4.2.2-stable-runtime")))
+        encrypted = self.godot_game("Locked", flags=1)
+        fields = self.run_tool("--needs", str(encrypted)).stdout.rstrip("\n").split("\t")
+        self.assertEqual(fields[:3], ["godot", "4.2.2", "its pack is encrypted"])
+        other = self.base / "Other"
+        other.mkdir()
+        result = self.run_tool("--needs", str(other))
+        self.assertEqual((result.returncode, result.stdout), (3, ""))
+
+    def test_list_and_remove_only_touch_their_own_folders(self):
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        self.assertEqual(self.run_tool("godot", "4.2.2").returncode, 0)
+        self.assertEqual(self.run_tool("renpy", "8.3.7").returncode, 0)
+        # The Godot editor's own templates: listed, never removable.
+        editor = self.data / "godot" / "export_templates" / "4.3.stable"
+        editor.mkdir(parents=True)
+        (editor / "version.txt").write_text("4.3.stable\n")
+        for name in ("linux_release.x86_64", "linux_release.arm64"):
+            (editor / name).write_bytes(b"\x7fELF")
+            (editor / name).chmod(0o755)
+        lines = self.run_tool("--list").stdout.splitlines()
+        rows = {tuple(line.split("\t")[i] for i in (0, 1, 4)): line.split("\t")[5] for line in lines}
+        self.assertEqual(rows, {
+            ("godot", "4.3.0", str(editor)): "0",
+            ("godot", "4.2.2", str(self.data / "godot-4.2.2-stable-runtime")): "1",
+            ("renpy", "8.3.7.1", str(self.data / "renpy-8.3.7-sdk")): "1",
+        })
+        result = self.run_tool("--remove", str(editor))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not a runtime this can remove", result.stderr)
+        self.assertTrue(editor.is_dir())
+        # A link to a runtime is not the runtime.
+        (self.base / "link").symlink_to(self.data / "renpy-8.3.7-sdk")
+        self.assertEqual(self.run_tool("--remove", str(self.base / "link")).returncode, 1)
+        for folder in ("godot-4.2.2-stable-runtime", "renpy-8.3.7-sdk"):
+            result = self.run_tool("--remove", "--", str(self.data / folder))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((self.data / folder).exists())
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), ["godot"])
+
+    def test_progress_lines_count_up_to_the_end(self):
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
+        result = self.run_tool("--progress", "godot", "4.2.2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        progress = [tuple(map(int, line.split()[1:])) for line in result.stdout.splitlines()
+                    if line.startswith("progress ")]
+        self.assertTrue(progress)
+        done, total = progress[-1]
+        self.assertEqual(done, total)
+        self.assertEqual([d for d, _ in progress], sorted(d for d, _ in progress))
+        self.assertIn("Installed the Godot 4.2.2 runtime", result.stdout)
+
+    def test_usage(self):
+        for args in ((), ("godot",), ("godot", "4.3", "x"), ("-x",)):
+            with self.subTest(args):
+                self.assertEqual(self.run_tool(*args).returncode, 2)
+        self.assertEqual(self.run_tool("--help").returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
