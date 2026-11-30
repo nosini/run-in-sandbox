@@ -10,7 +10,9 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -22,6 +24,55 @@ SAFE_PATH = "/usr/bin:/bin"
 
 def read(name):
     return (ROOT / name).read_text(encoding="utf-8")
+
+
+def godot_pack(version=(4, 2, 2), fmt=2, files=(), flags=0, at=0):
+    """A synthetic Godot pack; FILES are (path, file flags[, contents])
+    tuples. Written as Godot's exporter does: 4.x leaves out res://, every
+    path is padded with NULs to a multiple of four bytes, and the contents
+    follow the directory. AT is where the pack starts in the file holding it
+    (an .exe it is embedded in): 3.x counts file offsets from that file's
+    start, 4.0-4.3 from an absolute file base, 4.4 (flag 2) and later from
+    the pack's start."""
+    major, minor, patch = version
+    files = [(path, *rest) for path, *rest in files]
+    raws = []
+    for path, *_ in files:
+        if fmt != 1:
+            path = path.removeprefix("res://")
+        raw = path.encode("utf-8")
+        raws.append(raw + b"\0" * (-len(raw) % 4))
+    tail = 32 + (4 if fmt != 1 else 0)
+    directory_size = 4 + sum(4 + len(raw) + tail for raw in raws)
+    salt = b"\0" * 32 if fmt == 4 and flags & 1 and flags & 4 else b""
+    head = {1: 20 + 64, 2: 20 + 12 + 64}.get(fmt, 20 + 20 + len(salt))
+    data_start = head + directory_size          # from the pack's start
+    if fmt == 1:
+        file_base, offset_base = 0, at + data_start
+    elif fmt == 2 and not flags & 2:
+        file_base, offset_base = at + data_start, 0
+    else:
+        file_base, offset_base = data_start, 0
+
+    entries, data = [], b""
+    for raw, (path, *rest) in zip(raws, files):
+        file_flags = rest[0] if rest else 0
+        contents = rest[1] if len(rest) > 1 else b""
+        entry = (struct.pack("<I", len(raw)) + raw
+                 + struct.pack("<QQ16s", offset_base + len(data), len(contents), b"\0" * 16))
+        if fmt != 1:
+            entry += struct.pack("<I", file_flags)
+        entries.append(entry)
+        data += contents
+    directory = struct.pack("<I", len(files)) + b"".join(entries)
+
+    header = struct.pack("<4sIIII", b"GDPC", fmt, major, minor, patch)
+    if fmt == 1:
+        return header + b"\0" * (16 * 4) + directory + data
+    if fmt == 2:
+        return header + struct.pack("<IQ", flags, file_base) + b"\0" * (16 * 4) + directory + data
+    # Formats 3 and 4 put the directory at an offset from the pack's start.
+    return header + struct.pack("<IQQ", flags, file_base, head) + salt + directory + data
 
 
 def shell_function(name, path):
@@ -620,6 +671,180 @@ class CasefoldBackslashAndAsyncTests(ScriptTestCase):
         self.assertEqual(got["afterPromiseWrite"], "PROM")
 
 
+class GodotPackTests(ScriptTestCase):
+    """sandbox-godot-pack against packs built here, byte for byte."""
+
+    def run_pack(self, folder):
+        return subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-godot-pack"),
+                               str(folder)], capture_output=True, text=True, timeout=30)
+
+    def fields(self, folder):
+        result = self.run_pack(folder)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+    def game(self, name):
+        folder = self.base / name
+        folder.mkdir()
+        (folder / "Game.exe").write_bytes(b"MZ")
+        return folder
+
+    def test_each_pack_format_runs_with_a_separate_pack(self):
+        for fmt in (1, 2, 3, 4):
+            with self.subTest(fmt=fmt):
+                folder = self.game(f"fmt{fmt}")
+                (folder / "Game.pck").write_bytes(
+                    godot_pack(fmt=fmt, files=[("res://project.binary", 0)]))
+                fields = self.fields(folder)
+                self.assertEqual(fields["name"], "Game")
+                self.assertEqual(fields["exe"], "Game.exe")
+                self.assertEqual(fields["pack"], "Game.pck")
+                self.assertEqual(fields["version"], "4.2.2")
+                self.assertEqual(fields["format"], str(fmt))
+                self.assertNotIn("unsupported", fields)
+
+    def test_pack_embedded_in_the_exe_is_found(self):
+        folder = self.game("embedded")
+        pack = godot_pack(version=(4, 7, 2), fmt=4,
+                          files=[("res://project.binary", 0)])
+        (folder / "Game.exe").write_bytes(
+            b"MZ" + pack + struct.pack("<Q", len(pack)) + b"GDPC")
+        fields = self.fields(folder)
+        self.assertEqual(fields["pack"], "Game.exe")
+        self.assertEqual(fields["version"], "4.7.2")
+        self.assertEqual(fields["format"], "4")
+
+    def test_console_exe_is_never_the_game(self):
+        folder = self.game("console")
+        embedded = godot_pack(version=(4, 0, 0))
+        (folder / "Game.console.exe").write_bytes(
+            b"MZ" + embedded + struct.pack("<Q", len(embedded)) + b"GDPC")
+        (folder / "Game.pck").write_bytes(godot_pack(version=(4, 2, 2)))
+        fields = self.fields(folder)
+        self.assertEqual(fields["exe"], "Game.exe")
+        self.assertEqual(fields["version"], "4.2.2")
+        (folder / "Game.exe").unlink()
+        (folder / "Game.pck").unlink()
+        result = self.run_pack(folder)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_packs_the_runtime_cannot_run_say_why(self):
+        cases = [
+            ("encrypted directory", 2, 1, (), [], "encrypted"),
+            ("encrypted file", 2, 0, (("res://a.txt", 1),), [], "encrypted"),
+            ("gde script", 1, 0, (("res://a.gde", 0),), [], "encrypted"),
+            ("C# file", 2, 0, (("res://Script.cs", 0),), [], "dotnet"),
+            ("C# data folder", 2, 0, (), ["data_Game_windows_x86_64"], "dotnet"),
+            ("extra DLL", 2, 0, (), [], "dll extra.dll"),
+            ("unknown format", 9, 0, (), [], "format"),
+            ("sparse bundle", 3, 4, (), [], "format"),
+        ]
+        for index, (label, fmt, flags, files, folders, reason) in enumerate(cases):
+            with self.subTest(label):
+                folder = self.game(f"case{index}")
+                (folder / "Game.pck").write_bytes(
+                    godot_pack(fmt=fmt, flags=flags, files=files))
+                for name in folders:
+                    (folder / name).mkdir()
+                if label == "extra DLL":
+                    (folder / "extra.dll").write_bytes(b"MZ")
+                fields = self.fields(folder)
+                self.assertEqual(fields["unsupported"], reason)
+        # The graphics stack's DLLs are part of a normal export.
+        folder = self.game("allowed-dlls")
+        (folder / "Game.pck").write_bytes(godot_pack())
+        for name in ("libEGL.dll", "libGLESv2.dll", "D3D12Core.dll",
+                     "d3d12SDKLayers.dll", "dxil.dll"):
+            (folder / name).write_bytes(b"MZ")
+        self.assertNotIn("unsupported", self.fields(folder))
+
+    GDNLIB = (b'[general]\n\nsingleton=false\n\n[entry]\n\n'
+              b'Windows.64="res://addons/steam_api/win64/godot_steam_api.dll"\n'
+              b'X11.64="res://addons/steam_api/x11/libgodot_steam_api.so"\n\n'
+              b'[dependencies]\n\nWindows.64=[ "res://addons/steam_api/win64/steam_api64.dll" ]\n')
+    GDEXTENSION = (b'[configuration]\nentry_symbol = "probe_init"\n\n'
+                   b'[libraries]\nwindows.x86_64 = "res://bin/Probe.dll"\n')
+
+    def extension_game(self, label, fmt, flags, embedded, contents, shipped):
+        folder = self.game(label)
+        path = "res://addons/steam_api/steam_api.gdnlib" if fmt == 1 else "res://probe.gdextension"
+        files = [("res://project.binary", 0, b"binary"), (path, 0, contents),
+                 ("res://addons/steam_api/steam_api.gdns", 0, b"[gd_resource]")]
+        if embedded:
+            exe = b"MZ" + b"\0" * 62
+            pack = godot_pack(fmt=fmt, flags=flags, files=files, at=len(exe))
+            (folder / "Game.exe").write_bytes(exe + pack + struct.pack("<Q", len(pack)) + b"GDPC")
+        else:
+            (folder / "Game.pck").write_bytes(godot_pack(fmt=fmt, flags=flags, files=files))
+        for name in shipped:
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(b"MZ")
+        return self.fields(folder)
+
+    def test_an_extension_counts_only_when_its_windows_library_ships(self):
+        # Every way a file offset is counted: 3.x from the start of the file
+        # holding the pack, 4.0-4.3 from an absolute base, 4.4 relative (flag
+        # 2), 4.5 and later from the pack's start -- separate and embedded.
+        layouts = [(1, 0), (2, 0), (2, 2), (3, 2), (4, 2)]
+        for fmt, flags in layouts:
+            contents = self.GDNLIB if fmt == 1 else self.GDEXTENSION
+            library = "win64/STEAM_API64.DLL" if fmt == 1 else "bin/probe.dll"
+            for embedded in (False, True):
+                label = f"ext-{fmt}-{flags}-{int(embedded)}"
+                with self.subTest(fmt=fmt, flags=flags, embedded=embedded):
+                    # Shipped, in a subfolder and in another case: the game
+                    # loads it under Proton, and the Linux runtime cannot.
+                    fields = self.extension_game(label + "-shipped", fmt, flags, embedded,
+                                                 contents, [library])
+                    self.assertEqual(fields["unsupported"], "extension")
+                    # Not shipped (a Steam wrapper left in a build made for
+                    # elsewhere): it fails to load under Proton too.
+                    fields = self.extension_game(label + "-absent", fmt, flags, embedded,
+                                                 contents, [])
+                    self.assertNotIn("unsupported", fields)
+
+    def test_an_unreadable_extension_file_counts_as_shipped(self):
+        cases = [
+            ("binary", 2, 0, b"RSRC\0\0\0\0"),                 # no [entry]/[libraries]
+            ("encrypted file", 2, 1, self.GDEXTENSION),
+            ("huge", 2, 0, b"[libraries]\n" + b"#" * (1 << 17)),
+        ]
+        for label, fmt, file_flags, contents in cases:
+            with self.subTest(label):
+                folder = self.game("unreadable-" + label.replace(" ", "-"))
+                (folder / "Game.pck").write_bytes(godot_pack(
+                    fmt=fmt, files=[("res://x.gdextension", file_flags, contents)]))
+                fields = self.fields(folder)
+                self.assertIn(fields.get("unsupported"), ("extension", "encrypted"))
+        # An offset past the end of the pack is not followed.
+        folder = self.game("past-the-end")
+        pack = bytearray(godot_pack(files=[("res://x.gdextension", 0, self.GDEXTENSION)]))
+        pack = bytes(pack[:-len(self.GDEXTENSION)])
+        (folder / "Game.pck").write_bytes(pack)
+        self.assertEqual(self.fields(folder)["unsupported"], "extension")
+
+    def test_a_truncated_directory_is_a_format_problem(self):
+        folder = self.game("truncated")
+        pack = godot_pack(files=[("res://project.binary", 0)])
+        (folder / "Game.pck").write_bytes(pack[:-4])
+        fields = self.fields(folder)
+        self.assertEqual(fields["format"], "2")
+        self.assertEqual(fields["unsupported"], "format")
+
+    def test_non_godot_folders_exit_three(self):
+        empty = self.base / "empty"
+        empty.mkdir()
+        result = self.run_pack(empty)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stdout, "")
+        wrong = self.game("wrong-magic")
+        (wrong / "Game.pck").write_bytes(b"not a pack")
+        result = self.run_pack(wrong)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertEqual(result.stdout, "")
+
+
 class CompletionTests(ScriptTestCase):
     def setUp(self):
         super().setUp()
@@ -839,7 +1064,7 @@ class CompletionTests(ScriptTestCase):
                          ["--wayland", "--wayland-x11", "--x11-backend", "--x11-exe",
                           "--gamescope", "--host-x11", "--headless", "--proton",
                           "--mod-loaders", "--steam", "--hide-tray", "--mkxp",
-                          "--nwjs-version", "--pgmmv", "--renpy", "--dotnet", "--with-proton",
+                          "--nwjs-version", "--pgmmv", "--renpy", "--godot", "--dotnet", "--with-proton",
                           "--net", "--allow-lan", "--lan", "--mac-vendor", "--hosts",
                           "--add-host", "--hosts-writable", "--ro", "--require",
                           "--name", "--env", "--mangohud", "--hdr", "--list", "--stop",
@@ -878,6 +1103,12 @@ class CompletionTests(ScriptTestCase):
                                        "sandbox-game",
                                        f"--nwjs-version={self.base}/nw"),
                          [str(nwjs_dir)])
+        godot_dir = self.base / "godot-dir"
+        godot_dir.mkdir()
+        self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
+                                       "sandbox-game",
+                                       f"--godot={self.base}/god"),
+                         [str(godot_dir)])
         # A path value that names nothing completes no runner either.
         self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
                                        "sandbox-game", "--proton=/path"),
@@ -1190,6 +1421,140 @@ class SharedLibTests(ScriptTestCase):
                 result = self.lib(body, str(game))
                 self.assertNotIn("windows only: yes", result.stdout)
                 self.assertIn("engine: proton", result.stdout)
+
+    def test_godot_runtimes_are_found_and_ranked(self):
+        home = self.base / "home"
+        share = home / ".local" / "share"
+        opt = home / ".local" / "opt"
+        arch = os.uname().machine
+        four = "linux_release.arm64" if arch in ("aarch64", "arm64") else "linux_release.x86_64"
+        three = ("linux_x11_arm64_release" if arch in ("aarch64", "arm64")
+                 else "linux_x11_64_release")
+        editor_suffix = "linux.arm64" if arch in ("aarch64", "arm64") else "linux.x86_64"
+        env = {**os.environ, "HOME": str(home), "XDG_DATA_HOME": str(share),
+               "PATH": SAFE_PATH}
+
+        def template(root, folder, version, name, executable=True):
+            directory = root / folder
+            directory.mkdir(parents=True)
+            (directory / "version.txt").write_text(version + "\n")
+            runtime = directory / name
+            runtime.write_text("#!/bin/sh\n")
+            if executable:
+                runtime.chmod(0o755)
+            return directory
+
+        def editor(folder, version, status="stable", executable=True):
+            directory = opt / folder
+            directory.mkdir(parents=True)
+            runtime = directory / f"Godot_v{version}-{status}_{editor_suffix}"
+            runtime.write_text("#!/bin/sh\n")
+            if executable:
+                runtime.chmod(0o755)
+            return runtime
+
+        templates = share / "godot" / "export_templates"
+        stable = template(templates, "4.3.stable", "4.3.stable", four)
+        template(templates, "4.3.stable.mono", "4.3.stable.mono", four)
+        template(templates, "4.4.stable", "4.4.stable", four, executable=False)
+        old = template(share / "godot" / "templates", "3.6.stable", "3.6.stable", three)
+        editor("godot-4.1.3", "4.1.3")
+        result = self.lib('godot_runtimes\n'
+                          'printf "find43: %s\\n" "$(find_godot_runtime 4.3.0)"\n'
+                          'printf "find41: %s\\n" "$(find_godot_runtime 4.1.3)"\n'
+                          'printf "find99: %s\\n" "$(find_godot_runtime 9.9.9 || true)"\n',
+                          env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(set(lines[:3]), {
+            f"4.3.0\ttemplate\t{stable / four}",
+            f"3.6.0\ttemplate\t{old / three}",
+            f"4.1.3\teditor\t{opt / 'godot-4.1.3' / f'Godot_v4.1.3-stable_{editor_suffix}'}",
+        })
+        self.assertIn(f"find43: {stable / four}", lines)
+        self.assertEqual(lines[-1], "find99: ")
+
+        # Stable before another status, a template before an editor.
+        stable_editor = editor("godot-4.3", "4.3")
+        template(templates, "4.4.rc1", "4.4.rc1", four)
+        stable_new = editor("godot-4.4", "4.4.1")
+        result = self.lib('printf "find43: %s\\n" "$(find_godot_runtime 4.3.0)"\n'
+                          'printf "find44: %s\\n" "$(find_godot_runtime 4.4.1)"\n',
+                          env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            f"find43: {stable / four}",        # a template beats a stable editor
+            f"find44: {stable_new}",           # stable beats an rc template
+        ])
+        self.assertNotEqual(str(stable / four), str(stable_editor))
+        rc = template(templates, "4.5.rc1", "4.5.rc1", four)
+        result = self.lib('printf "%s\\n" "$(find_godot_runtime 4.5.0)"', env=env)
+        self.assertEqual(result.stdout.strip(), str(rc / four))
+
+    def test_godot_library_helpers_and_a_dash_named_folder(self):
+        home = self.base / "home"
+        share = home / ".local" / "share"
+        arch = os.uname().machine
+        four = "linux_release.arm64" if arch in ("aarch64", "arm64") else "linux_release.x86_64"
+        three = ("linux_x11_arm64_release" if arch in ("aarch64", "arm64")
+                 else "linux_x11_64_release")
+        game = self.base / "-Name"
+        game.mkdir()
+        (game / "Name.exe").write_bytes(b"MZ")
+
+        def runtime(version):
+            parts = version.split(".")
+            release = ".".join(parts[:2] + ([parts[2]] if parts[2] != "0" else []))
+            tree = "templates" if parts[0] == "3" else "export_templates"
+            directory = share / "godot" / tree / f"{release}.stable"
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "version.txt").write_text(release + ".stable\n")
+            name = three if parts[0] == "3" else four
+            path = directory / name
+            path.write_text("#!/bin/sh\n")
+            path.chmod(0o755)
+
+        def pack(version):
+            major, minor, patch = (int(part) for part in version.split("."))
+            (game / "Name.pck").write_bytes(godot_pack((major, minor, patch)))
+
+        env = {**os.environ, "HOME": str(home), "XDG_DATA_HOME": str(share),
+               "PATH": SAFE_PATH}
+        body = ('godot_info "$1"\n'
+                'printf "name=%s version=%s unsupported=%s\\n" "$R_GODOT_NAME" "$R_GODOT_VERSION" "$R_GODOT_UNSUPPORTED"\n'
+                'godot_windows_only "$1" && echo "windows=yes"\n'
+                'godot_supported "$1" && echo "supported=yes"\n'
+                'godot_native "$1" && echo "native=yes"\n'
+                'godot_without_wayland "$1" && echo "x11-only=yes"\n'
+                'R_APPDIR=; R_GAMEDIR="$1"; game_engine "$1" auto; echo "engine=$R_ENGINE"\n'
+                'printf "release=%s/%s/%s\\n" "$(godot_release 3.6.0)" "$(godot_release 4.3.0)" "$(godot_release 4.4.1)"\n')
+        pack("4.2.2")
+        runtime("4.2.2")
+        result = self.lib(body, "-Name", cwd=self.base, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            "name=Name version=4.2.2 unsupported=", "windows=yes", "supported=yes",
+            "native=yes", "x11-only=yes", "engine=native", "release=3.6/4.3/4.4.1"])
+        pack("4.3.0")
+        runtime("4.3.0")
+        result = self.lib(body, "-Name", cwd=self.base, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("name=Name version=4.3.0 unsupported=", result.stdout)
+        self.assertNotIn("x11-only=yes", result.stdout)
+        self.assertIn("engine=native", result.stdout)
+        pack("3.6.0")
+        runtime("3.6.0")
+        result = self.lib(body, "-Name", cwd=self.base, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("x11-only=yes", result.stdout)
+        # Extra Windows DLLs are still a Windows-only export, but Proton's.
+        (game / "extra.dll").write_bytes(b"MZ")
+        result = self.lib(body, "-Name", cwd=self.base, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("unsupported=dll extra.dll", result.stdout)
+        self.assertNotIn("supported=yes", result.stdout)
+        self.assertIn("windows=yes", result.stdout)
+        self.assertIn("engine=proton", result.stdout)
 
     def test_uid_helper_is_resolved_when_the_lib_is_sourced_by_file_name(self):
         # ${BASH_SOURCE%/*} on a slashless name is the file itself; the helper

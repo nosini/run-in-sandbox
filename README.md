@@ -38,7 +38,9 @@ Five engines are handled without being told which is which: RPG Maker MV/MZ
 (NW.js), Ren'Py and other native `.sh` games, RPG Maker XP/VX/VX Ace (natively,
 via mkxp-z — no Wine), Pixel Game Maker MV (natively, including encrypted
 games), and Windows `.exe` games via Proton. Ren'Py games released for Windows
-only run natively too, once the Ren'Py SDK of their version is unpacked.
+only run natively too, once the Ren'Py SDK of their version is unpacked, and
+so do Godot games exported for Windows only, once the official Linux runtime
+of their exact version is installed.
 
 ## Install
 
@@ -83,7 +85,7 @@ What goes where:
 | File | Installed to |
 |---|---|
 | `sandbox-manager`, `sandbox-game`, `sandbox-attach` | `~/.local/bin/` |
-| `sandbox-seccomp`, `sandbox-landlock`, `sandbox-game-lib`, `nwjs-casefold.js` and `sandbox-evb-unpack` (mode 644) | `~/.local/lib/sandbox-game/` |
+| `sandbox-seccomp`, `sandbox-landlock`, `sandbox-game-lib`, `nwjs-casefold.js`, `sandbox-evb-unpack` and `sandbox-godot-pack` (mode 644) | `~/.local/lib/sandbox-game/` |
 | `sandbox-game-dialog`, `sandbox-game-icon` | `~/.local/lib/sandbox-game/` |
 | `sandbox-manager-lib.py` | `~/.local/lib/sandbox-game/` |
 | `eu.nosini.SandboxManager.desktop` | `~/.local/share/applications/` |
@@ -97,6 +99,7 @@ the preferences dialog and `sandbox-game` must agree on; it is kept out of the
 scripts directory, where Nautilus would list it as a menu entry of its own.
 `nwjs-casefold.js` goes into RPG Maker MV/MZ games, and `sandbox-evb-unpack`
 unpacks the ones that come packed into their `.exe` (see below).
+`sandbox-godot-pack` reads a Godot Windows export's pack header and directory.
 Each of them is looked for beside the script using it first, so a checkout
 runs as it is, then there, then on `PATH`. An earlier install kept them in
 `~/.local/bin/`; `install.sh` clears those copies out.
@@ -118,10 +121,11 @@ location remain visible under **All games** until their folder is located.
 Under each title the list shows what Play starts the game with, as
 **Overview → Runs with** does: RPG Maker MV/MZ on NW.js, RPG Maker
 XP/VX/VX Ace on mkxp-z, Pixel Game Maker MV on its Linux player, Ren'Py's
-own Linux build, another Linux program, or a Windows program under Proton,
+own Linux build, a Godot game on its official Linux runtime, another Linux
+program, or a Windows program under Proton,
 which **Launch with Proton** in the settings also chooses. The search matches
 this text as well as the title, so `mkxp` or `VX Ace` lists the games mkxp-z
-runs, and `renpy` the Ren'Py games. It names the engine family,
+runs, `renpy` the Ren'Py games, and `godot` the Godot games. It names the engine family,
 the same one the launcher goes by: the launcher does not tell XP, VX and
 VX Ace apart, nor MV and MZ. A game added by an older version has its engine
 detected once its folder is found, and keeps it.
@@ -720,6 +724,81 @@ This covers all three runtime layouts named above. It does not help a game
 that ships Windows-only Python modules (`.pyd` files) or DLLs of its own;
 such a game needs Proton.
 
+#### Godot games exported for Windows only — official export templates
+
+A Godot game exported for Windows is `NAME.exe` beside `NAME.pck`, or with the
+pack embedded at the end of `NAME.exe`. The official Linux release runtime
+loads `NAME.pck` from the folder of its own executable, so the game runs
+natively with the runtime of the same engine version. Install the export
+templates of that version; the Godot editor does it from **Editor > Manage
+Export Templates**, and the release archive works by hand.
+
+For Godot 4.x, download `Godot_v4.3-stable_export_templates.tpz` (or the
+game's version) from
+[godot-builds](https://github.com/godotengine/godot-builds/releases), then
+unpack its Linux runtime into the templates folder:
+
+```sh
+mkdir -p ~/.local/share/godot/export_templates/4.3.stable
+unzip -j Godot_v4.3-stable_export_templates.tpz \
+  templates/linux_release.x86_64 templates/version.txt \
+  -d ~/.local/share/godot/export_templates/4.3.stable
+```
+
+Godot 3.x uses `~/.local/share/godot/templates/3.6.stable/` and
+`templates/linux_x11_64_release`. On aarch64 the files are
+`linux_release.arm64` and `linux_x11_arm64_release`. Runtimes are found under
+`$XDG_DATA_HOME/godot/export_templates` (4.x) and `$XDG_DATA_HOME/godot/templates`
+(3.x), then under `godot*` in `~/.local/share`, `~/.local/opt`, `~`, `~/Games`
+and `/opt`, as a template folder itself or its `templates/` subfolder, and as
+editor binaries named `Godot_vX.Y.Z-stable_linux.x86_64` (3.x:
+`Godot_vX.Y.Z-stable_x11.64`). `GODOT_RUNTIME=/path/to/runtime` or
+`--godot=RUNTIME` picks one outright, a runtime file or a template folder;
+`GODOT_RUNTIME` wins over `--godot=RUNTIME`.
+
+The engine version must match exactly, major.minor.patch: a 4.4.1 pack on
+4.7.2 fails with "Binary GDScript is not compatible", and the reverse with
+"Pack version unsupported". Packs do not record stable or rc. An explicit
+runtime whose version can be read must match; one whose name and folder say
+nothing runs with a note.
+
+Right-click the game folder or its `.exe` and choose **Sandbox game**. A Godot
+Windows export is recognised by `NAME.exe` and its pack, with no `.sh` or Linux
+program of its own. With the runtime installed it starts natively and the
+library lists it as **Godot · Linux runtime**. Without it, and for exports the
+runtime cannot run, the game runs under Proton and is listed as **Godot ·
+Windows build · Proton**. **Refresh library** updates the label after
+installing or removing a runtime. From the shell:
+
+```sh
+sandbox-game --godot ~/Games/SomeGodotGame
+```
+
+Nothing is copied. The runtime is mounted read-only at `/game/NAME.x86_64` and
+the pack at `/game/NAME.pck`, unless the pack already has that exact name.
+Godot 4.x gets `--display-driver x11`, or `wayland` under `--wayland`; before
+4.3 there is no Wayland driver, so `--wayland` gives way to gamescope's private
+Xwayland. 3.x has no display-driver option and starts on X11. `--headless`
+adds no driver.
+
+C# builds and encrypted packs stay on Proton, as do games with extra DLLs
+beside the executable (the graphics stack's `libEGL.dll`, `libGLESv2.dll`,
+`D3D12Core.dll`, `d3d12SDKLayers.dll` and `dxil.dll` are fine), versions
+without an official runtime, and games made with a custom engine build. Use
+`--proton` or **Launch with Proton** for those.
+
+A native extension (a GDNative `.gdnlib` in 3.x, a `.gdextension` in 4.x)
+keeps a game on Proton when the Windows library it names ships with the game,
+anywhere in its folder: the Linux runtime cannot load that. Some exports carry
+an extension without its library, such as a Steam wrapper left in a build sold
+elsewhere. Under Proton it fails to load as well and the game goes on
+without it, so such a game runs natively like any other.
+
+Saves made under Proton carry over: when the sandbox's Wine prefix has
+`AppData\Roaming\Godot`, that folder is bound at `~/.local/share/godot` for
+the native game. This covers Godot's default user data folder only; a project
+that sets a custom user folder keeps its saves under Proton.
+
 #### Native programs that need .NET, or run Wine themselves
 
 Some games come with a Linux launcher of their own, written in .NET, that
@@ -772,7 +851,10 @@ shipping both a `.sh` and a `.exe` runs the Linux build rather than emulating
 the Windows one, and an RPG Maker VX Ace game runs under mkxp-z rather than
 dragging its `Game.exe` through Wine. A Ren'Py game released for Windows only
 runs natively once its SDK is unpacked; see [Ren'Py games released for Windows
-only](#renpy-games-released-for-windows-only--renpy-sdk). Pixel Game Maker MV games use the Linux
+only](#renpy-games-released-for-windows-only--renpy-sdk). A Godot game exported
+for Windows also runs natively once the official runtime of its exact version
+is installed; see [Godot games exported for Windows only](#godot-games-exported-for-windows-only--official-export-templates).
+Pixel Game Maker MV games use the Linux
 player when their project data is present, including when selecting `player.exe`.
 `.exe` files are looked for at the top
 level first, then deeper — past a top level with nothing but junk
@@ -798,8 +880,9 @@ Changing the launcher updates the controls in that same window. The display is
 one choice, each entry saying what happens: native Wayland; native Wayland in
 gamescope; X11 in gamescope (private Xwayland); or the host X server. Only
 what the game can do is offered — a Windows game does not get Wayland in
-gamescope, which Wine's Wayland driver cannot use, and a Ren'Py build without
-SDL's Wayland driver gets only the X11 entries — and a setting it cannot have
+gamescope, which Wine's Wayland driver cannot use, a Ren'Py build without
+SDL's Wayland driver gets only the X11 entries, and so does a Godot build
+before 4.3 — and a setting it cannot have
 opens as what it gets instead. The Proton version and mod loaders are asked for
 Windows games only; the NW.js version, whether file names ignore case, and what
 WebGL runs on, for RPG Maker MV/MZ only. Kawariki is asked for mkxp-z games.
@@ -867,7 +950,7 @@ sandbox-game [--wayland] [--name NAME] [--mangohud] [--gamescope[=ARGS]]
              [--dotnet[=DIR]] [--with-proton[=VER]] [--net [--allow-lan LIST|--lan]]
              [--hosts] [--add-host "ADDR NAME..."] [--hosts-writable]
              [--nwjs-version=VER]
-             [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]|--mkxp[=DIR]|--pgmmv[=DIR]|--renpy[=SDK]]
+             [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]|--mkxp[=DIR]|--pgmmv[=DIR]|--renpy[=SDK]|--godot[=RUNTIME]]
              GAMEDIR CMD...
 sandbox-game --stop NAME | --stop-all
 sandbox-game --list | --reset-install NAME | --delete NAME | --list-nwjs
@@ -887,6 +970,7 @@ sandbox-game --proton=GE-Proton11 ~/Games/Foo /game/bin/foo.exe -windowed
 sandbox-game --mkxp ~/Games/SomeVXAceGame          # CMD omitted: the runtime is the program
 sandbox-game --pgmmv ~/Games/SomePixelGameMakerGame
 sandbox-game --renpy ~/Games/SomeWindowsOnlyRenpyGame   # the Linux runtime of its Ren'Py SDK
+sandbox-game --godot ~/Games/SomeWindowsOnlyGodotGame   # the official runtime of its version
 sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/game.x86_64
 ```
 
@@ -919,6 +1003,7 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--nwjs-version=VER` | the NW.js build for an RPG Maker MV/MZ game, by the version in its directory name; `NWJS_DIR` still wins |
 | `--pgmmv[=DIR]` | run a Pixel Game Maker MV game natively; `CMD` is optional and supplies extra player arguments |
 | `--renpy[=SDK]` | run a Ren'Py game released for Windows only natively, on the Linux runtime of the Ren'Py SDK of its version; `CMD` is optional and supplies arguments for the game; see [Ren'Py games released for Windows only](#renpy-games-released-for-windows-only--renpy-sdk) |
+| `--godot[=RUNTIME]` | run a Godot game exported for Windows natively, on the official Linux runtime of its exact version; `RUNTIME` is a runtime file or a template folder, and `CMD` is optional and supplies arguments for the game; see [Godot games exported for Windows only](#godot-games-exported-for-windows-only--official-export-templates) |
 | `--env K=V` | set a variable inside the sandbox; repeatable, applied last so it wins |
 | `--ro SRC DST` | bind something else in read-only |
 | `--print-name` | print the sandbox name for a directory and exit |
@@ -1173,7 +1258,8 @@ fixed `/usr/bin:/bin` search path, private XDG directories, locale/timezone/term
 settings and the selected display variables. Tokens, session-bus addresses and
 loader overrides are not inherited; pass necessary game-specific settings with
 `--env KEY=VALUE`. Variables read on the host still work: the runtime
-discovery ones (`PROTON_DIR`, `MKXP_DIR`, `KAWARIKI_DIR`, `NWJS_DIR`), `SANDBOX_TOOLS_DIR`,
+discovery ones (`PROTON_DIR`, `MKXP_DIR`, `KAWARIKI_DIR`, `NWJS_DIR`,
+`GODOT_RUNTIME`), `SANDBOX_TOOLS_DIR`,
 `SANDBOX_SECCOMP`, `SANDBOX_GPU_CARD` and `SANDBOX_X11_TIMEOUT`, and
 `MANGOHUD=1` still selects the overlay.
 

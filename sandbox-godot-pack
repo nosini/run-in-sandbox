@@ -1,0 +1,327 @@
+#!/usr/bin/env -S python3 -I
+"""Say how a Godot Windows export can run on the official Linux runtime.
+
+A Godot Windows export is NAME.exe beside NAME.pck, or with the pack embedded
+at the end of NAME.exe. The official Linux runtime of the same version loads
+<its own file name minus the last extension>.pck from its own folder, so it
+needs only the pack and the matching engine version.
+
+    sandbox-godot-pack GAMEDIR
+
+writes key=value lines for the top level of GAMEDIR: name, exe, pack, version,
+format, and unsupported=REASON when the export cannot run natively. Exits 0
+when it is a Godot Windows export, 3 when it is not, 1 on errors.
+
+The files are a game's own, untrusted: nothing follows a symbolic link, only
+regular files are opened, and every read stays inside the file. A pack's
+directory is read just far enough to name its files and their flags.
+"""
+import os
+import re
+import stat
+import struct
+import sys
+
+MAGIC = b"GDPC"
+NOT_GODOT = 3
+MAX_ENTRIES = 1_000_000
+MAX_PATH = 4096
+# DLLs every Godot Windows export may carry from its graphics stack.
+ALLOWED_DLLS = {"libegl.dll", "libglesv2.dll", "d3d12core.dll",
+                "d3d12sdklayers.dll", "dxil.dll"}
+
+
+class HeaderError(Exception):
+    """The pack is too short to hold its header."""
+
+
+class Corrupt(Exception):
+    """The directory is past the end of the file or otherwise unreadable."""
+
+
+def read_at(fd, offset, size):
+    """Read exactly SIZE bytes at OFFSET, never past the file's end."""
+    data = os.pread(fd, size, offset)
+    if len(data) != size:
+        raise Corrupt("truncated pack")
+    return data
+
+
+def u32(fd, offset):
+    return struct.unpack("<I", read_at(fd, offset, 4))[0]
+
+
+def u64(fd, offset):
+    return struct.unpack("<Q", read_at(fd, offset, 8))[0]
+
+
+def open_file(path):
+    """Open a regular file without following a link: (fd, size)."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"not a regular file: {path}")
+        return fd, info.st_size
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def top_level(directory):
+    """Regular files and real folders at the top of DIRECTORY, sorted."""
+    files, folders = [], []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    files.append(entry.name)
+                elif entry.is_dir(follow_symlinks=False):
+                    folders.append(entry.name)
+            except OSError:
+                continue
+    return sorted(files), sorted(folders)
+
+
+def starts_with_magic(path):
+    try:
+        fd, size = open_file(path)
+    except OSError:
+        return False
+    try:
+        return size >= 4 and os.pread(fd, 4, 0) == MAGIC
+    finally:
+        os.close(fd)
+
+
+def embedded_start(fd, size):
+    """Where NAME.exe's embedded pack starts, or None when it has none."""
+    if size < 16 or os.pread(fd, 4, size - 4) != MAGIC:
+        return None
+    raw = os.pread(fd, 8, size - 12)
+    if len(raw) != 8:
+        return None
+    start = size - 12 - struct.unpack("<Q", raw)[0]
+    if start < 0 or start + 4 > size:
+        return None
+    if os.pread(fd, 4, start) != MAGIC:
+        return None
+    return start
+
+
+def choose_pack(directory, files):
+    """(exe, pack, pack start) for the first launchable pair, or None."""
+    pcks = [name for name in files if name.casefold().endswith(".pck")]
+    exes = [name for name in files
+            if name.casefold().endswith(".exe")
+            and not name.casefold().endswith(".console.exe")]
+    for exe in exes:
+        stem = exe[:-4].casefold()
+        for pck in pcks:
+            if pck[:-4].casefold() != stem:
+                continue
+            if starts_with_magic(os.path.join(directory, pck)):
+                return exe, pck, 0
+    for exe in exes:
+        path = os.path.join(directory, exe)
+        try:
+            fd, size = open_file(path)
+        except OSError:
+            continue
+        try:
+            start = embedded_start(fd, size)
+        finally:
+            os.close(fd)
+        if start is not None:
+            return exe, exe, start
+    return None
+
+
+def scan_directory(fd, size, offset, fmt):
+    """What the pack's directory says: (encrypted, dotnet, libraries), the
+    last being (offset, size, file flags) of each .gdnlib (3.x) and
+    .gdextension (4.x) file, the ones that name native libraries."""
+    if offset < 0 or offset + 4 > size:
+        raise Corrupt("truncated pack directory")
+    count = u32(fd, offset)
+    if count > MAX_ENTRIES:
+        raise Corrupt("too many pack entries")
+    offset += 4
+    # ofs, size, md5, and in formats 2 and later the file's flags.
+    tail = 8 + 8 + 16 + (4 if fmt in (2, 3, 4) else 0)
+    encrypted = dotnet = False
+    libraries = []
+    for _ in range(count):
+        path_len = u32(fd, offset)
+        offset += 4
+        if path_len > MAX_PATH:
+            raise Corrupt("pack path too long")
+        if offset + path_len > size:
+            raise Corrupt("truncated pack path")
+        # Godot pads each path with NULs to a multiple of four bytes, and 4.x
+        # leaves out the res:// prefix that 3.x keeps.
+        path = read_at(fd, offset, path_len).rstrip(b"\0").decode("utf-8", "replace").casefold()
+        path = path.removeprefix("res://")
+        offset += path_len
+        if offset + tail > size:
+            raise Corrupt("truncated pack entry")
+        file_ofs, file_size = struct.unpack("<QQ", read_at(fd, offset, 16))
+        file_flags = u32(fd, offset + 32) if fmt in (2, 3, 4) else 0
+        if file_flags & 1:
+            encrypted = True
+        offset += tail
+        if path.endswith(".gde"):
+            encrypted = True
+        # .gdns files and 4.x's extension list only point at these.
+        if path.endswith((".gdextension", ".gdnlib")):
+            libraries.append((file_ofs, file_size, file_flags))
+        if path.endswith(".cs"):
+            dotnet = True
+    return encrypted, dotnet, libraries
+
+
+def windows_libraries(text):
+    """The .dll files a .gdnlib or .gdextension names, by file name, or None
+    when the text is not such a file (a binary resource, say)."""
+    if not re.search(r"^\s*\[(entry|libraries)\]", text, re.M):
+        return None
+    return {name.rsplit("/", 1)[-1].casefold()
+            for name in re.findall(r'"([^"\n]*\.dll)"', text, re.I)}
+
+
+def shipped_files(directory, depth=4, limit=50_000):
+    """Names (casefolded) of the regular files in DIRECTORY, a few levels
+    down, without following links."""
+    names, folders, seen = set(), [(directory, 0)], 0
+    while folders:
+        folder, level = folders.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    seen += 1
+                    if seen > limit:
+                        return names
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            names.add(entry.name.casefold())
+                        elif level < depth and entry.is_dir(follow_symlinks=False):
+                            folders.append((entry.path, level + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return names
+
+
+def extension_shipped(fd, size, base, libraries, directory):
+    """Whether a native extension can load on Windows: its Windows library
+    is in the game folder. An export that names one but ships none (a Steam
+    wrapper left in a build made for elsewhere) runs without it under Proton
+    too, and so the same on Linux. Anything this cannot read counts as
+    shipped."""
+    wanted = set()
+    for file_ofs, file_size, file_flags in libraries:
+        start = base + file_ofs
+        if file_flags & 1 or file_size > 1 << 16 or start < 0 or start + file_size > size:
+            return True
+        names = windows_libraries(read_at(fd, start, file_size).decode("utf-8", "replace"))
+        if names is None:
+            return True
+        wanted |= names
+    return bool(wanted & shipped_files(directory))
+
+
+def inspect_pack(fd, size, start, directory_path):
+    """(version, format, unsupported reason) from the pack at START."""
+    header = os.pread(fd, 20, start)
+    if len(header) != 20 or header[:4] != MAGIC:
+        raise HeaderError("truncated pack header")
+    _, fmt, major, minor, patch = struct.unpack("<4sIIII", header)
+    version = f"{major}.{minor}.{patch}"
+    flags = 0
+    try:
+        # Where file offsets count from: 3.x writes them from the start of
+        # the file holding the pack, 4.x from a file base, itself counted
+        # from the pack's start from 4.4 (a flag) and always from 4.5.
+        if fmt == 1:
+            # 16 reserved words, then the file count.
+            directory = start + 20 + 16 * 4
+            base = 0
+        elif fmt == 2:
+            flags = u32(fd, start + 20)
+            # flags, file base, 16 reserved words, then the file count.
+            directory = start + 20 + 4 + 8 + 16 * 4
+            base = u64(fd, start + 24) + (start if flags & 2 else 0)
+        elif fmt in (3, 4):
+            flags = u32(fd, start + 20)
+            # flags, file base, then the directory's offset from the pack.
+            directory = start + u64(fd, start + 32)
+            base = start + u64(fd, start + 24)
+        else:
+            return version, fmt, "format"
+        if flags & 1:
+            # The directory itself is encrypted, so it cannot be read.
+            return version, fmt, "encrypted"
+        if flags & 4:
+            return version, fmt, "format"     # a sparse bundle
+        encrypted, dotnet, libraries = scan_directory(fd, size, directory, fmt)
+        extension = bool(libraries) and extension_shipped(fd, size, base, libraries, directory_path)
+    except Corrupt:
+        return version, fmt, "format"
+    if encrypted:
+        return version, fmt, "encrypted"
+    if extension:
+        return version, fmt, "extension"
+    if dotnet:
+        return version, fmt, "dotnet"
+    return version, fmt, ""
+
+
+def main(arguments):
+    if len(arguments) != 1:
+        print("usage: sandbox-godot-pack GAMEDIR", file=sys.stderr)
+        return 1
+    directory = arguments[0]
+    files, folders = top_level(directory)
+    chosen = choose_pack(directory, files)
+    if chosen is None:
+        return NOT_GODOT
+    exe, pack, start = chosen
+    name = exe[:-4]
+    try:
+        fd, size = open_file(os.path.join(directory, pack))
+        try:
+            version, fmt, unsupported = inspect_pack(fd, size, start, directory)
+        finally:
+            os.close(fd)
+    except HeaderError as error:
+        print(f"sandbox-godot-pack: {error}: {pack}", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"sandbox-godot-pack: {error}", file=sys.stderr)
+        return 1
+    if not unsupported:
+        if any(folder.casefold().startswith("data_") for folder in folders):
+            unsupported = "dotnet"
+        else:
+            dll = next((file for file in files
+                        if file.casefold().endswith(".dll")
+                        and file.casefold() not in ALLOWED_DLLS), None)
+            if dll is not None:
+                unsupported = f"dll {dll}"
+    print(f"name={name}")
+    print(f"exe={exe}")
+    print(f"pack={pack}")
+    print(f"version={version}")
+    print(f"format={fmt}")
+    if unsupported:
+        print(f"unsupported={unsupported}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except OSError as error:
+        print(f"sandbox-godot-pack: {error}", file=sys.stderr)
+        sys.exit(1)

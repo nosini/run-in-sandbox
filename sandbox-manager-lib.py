@@ -795,6 +795,7 @@ NAME="$3"
 game_engine "$2" auto
 renpy=0; dotnet=0; windows=0
 if renpy_without_wayland "$R_GAMEDIR"; then renpy=1; fi
+if godot_without_wayland "$R_GAMEDIR"; then renpy=1; fi
 if is_dotnet "$R_GAMEDIR"; then dotnet=1; fi
 if has_windows_exe "$R_GAMEDIR"; then windows=1; fi
 python3 -I - "$R_GAMEDIR" "$R_ENGINE" "$renpy" "$dotnet" "$windows" <<'PY'
@@ -1011,6 +1012,8 @@ PY
     RENPY = "Ren'Py · Linux build"
     RENPY_SDK = "Ren'Py · Linux runtime from its SDK"
     RENPY_PROTON = "Ren'Py · Windows build · Proton"
+    GODOT = "Godot · Linux runtime"
+    GODOT_PROTON = "Godot · Windows build · Proton"
 
     @staticmethod
     def is_renpy(directory):
@@ -1034,6 +1037,64 @@ PY
         except (OSError, ValueError):
             return False
 
+    @classmethod
+    def is_godot_windows_only(cls, directory):
+        """A Godot Windows export: NAME.pck with the pack magic beside a
+        same-stem NAME.exe, or a pack embedded at the end of NAME.exe, and no
+        Linux .sh or program of its own. The cheap form of sandbox-game-lib's
+        godot_windows_only, for every refresh."""
+        try:
+            folder = Path(directory)
+            files = []
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            files.append(entry.name)
+                    except OSError:
+                        continue
+            if any(name.casefold().endswith(".sh") for name in files):
+                return False
+            for name in files:
+                try:
+                    fd = os.open(folder / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    try:
+                        if os.read(fd, 4) == b"\x7fELF":
+                            return False
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    continue
+            exes = {name[:-4].casefold() for name in files
+                    if name.casefold().endswith(".exe")
+                    and not name.casefold().endswith(".console.exe")}
+            for name in files:
+                if not name.casefold().endswith(".pck") or name[:-4].casefold() not in exes:
+                    continue
+                try:
+                    with open(folder / name, "rb") as pack:
+                        if pack.read(4) == b"GDPC":
+                            return True
+                except OSError:
+                    continue
+            for name in files:
+                if not name.casefold().endswith(".exe") \
+                        or name.casefold().endswith(".console.exe"):
+                    continue
+                try:
+                    with open(folder / name, "rb") as exe:
+                        exe.seek(0, os.SEEK_END)
+                        if exe.tell() < 4:
+                            continue
+                        exe.seek(-4, os.SEEK_END)
+                        if exe.read(4) == b"GDPC":
+                            return True
+                except OSError:
+                    continue
+        except (OSError, ValueError):
+            return False
+        return False
+
     def runtime(self, entry):
         """What Play starts the game with, or "" while that is unknown. Like
         uses_proton, a launch_with=proton setting wins. Captures from before the
@@ -1047,7 +1108,9 @@ PY
         # its version is unpacked, and under Proton until then (or once it is
         # gone): looked at again each time rather than remembered.
         windows_renpy = bool(entry.get("directory")) and self.is_renpy_windows_only(entry["directory"])
-        if (not engine or windows_renpy) and selection:
+        # A Godot one follows its official runtime the same way.
+        windows_godot = bool(entry.get("directory")) and self.is_godot_windows_only(entry["directory"])
+        if (not engine or windows_renpy or windows_godot) and selection:
             try:
                 if Path(selection).exists():
                     detected = self.describe(selection, entry["name"]).get("engine", "")
@@ -1059,6 +1122,8 @@ PY
                 pass  # an unavailable game shows no runtime, as before
         if windows_renpy and engine in ("native", "proton"):
             return self.RENPY_SDK if engine == "native" else self.RENPY_PROTON
+        if windows_godot and engine in ("native", "proton"):
+            return self.GODOT if engine == "native" else self.GODOT_PROTON
         if engine == "native" and entry.get("directory") and self.is_renpy(entry["directory"]):
             return self.RENPY
         return self.RUNTIMES.get(engine, "")

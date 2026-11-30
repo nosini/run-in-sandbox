@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # sandbox-game [--wayland] [--name NAME] [--mangohud] [--gamescope[=ARGS]]
 #              [--hdr] [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]|--mkxp[=DIR]|--pgmmv[=DIR]
-#              |--renpy[=SDK]] GAMEDIR CMD...
+#              |--renpy[=SDK]|--godot[=RUNTIME]] GAMEDIR CMD...
 #   Runs CMD inside an isolated bwrap sandbox:
 #     - no network (--unshare-all includes the net namespace), unless --net
 #     - no nested user namespaces, a seccomp filter (see sandbox-seccomp), and
@@ -93,6 +93,13 @@
 #               =DIR names the SDK, else renpy*/ under ~/.local/share,
 #               ~/.local/opt, ~, ~/Games and /opt is searched for the same
 #               version; $RENPY_SDK_DIR wins.
+#   --godot     run a Godot game exported for Windows natively: the official
+#               Linux runtime of the game's exact version is bound read-only
+#               into /game under the game's name, its pack beside it, and the
+#               game started by that runtime. Nothing is copied. CMD is
+#               optional: arguments for the game. =RUNTIME names the runtime
+#               file or a template folder, else export_templates/ and the
+#               other runtime folders are searched; $GODOT_RUNTIME wins.
 #   --nwjs-version=VER  choose the NW.js build for an MV/MZ launch by the
 #               version in its directory name; $NWJS_DIR still overrides it.
 #               sandbox-game itself only resolves and checks it -- "Sandbox
@@ -1037,6 +1044,8 @@ Runtimes
                         ($NWJS_DIR wins); used by "Sandbox game"
   --renpy[=SDK]         a Windows-only Ren'Py game on the Linux runtime of the
                         Ren'Py SDK of its version; CMD optional
+  --godot[=RUNTIME]     a Windows-only Godot game on the official Linux
+                        runtime of its exact version; CMD optional
   --pgmmv[=DIR]         Pixel Game Maker MV under the Linux player; CMD optional
   --dotnet[=DIR]        the host's .NET runtime, for a .NET program that does
                         not bundle it
@@ -1089,8 +1098,9 @@ Examples
   sandbox-game --net --proton=GE-Proton10 ~/Games/Online /game/bin/client.exe
   sandbox-game --mkxp ~/Games/SomeVXAceGame
   sandbox-game --pgmmv ~/Games/SomePixelGameMakerGame
+  sandbox-game --godot ~/Games/SomeWindowsOnlyGodotGame
 
-Read on the host: PROTON_DIR, MKXP_DIR, KAWARIKI_DIR, PGMMV_DIR, NWJS_DIR, DOTNET_ROOT, SANDBOX_TOOLS_DIR,
+Read on the host: PROTON_DIR, MKXP_DIR, KAWARIKI_DIR, PGMMV_DIR, NWJS_DIR, DOTNET_ROOT, GODOT_RUNTIME, SANDBOX_TOOLS_DIR,
 SANDBOX_SECCOMP=log, SANDBOX_SECCOMP_POLICY=allowlist, SANDBOX_GPU_CARD=1,
 SANDBOX_SEPARATE_UID=1, SANDBOX_X11_TIMEOUT=SECONDS, MANGOHUD=1. Sound is playback only
 once `install.sh --restrict-audio` has set that up.
@@ -1119,7 +1129,7 @@ need_value() {                        # $1 = value, $2 = message
 
 # MHUD, not MANGOHUD: that name belongs to MangoHud's own env var, and writing
 # to it here would switch the overlay off for anyone who exports MANGOHUD=1.
-WAYLAND=0; NAME=""; EXTRA_RO=(); PROTON_SPEC=""; MKXP_SPEC=""; NWJS_SPEC=""; PGMMV_SPEC=""; RENPY_SPEC=""; MHUD=0; PRINT_NAME=0
+WAYLAND=0; NAME=""; EXTRA_RO=(); PROTON_SPEC=""; MKXP_SPEC=""; NWJS_SPEC=""; PGMMV_SPEC=""; RENPY_SPEC=""; GODOT_SPEC=""; MHUD=0; PRINT_NAME=0
 GS=0; GS_ARGS=(); ENV_ARGS=(); HOST_X11=0; HEADLESS=0; NET=0; MODS=0; STEAM=0; HIDE_TRAY=0; MAC_VENDOR=0
 WAYLAND_X11=0; X11_EXE=""; HDR=0; X11_BACKEND=gamescope; X11_BACKEND_SET=0; GS_SET=0
 DOTNET_SPEC=""; WITH_PROTON_SPEC=""; LAN_ALLOW=(); LAN_ALL=0; HOSTS=0; HOSTS_RW=0; HOSTS_ADD=()
@@ -1184,6 +1194,8 @@ while [ "$#" -gt 0 ]; do
         --pgmmv=*)   PGMMV_SPEC="${1#--pgmmv=}"; PGMMV_SPEC="${PGMMV_SPEC:-auto}"; shift ;;
         --renpy)     RENPY_SPEC="auto"; shift ;;
         --renpy=*)   RENPY_SPEC="${1#--renpy=}"; RENPY_SPEC="${RENPY_SPEC:-auto}"; shift ;;
+        --godot)     GODOT_SPEC="auto"; shift ;;
+        --godot=*)   GODOT_SPEC="${1#--godot=}"; GODOT_SPEC="${GODOT_SPEC:-auto}"; shift ;;
         --dotnet)    DOTNET_SPEC="auto"; shift ;;
         --dotnet=*)  DOTNET_SPEC="${1#--dotnet=}"; DOTNET_SPEC="${DOTNET_SPEC:-auto}"; shift ;;
         --with-proton) WITH_PROTON_SPEC="auto"; shift ;;
@@ -1235,6 +1247,8 @@ case "$X11_BACKEND" in gamescope|satellite) ;; *)
     echo "--proton and --mkxp are mutually exclusive" >&2; exit 1; }
 [ -z "$PGMMV_SPEC" ] || { [ -z "$PROTON_SPEC" ] && [ -z "$MKXP_SPEC" ]; } || {
     echo "--pgmmv, --proton and --mkxp are mutually exclusive" >&2; exit 1; }
+[ -z "$GODOT_SPEC" ] || [ -z "$PROTON_SPEC$MKXP_SPEC$PGMMV_SPEC$RENPY_SPEC" ] || {
+    echo "--godot, --renpy, --pgmmv, --proton and --mkxp are mutually exclusive" >&2; exit 1; }
 [ -z "$RENPY_SPEC" ] || [ -z "$PROTON_SPEC$MKXP_SPEC$PGMMV_SPEC" ] || {
     echo "--renpy, --pgmmv, --proton and --mkxp are mutually exclusive" >&2; exit 1; }
 [ "$MODS" = 0 ] || [ -n "$PROTON_SPEC" ] || {
@@ -1334,7 +1348,7 @@ GAMEDIR="$(realpath -- "$1")"
     echo "(the game's own path then goes after it, under /game)" >&2; exit 1; }
 shift
 # Native replacement players supply their own command.
-[ "$#" -ge 1 ] || [ -n "$MKXP_SPEC$PGMMV_SPEC$RENPY_SPEC" ] || [ "$PRINT_NAME" = 1 ] || {
+[ "$#" -ge 1 ] || [ -n "$MKXP_SPEC$PGMMV_SPEC$RENPY_SPEC$GODOT_SPEC" ] || [ "$PRINT_NAME" = 1 ] || {
     echo "need a command to run" >&2; exit 1; }
 [ -n "$NAME" ] || { derive_name "$GAMEDIR"; NAME="$R_NAME"; }
 valid_name "$NAME" || {
@@ -1390,6 +1404,94 @@ if [ "$WAYLAND" = 1 ] && [ -z "$PROTON_SPEC" ] && [ -z "$MKXP_SPEC" ] && [ -z "$
     echo "sandbox-game: note: this Ren'Py build's SDL has no Wayland driver; using gamescope's" \
          "private Xwayland instead of --wayland" >&2
     WAYLAND=0
+fi
+
+# ---- Godot exported for Windows --------------------------------------------
+# The runtime is found first: the Wayland check below reads its version.
+GODOT_NAME=""; GODOT_PACK=""; GODOT_VERSION=""; GODOT_FILE=""
+if [ -n "$GODOT_SPEC" ]; then
+    if ! godot_windows_only "$GAMEDIR"; then
+        if godot_info "$GAMEDIR"; then
+            echo "--godot is for a Godot game exported for Windows only: this one has a" >&2
+            echo "Linux launcher or program of its own (run that instead): $GAMEDIR" >&2
+        else
+            echo "--godot is for a Godot game exported for Windows: NAME.exe with NAME.pck" >&2
+            echo "beside it or packed at its end: $GAMEDIR" >&2
+        fi
+        exit 1
+    fi
+    case "$R_GODOT_UNSUPPORTED" in
+        "") ;;
+        encrypted) godot_why="its pack is encrypted" ;;
+        extension) godot_why="it ships the Windows library of a native extension (GDNative or GDExtension)" ;;
+        dotnet)    godot_why="it is a C#/.NET build" ;;
+        dll\ *)    godot_why="it ships a Windows DLL of its own (${R_GODOT_UNSUPPORTED#dll })" ;;
+        format)    godot_why="its pack format is not one this can read" ;;
+        *)         godot_why="$R_GODOT_UNSUPPORTED" ;;
+    esac
+    if [ -n "$R_GODOT_UNSUPPORTED" ]; then
+        echo "--godot cannot run this Godot game natively: $godot_why." >&2
+        echo "Run it with --proton instead: $GAMEDIR" >&2
+        exit 1
+    fi
+    GODOT_NAME="$R_GODOT_NAME"; GODOT_PACK="$R_GODOT_PACK"
+    GODOT_VERSION="$R_GODOT_VERSION"
+    godot_runtime_spec=""; godot_explicit=0
+    if [ -n "${GODOT_RUNTIME:-}" ]; then
+        godot_runtime_spec="$GODOT_RUNTIME"; godot_explicit=1
+    elif [ "$GODOT_SPEC" != auto ]; then
+        godot_runtime_spec="$GODOT_SPEC"; godot_explicit=1
+    fi
+    if [ "$godot_explicit" = 1 ]; then
+        GODOT_FILE="$(godot_runtime_file "$godot_runtime_spec" || true)"
+        [ -n "$GODOT_FILE" ] || {
+            echo "--godot needs an executable runtime file, or a template folder holding" >&2
+            echo "one: $godot_runtime_spec" >&2; exit 1; }
+        GODOT_FILE="$(realpath -- "$GODOT_FILE" 2>/dev/null || true)"
+        godot_runtime_version="$(godot_runtime_version "$godot_runtime_spec" || true)"
+        if [ -n "$godot_runtime_version" ]; then
+            [ "$godot_runtime_version" = "$GODOT_VERSION" ] || {
+                echo "the Godot runtime at $godot_runtime_spec is Godot $godot_runtime_version," >&2
+                echo "the game Godot $GODOT_VERSION: the engine version must match exactly" >&2
+                exit 1; }
+        else
+            echo "sandbox-game: note: the Godot runtime at $godot_runtime_spec has no readable" \
+                 "version; using it anyway" >&2
+        fi
+    else
+        GODOT_FILE="$(find_godot_runtime "$GODOT_VERSION" || true)"
+        [ -n "$GODOT_FILE" ] || {
+            godot_release_name="$(godot_release "$GODOT_VERSION")"
+            case "$GODOT_VERSION" in
+                3.*) godot_tree="templates/$godot_release_name.stable" ;;
+                *)   godot_tree="export_templates/$godot_release_name.stable" ;;
+            esac
+            godot_runtime_name="$(godot_runtime_names "${GODOT_VERSION%%.*}")"
+            godot_runtime_name="${godot_runtime_name%%$'\n'*}"
+            echo "no Godot $godot_release_name runtime found; this game needs that exact version's" >&2
+            echo "Linux runtime. Download Godot_v$godot_release_name-stable_export_templates.tpz from" >&2
+            echo "  https://github.com/godotengine/godot-builds/releases/tag/$godot_release_name-stable" >&2
+            echo "and unpack its Linux runtime into ~/.local/share/godot/$godot_tree/:" >&2
+            echo "  unzip -j Godot_v$godot_release_name-stable_export_templates.tpz templates/$godot_runtime_name templates/version.txt -d ~/.local/share/godot/$godot_tree" >&2
+            echo "or set GODOT_RUNTIME=/path/to/the/runtime" >&2
+            exit 1; }
+        GODOT_FILE="$(realpath -- "$GODOT_FILE" 2>/dev/null || true)"
+    fi
+    [ -f "$GODOT_FILE" ] && [ -x "$GODOT_FILE" ] || {
+        echo "the Godot runtime is not an executable regular file: ${GODOT_FILE:-?}" >&2; exit 1; }
+fi
+
+# Godot before 4.3 has no Wayland driver; 3.x has no --display-driver at all.
+# Forced onto Wayland it cannot open a window, so it gets gamescope's private
+# Xwayland, as an old Ren'Py build does. The preferences offer X11 only.
+if [ "$WAYLAND" = 1 ] && [ -z "$PROTON_SPEC" ] && [ -z "$MKXP_SPEC" ] && [ -z "$PGMMV_SPEC" ] \
+   && [ -z "$RENPY_SPEC" ] && [ -n "$GODOT_SPEC" ]; then
+    case "$GODOT_VERSION" in
+        1.*|2.*|3.*|4.0.*|4.1.*|4.2.*)
+            echo "sandbox-game: note: Godot before 4.3 has no Wayland display driver; using" \
+                 "gamescope's private Xwayland instead of --wayland" >&2
+            WAYLAND=0 ;;
+    esac
 fi
 
 # Never silently fall back to the host X server. Existing gamescope=0
@@ -1644,7 +1746,7 @@ exec_bit() {                          # $1 = the command's /game/... path
     fi
 }
 EXEC_PREFIX=()
-if [ -z "$PROTON_SPEC$MKXP_SPEC$PGMMV_SPEC$RENPY_SPEC" ] && [[ "${1:-}" == /game/?* ]]; then
+if [ -z "$PROTON_SPEC$MKXP_SPEC$PGMMV_SPEC$RENPY_SPEC$GODOT_SPEC" ] && [[ "${1:-}" == /game/?* ]]; then
     exec_bit "$1"
     set -- "${EXEC_PREFIX[@]}" "$@"
 fi
@@ -2409,6 +2511,44 @@ if [ -n "$RENPY_SPEC" ]; then
     RENPY_ARGS+=( --ro-bind "$RENPY_LIB/renpy" "$plat/$RENPY_NAME"
                   --ro-bind "$RENPY_SDK/renpy.sh" "/game/$RENPY_NAME.sh" )
     set -- /bin/sh "/game/$RENPY_NAME.sh" "$@"
+fi
+
+# ---- Godot Windows export --------------------------------------------------
+# The official Linux runtime loads <its own file name minus the last
+# extension>.pck from the folder of its own executable, through /proc/self/exe
+# -- symlinks do not work, bind mounts do. So the runtime is bound read-only
+# under the game's name at /game, and the pack beside it as NAME.pck unless it
+# is already there under that exact name. An .exe with an embedded pack is
+# bound as the .pck; the runtime reads it from its end. --main-pack is not an
+# option: release runtimes since 4.6 refuse path overrides.
+GODOT_ARGS=()
+if [ -n "$GODOT_SPEC" ]; then
+    GODOT_ARGS+=( --ro-bind "$GODOT_FILE" "/game/$GODOT_NAME.x86_64" )
+    if [ "$GODOT_PACK" != "$GODOT_NAME.pck" ]; then
+        GODOT_ARGS+=( --ro-bind "$GAMEDIR/$GODOT_PACK" "/game/$GODOT_NAME.pck" )
+    fi
+    # A Windows run under Proton kept the game's user data in the prefix's
+    # AppData\Roaming\Godot; Linux uses ~/.local/share/godot. Bind one at the
+    # other, but only when the prefix's folder is real all the way down: a
+    # symlink there could point anywhere on the host.
+    # The capture's own path is resolved first, so a home folder reached
+    # through a symlink (/home -> /var/home) still compares equal.
+    godot_saves="$(realpath -- "$CAP" 2>/dev/null || true)/compat/pfx/drive_c/users/steamuser/AppData/Roaming/Godot"
+    if [ -d "$godot_saves" ] && [ "$(realpath -- "$godot_saves" 2>/dev/null || true)" = "$godot_saves" ]; then
+        GODOT_ARGS+=( --bind "$godot_saves" "$HOME/.local/share/godot" )
+    fi
+    GODOT_CMD=( "/game/$GODOT_NAME.x86_64" )
+    case "$GODOT_VERSION" in
+        3.*) ;;                       # no --display-driver before 4.x
+        *) [ "$HEADLESS" = 1 ] || {
+               if [ "$WAYLAND" = 1 ]; then
+                   GODOT_CMD+=( --display-driver wayland )
+               else
+                   GODOT_CMD+=( --display-driver x11 )
+               fi; } ;;
+    esac
+    GODOT_CMD+=( "$@" )
+    set -- "${GODOT_CMD[@]}"
 fi
 
 # What PATH the game gets; .NET and the pkexec stand-in add to it below.
@@ -3757,6 +3897,7 @@ BWRAP=( "${SCOPE[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwra
     "${MKXP_ARGS[@]}"
     "${PGMMV_ARGS[@]}"
     "${RENPY_ARGS[@]}"
+    "${GODOT_ARGS[@]}"
     "${DOTNET_ARGS[@]}"
     "${WITH_PROTON_ARGS[@]}"
     "${WINE_ENV_ARGS[@]}"

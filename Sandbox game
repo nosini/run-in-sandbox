@@ -6,6 +6,8 @@
 #   * Ren'Py / native    -> right-click the game folder, .sh or Linux binary
 #                           (a Windows-only Ren'Py release too, once the SDK of
 #                           its version is unpacked in ~/.local/share)
+#   * Godot / native     -> a Windows-only Godot export too, once the official
+#                           Linux runtime of its exact version is installed
 #   * RPG Maker XP/VX/VX Ace -> native via mkxp-z, no Wine (folder or Game.exe)
 #   * Pixel Game Maker MV -> native Linux player (folder or player.exe)
 #   * Windows / Proton   -> right-click the game folder or the .exe itself
@@ -104,8 +106,8 @@ pick() {                       # $1 = dir to strip, $@ = paths; sets PICKED
     PICKED="$dir/$rel"
 }
 
-RO=(); CMD=(); GAMEDIR=""; PROTON=0; MKXP=0; PGMMV=0; RENPY=0; ALLOW_MANGOHUD=1
-RENPY_MISSING=""
+RO=(); CMD=(); GAMEDIR=""; PROTON=0; MKXP=0; PGMMV=0; RENPY=0; GODOT=0; ALLOW_MANGOHUD=1
+RENPY_MISSING=""; GODOT_MISSING=""
 
 # ---- figure out what was selected -----------------------------------------
 # Shared with the preferences dialog, so both agree on which game this is.
@@ -138,6 +140,8 @@ if [ "$(cfg_get launch_with auto)" = proton ]; then
         LAUNCHER="$SEL"
     elif renpy_windows_only "$GAMEDIR"; then
         LAUNCHER="$GAMEDIR/$(renpy_exe "$GAMEDIR")"
+    elif godot_windows_only "$GAMEDIR"; then
+        LAUNCHER="$GAMEDIR/$R_GODOT_EXE"
     else
         mapfile -t exes < <(find_exes "$GAMEDIR")
         [ "${#exes[@]}" -gt 0 ] \
@@ -311,6 +315,17 @@ else
             RENPY_MISSING="$(renpy_release "$(renpy_version "$GAMEDIR")")"
             LAUNCHER="$GAMEDIR/$(renpy_exe "$GAMEDIR")"
             PROTON=1
+        elif godot_native "$GAMEDIR"; then
+            GODOT=1
+        elif godot_supported "$GAMEDIR"; then
+            # No runtime of its version yet: its own Windows export, under Proton.
+            GODOT_MISSING="$(godot_release "$R_GODOT_VERSION")"
+            LAUNCHER="$GAMEDIR/$R_GODOT_EXE"
+            PROTON=1
+        elif godot_windows_only "$GAMEDIR"; then
+            # A Windows-only Godot export the official runtime cannot run.
+            LAUNCHER="$GAMEDIR/$R_GODOT_EXE"
+            PROTON=1
         else
             mapfile -t exes < <(find_exes "$GAMEDIR")
             [ "${#exes[@]}" -gt 0 ] \
@@ -326,14 +341,16 @@ else
             *.exe) if is_pgmmv "$GAMEDIR"; then PGMMV=1
                    elif is_rgss "$GAMEDIR"; then MKXP=1
                    elif renpy_native "$GAMEDIR"; then RENPY=1
+                   elif godot_native "$GAMEDIR"; then GODOT=1
                    else
                        PROTON=1
                        renpy_windows_only "$GAMEDIR" && RENPY_MISSING="$(renpy_release "$(renpy_version "$GAMEDIR")")"
+                       godot_supported "$GAMEDIR" && GODOT_MISSING="$(godot_release "$R_GODOT_VERSION")"
                    fi ;;
             *.json) is_pgmmv "$GAMEDIR" && PGMMV=1 ;;
         esac
     fi
-    if [ "$MKXP" = 1 ] || [ "$PGMMV" = 1 ] || [ "$RENPY" = 1 ]; then
+    if [ "$MKXP" = 1 ] || [ "$PGMMV" = 1 ] || [ "$RENPY" = 1 ] || [ "$GODOT" = 1 ]; then
         CMD=()            # the runtime is the program, so there is no launcher
     else
         REL="${LAUNCHER#"$GAMEDIR"/}"
@@ -378,6 +395,8 @@ elif [ "$MKXP" = 1 ]; then
     FLAG+=( "--mkxp${MKXP_DIR:+=$MKXP_DIR}" )
 elif [ "$RENPY" = 1 ]; then
     FLAG+=( --renpy )               # sandbox-game finds the SDK, or $RENPY_SDK_DIR
+elif [ "$GODOT" = 1 ]; then
+    FLAG+=( --godot )               # sandbox-game finds the runtime, or $GODOT_RUNTIME
 fi
 
 # In the sandbox's folder, where the manager looks for it. The game never
@@ -409,6 +428,10 @@ elif [ -n "$RENPY_MISSING" ]; then
     # A Ren'Py game released for Windows only runs under Proton until the SDK
     # of its version is unpacked; then it runs natively, as a Linux release.
     msg "Launching ${BASE} under Proton. Unpacking the Ren'Py $RENPY_MISSING SDK into ~/.local/share/ runs it natively instead."
+elif [ -n "$GODOT_MISSING" ]; then
+    # The official runtime of the game's exact version runs it natively; until
+    # its export templates are installed, Proton runs the Windows build.
+    msg "Launching ${BASE} under Proton. Installing the Godot $GODOT_MISSING export templates runs it natively instead."
 else
     msg "Launching ${BASE}…"
 fi

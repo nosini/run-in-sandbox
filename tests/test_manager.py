@@ -34,6 +34,13 @@ def icon_png(red=0):
 PNG = icon_png()
 
 
+def godot_pack(version="4.3.0"):
+    """An empty Godot 4.x pack (format 2), enough for detection."""
+    major, minor, patch = (int(part) for part in version.split("."))
+    return (struct.pack("<4sIIII", b"GDPC", 2, major, minor, patch)
+            + struct.pack("<IQ", 0, 0) + b"\0" * 64 + struct.pack("<I", 0))
+
+
 class LibraryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -168,6 +175,51 @@ class LibraryTests(unittest.TestCase):
         native = dict(entry, engine="native")
         with patch.object(self.library, "describe", side_effect=AssertionError("Already detected")):
             self.assertEqual(self.library.runtime(native), "Ren'Py · Linux build")
+
+    def test_windows_only_godot_follows_whether_its_runtime_is_there(self):
+        # A Godot Windows export is native once the official runtime of its
+        # exact version is installed, and under Proton until then.
+        game = self.home / "Games/Spark"
+        game.mkdir(parents=True)
+        (game / "Spark.exe").write_bytes(b"MZ")
+        (game / "Spark.pck").write_bytes(godot_pack("4.3.0"))
+        entry = dict(name="spark", title="Spark", kind="existing", directory=str(game),
+                     selection=str(game / "Spark.exe"), program="", arguments="",
+                     engine="proton")
+        self.library.capture("spark").mkdir(parents=True)
+        self.library.save_entry(entry)
+        arch = os.uname().machine
+        runtime_name = "linux_release.arm64" if arch in ("aarch64", "arm64") \
+            else "linux_release.x86_64"
+        runtime_dir = self.home / ".local/share/godot/export_templates/4.3.stable"
+        environment = {"HOME": str(self.home),
+                       "XDG_DATA_HOME": str(self.home / ".local" / "share")}
+        with patch.dict(os.environ, environment):
+            os.environ.pop("GODOT_RUNTIME", None)
+            self.assertTrue(self.library.is_godot_windows_only(game))
+            self.assertEqual(self.library.runtime(self.library.entry("spark")),
+                             "Godot · Windows build · Proton")
+            runtime_dir.mkdir(parents=True)
+            (runtime_dir / "version.txt").write_text("4.3.stable\n")
+            runtime = runtime_dir / runtime_name
+            runtime.write_text("#!/bin/sh\n")
+            runtime.chmod(0o755)
+            runtime_label = self.library.runtime(self.library.entry("spark"))
+            self.assertEqual(runtime_label, "Godot · Linux runtime")
+            self.assertTrue(self.library.matches(entry, "godot", runtime=runtime_label))
+            shutil.rmtree(runtime_dir)
+            self.assertEqual(self.library.runtime(self.library.entry("spark")),
+                             "Godot · Windows build · Proton")
+        # A .sh or a Linux program of its own is a native Godot build, not
+        # the Windows-only case this label follows.
+        (game / "Spark.sh").write_text("#!/bin/sh\n")
+        self.assertFalse(self.library.is_godot_windows_only(game))
+        (game / "Spark.sh").unlink()
+        (game / "Spark.x86_64").write_bytes(b"\x7fELF")
+        self.assertFalse(self.library.is_godot_windows_only(game))
+        (game / "Spark.x86_64").unlink()
+        (game / "Spark.pck").unlink()
+        self.assertFalse(self.library.is_godot_windows_only(game))
 
     def test_runtime_detects_and_keeps_the_engine_of_older_captures(self):
         game = self.native_game(self.home / "Games/Old")

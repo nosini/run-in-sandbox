@@ -30,6 +30,18 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def godot_pack(version="4.2.2", files=()):
+    """A Godot 4.x pack (format 2); FILES are (path, file flags) pairs."""
+    major, minor, patch = (int(part) for part in version.split("."))
+    entries = b"".join(
+        struct.pack("<I", len(path.encode())) + path.encode()
+        + struct.pack("<QQ16s", 0, 0, b"\0" * 16) + struct.pack("<I", flags)
+        for path, flags in files)
+    return (struct.pack("<4sIIII", b"GDPC", 2, major, minor, patch)
+            + struct.pack("<IQ", 0, 0) + b"\0" * 64
+            + struct.pack("<I", len(files)) + entries)
+
+
 def load_seccomp():
     # A script without .py, so spelled out; no bytecode left next to it.
     loader = SourceFileLoader("sandbox_seccomp", str(ROOT / "sandbox-seccomp"))
@@ -2564,6 +2576,194 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertFalse((self.game / "started.txt").exists())
         self.assertFalse((self.game / "Game.sh").exists())
         self.assertFalse((self.game / "lib" / f"py3-linux-{machine}").exists())
+
+    def godot_windows_release(self, version="4.2.2", name="Game", pack="same"):
+        """A Godot Windows export: NAME.exe and its pack, or an embedded one."""
+        data = godot_pack(version)
+        exe = self.game / f"{name}.exe"
+        if pack == "embedded":
+            exe.write_bytes(b"MZ" + data + struct.pack("<Q", len(data)) + b"GDPC")
+        else:
+            exe.write_bytes(b"MZ")
+        if pack == "same":
+            (self.game / f"{name}.pck").write_bytes(data)
+        elif pack == "upper":
+            (self.game / f"{name.upper()}.PCK").write_bytes(data)
+        return data
+
+    def godot_runtime(self, version="4.2.2", folder=None):
+        """The official Linux runtime of VERSION, as an installed template."""
+        parts = version.split(".")
+        release = ".".join(parts[:2] + ([parts[2]] if parts[2] != "0" else []))
+        tree = "templates" if parts[0] == "3" else "export_templates"
+        folder = folder or self.home / ".local" / "share" / "godot" / tree / f"{release}.stable"
+        folder.mkdir(parents=True)
+        (folder / "version.txt").write_text(release + ".stable\n")
+        arch = os.uname().machine
+        if parts[0] == "3":
+            name = "linux_x11_arm64_release" if arch in ("aarch64", "arm64") \
+                else "linux_x11_64_release"
+        else:
+            name = "linux_release.arm64" if arch in ("aarch64", "arm64") \
+                else "linux_release.x86_64"
+        runtime = folder / name
+        runtime.write_text("#!/bin/sh\n")
+        runtime.chmod(0o755)
+        return folder, runtime
+
+    def test_godot_windows_export_runs_on_its_runtime(self):
+        self.godot_windows_release("4.2.2", pack="upper")
+        folder, runtime = self.godot_runtime("4.2.2")
+        args = self.recorded_args("--godot", "--headless")
+        triples = [args[i:i + 3] for i in range(len(args))]
+        overlay = args.index("--overlay")
+        runtime_bind = ["--ro-bind", str(runtime), "/game/Game.x86_64"]
+        pack_bind = ["--ro-bind", str(self.game / "GAME.PCK"), "/game/Game.pck"]
+        self.assertIn(runtime_bind, triples)
+        self.assertIn(pack_bind, triples)
+        self.assertGreater(triples.index(runtime_bind), overlay)
+        self.assertGreater(triples.index(pack_bind), overlay)
+        command = len(args) - 1 - args[::-1].index("/game/Game.x86_64")
+        self.assertEqual(args[command:], ["/game/Game.x86_64", "/bin/true"])
+        # A pack already named exactly as the runtime looks for it needs no
+        # second bind: it is there through the overlay.
+        (self.game / "GAME.PCK").unlink()
+        (self.game / "Game.pck").write_bytes(godot_pack("4.2.2"))
+        args = self.recorded_args("--godot", "--headless")
+        triples = [args[i:i + 3] for i in range(len(args))]
+        self.assertFalse([t for t in triples
+                          if t[:2] == ["--ro-bind", str(self.game / "Game.pck")]])
+        self.assertNotIn(pack_bind, triples)
+
+    def test_godot_runtime_selection_and_version_checks(self):
+        self.godot_windows_release("4.2.2")
+        # No runtime of that version: say where to get it.
+        result = self.cli("--headless", "--godot", self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no Godot 4.2.2 runtime found", result.stderr)
+        self.assertIn("Godot_v4.2.2-stable_export_templates.tpz", result.stderr)
+        self.assertIn("https://github.com/godotengine/godot-builds/releases/tag/4.2.2-stable",
+                      result.stderr)
+        self.assertIn("unzip -j", result.stderr)
+        self.assertIn("templates/version.txt", result.stderr)
+        self.assertIn("GODOT_RUNTIME", result.stderr)
+        # Another version will not do, named or found.
+        old, _ = self.godot_runtime("4.1.3")
+        result = self.cli("--headless", "--godot=" + str(old), self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("4.1.3", result.stderr)
+        self.assertIn("4.2.2", result.stderr)
+        self.assertIn("must match", result.stderr)
+        # The version's own runtime, named outright or through the environment.
+        folder, runtime = self.godot_runtime("4.2.2")
+        args = self.recorded_args("--godot=" + str(folder), "--headless")
+        self.assertIn(["--ro-bind", str(runtime), "/game/Game.x86_64"],
+                      [args[i:i + 3] for i in range(len(args))])
+        self.env["GODOT_RUNTIME"] = str(folder)
+        args = self.recorded_args("--godot=" + str(old), "--headless")
+        self.assertIn(["--ro-bind", str(runtime), "/game/Game.x86_64"],
+                      [args[i:i + 3] for i in range(len(args))])
+        self.env.pop("GODOT_RUNTIME")
+        # A runtime file whose name and folder say no version runs with a note.
+        loose = self.base / "linux_release.x86_64"
+        loose.write_text("#!/bin/sh\n")
+        loose.chmod(0o755)
+        self.recorded_args("--headless")          # makes the recorder
+        result = self.cli("--headless", "--godot=" + str(loose), self.game, "/bin/true")
+        self.assertIn("no readable version", result.stderr)
+        args = json.loads(result.stdout)
+        self.assertIn(["--ro-bind", str(loose), "/game/Game.x86_64"],
+                      [args[i:i + 3] for i in range(len(args))])
+        # But it still has to be an executable regular file.
+        loose.chmod(0o644)
+        result = self.cli("--headless", "--godot=" + str(loose), self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("executable", result.stderr)
+
+    def test_godot_display_flag_follows_the_mode_and_version(self):
+        self.godot_windows_release("4.2.2")
+        self.godot_runtime("4.2.2")
+        args = self.recorded_args("--godot", "--headless")
+        command = len(args) - 1 - args[::-1].index("/game/Game.x86_64")
+        self.assertEqual(args[command + 1:], ["/bin/true"])
+        args = self.recorded_args("--godot")
+        command = len(args) - 1 - args[::-1].index("/game/Game.x86_64")
+        self.assertEqual(args[command + 1:command + 3], ["--display-driver", "x11"])
+        # Before 4.3 there is no Wayland driver: --wayland gives way to the
+        # private Xwayland, as for an old Ren'Py build.
+        result = self.cli("--godot", "--wayland", self.game, "/bin/true")
+        self.assertIn("Godot before 4.3", result.stderr)
+        args = json.loads(result.stdout)
+        self.assertIn("gamescope", args)
+        command = len(args) - 1 - args[::-1].index("/game/Game.x86_64")
+        self.assertEqual(args[command + 1:command + 3], ["--display-driver", "x11"])
+        # 4.3 and later ask for Wayland themselves; headless asks for neither.
+        self.godot_windows_release("4.3.0")
+        self.godot_runtime("4.3.0")
+        args = self.recorded_args("--godot", "--wayland")
+        self.assertNotIn("gamescope", args)
+        command = len(args) - 1 - args[::-1].index("/game/Game.x86_64")
+        self.assertEqual(args[command + 1:command + 3], ["--display-driver", "wayland"])
+        args = self.recorded_args("--godot", "--headless")
+        command = len(args) - 1 - args[::-1].index("/game/Game.x86_64")
+        self.assertEqual(args[command + 1:], ["/bin/true"])
+        # 3.x has no display-driver option.
+        self.godot_windows_release("3.6.0")
+        self.godot_runtime("3.6.0")
+        args = self.recorded_args("--godot")
+        command = len(args) - 1 - args[::-1].index("/game/Game.x86_64")
+        self.assertEqual(args[command + 1:], ["/bin/true"])
+
+    def test_godot_before_4_3_offers_x11_only(self):
+        game = self.base / "games" / "OldGodot"
+        game.mkdir(parents=True)
+        (game / "Spark.exe").write_bytes(b"MZ")
+        (game / "Spark.pck").write_bytes(godot_pack("4.2.2"))
+        self.godot_runtime("4.2.2")
+        combos, _ = self.preferences([], game)
+        all_four = ["Native Wayland", "Native Wayland, in gamescope",
+                    "X11, in gamescope (private Xwayland)",
+                    "Host X11 (other X apps can watch and control it)"]
+        self.assertEqual(sorted(combos["Display"]), sorted(all_four[2:]))
+        self.assertNotIn("Proton version", combos)
+
+    def test_godot_saves_follow_a_real_proton_prefix_only(self):
+        self.godot_windows_release("4.3.0")
+        self.godot_runtime("4.3.0")
+        prefix = (self.home / "game-sandboxes" / "game" / "compat" / "pfx"
+                  / "drive_c" / "users" / "steamuser" / "AppData" / "Roaming" / "Godot")
+        prefix.mkdir(parents=True)
+        target = str(self.home / ".local" / "share" / "godot")
+        args = self.recorded_args("--godot", "--headless")
+        self.assertIn(["--bind", str(prefix), target],
+                      [args[i:i + 3] for i in range(len(args))])
+        # A link anywhere in that path could name anything on the host.
+        outside = self.base / "elsewhere"
+        outside.mkdir()
+        prefix.rmdir()
+        prefix.symlink_to(outside)
+        args = self.recorded_args("--godot", "--headless")
+        self.assertFalse([t for t in (args[i:i + 3] for i in range(len(args)))
+                          if t[:2] == ["--bind", target]])
+
+    def test_godot_refusals(self):
+        self.godot_windows_release("4.2.2")
+        (self.game / "extra.dll").write_bytes(b"MZ")
+        result = self.cli("--headless", "--godot", self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("extra.dll", result.stderr)
+        self.assertIn("--proton", result.stderr)
+        (self.game / "extra.dll").unlink()
+        # It is only for a Windows-only export, not one with a Linux launcher.
+        (self.game / "Game.sh").write_text("#!/bin/sh\n")
+        result = self.cli("--headless", "--godot", self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Windows only", result.stderr)
+        (self.game / "Game.sh").unlink()
+        for other in ("--proton", "--mkxp", "--pgmmv", "--renpy"):
+            result = self.cli("--godot", other, self.game, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("mutually exclusive", result.stderr)
 
     def test_pgmmv_writes_stay_in_the_sandbox(self):
         bundle = self.base / "player bundle"

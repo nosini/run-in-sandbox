@@ -476,9 +476,9 @@ is_rgss() {
 
 # What "Sandbox game" will run a selection with, in the order it goes by: an
 # NW.js app, a .sh launcher, a PGMMV or RGSS game, a Linux program, a Ren'Py
-# game released for Windows only with its SDK unpacked (native too), an NW.js
-# app packed into its .exe, a Windows .exe under Proton. For the preferences,
-# which offer only what that engine can do.
+# or Godot game released for Windows only with its SDK or runtime unpacked
+# (native too), an NW.js app packed into its .exe, a Windows .exe under Proton.
+# For the preferences, which offer only what that engine can do.
 # Sets R_ENGINE to nwjs, native, pgmmv, mkxp, proton, or empty when nothing is found.
 # shellcheck disable=SC2034  # an output, read by whoever sourced this
 game_engine() {                                # $1 = selection, $2 = optional launch_with override
@@ -502,6 +502,8 @@ game_engine() {                                # $1 = selection, $2 = optional l
             R_ENGINE=native
         elif renpy_native "$R_GAMEDIR"; then
             R_ENGINE=native
+        elif godot_native "$R_GAMEDIR"; then
+            R_ENGINE=native
         elif evb_nwapp "$R_GAMEDIR" >/dev/null; then
             R_ENGINE=nwjs
         elif has_windows_exe "$R_GAMEDIR"; then
@@ -512,6 +514,7 @@ game_engine() {                                # $1 = selection, $2 = optional l
             *.exe) if is_pgmmv "$R_GAMEDIR"; then R_ENGINE=pgmmv
                    elif is_rgss "$R_GAMEDIR"; then R_ENGINE=mkxp
                    elif renpy_native "$R_GAMEDIR"; then R_ENGINE=native
+                   elif godot_native "$R_GAMEDIR"; then R_ENGINE=native
                    elif is_evb_nwapp "$1"; then R_ENGINE=nwjs; else R_ENGINE=proton; fi ;;
             *.json) if is_pgmmv "$R_GAMEDIR"; then R_ENGINE=pgmmv; else R_ENGINE=native; fi ;;
             *)     R_ENGINE=native ;;
@@ -656,6 +659,272 @@ renpy_sdk_for() {                              # $1 = game dir -> SDK folder
     v="$(renpy_version "$1")" || return 0
     if [ -n "${RENPY_SDK_DIR:-}" ]; then printf '%s\n' "$RENPY_SDK_DIR"; return 0; fi
     find_renpy_sdk "$v" || true
+}
+
+# ---- Godot exported for Windows ----------------------------------------------
+# A Godot Windows export is NAME.exe beside NAME.pck, or with the pack embedded
+# at the end of NAME.exe. The official Linux runtime loads NAME.pck from the
+# folder of its own executable, so with an engine of the exact same version
+# the game runs natively. sandbox-godot-pack reads the pack's header and
+# directory; the runtime templates are found under the same folders as the
+# other runtimes.
+
+# Beside this library, as sandbox-uid is, and installed 644: run it with
+# python3 -I. $SANDBOX_GODOT_PACK overrides it for tests and checkouts.
+SANDBOX_GODOT_PACK="${SANDBOX_GODOT_PACK:-$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/sandbox-godot-pack}"
+if [ ! -f "$SANDBOX_GODOT_PACK" ]; then
+    if [ -f "$HOME/.local/lib/sandbox-game/sandbox-godot-pack" ]; then
+        SANDBOX_GODOT_PACK="$HOME/.local/lib/sandbox-game/sandbox-godot-pack"
+    elif command -v sandbox-godot-pack >/dev/null 2>&1; then
+        SANDBOX_GODOT_PACK="$(command -v sandbox-godot-pack)"
+    fi
+fi
+
+# A cheap answer for folders that cannot be Godot: a pack at the top, or an
+# .exe whose last four bytes are the pack magic. Godot is never started on a
+# folder that does not pass this, so ordinary games do not start Python.
+godot_maybe() {                                # $1 = dir
+    local dir f
+    dir="$(find_root "$1")"
+    while IFS= read -r -d '' f; do
+        return 0
+    done < <(find "$dir" -maxdepth 1 -type f -iname '*.pck' -print0 2>/dev/null || true)
+    while IFS= read -r -d '' f; do
+        tail -c 4 -- "$f" 2>/dev/null | LC_ALL=C grep -q '^GDPC$' && return 0
+    done < <(find "$dir" -maxdepth 1 -type f -iname '*.exe' -print0 2>/dev/null | sort -z || true)
+    return 1
+}
+
+# The pack header and directory, through sandbox-godot-pack. R_GODOT_NAME,
+# R_GODOT_EXE, R_GODOT_PACK, R_GODOT_VERSION and R_GODOT_UNSUPPORTED are its
+# answers; returns 1 when this is not a Godot Windows export at all.
+# shellcheck disable=SC2034  # outputs, read by whoever sourced this
+godot_info() {                                 # $1 = dir
+    R_GODOT_NAME=""; R_GODOT_EXE=""; R_GODOT_PACK=""
+    R_GODOT_VERSION=""; R_GODOT_UNSUPPORTED=""
+    godot_maybe "$1" || return 1
+    [ -f "$SANDBOX_GODOT_PACK" ] || return 1
+    local out key value
+    out="$(python3 -I "$SANDBOX_GODOT_PACK" "$(find_root "$1")" 2>/dev/null)" || return 1
+    while IFS='=' read -r key value; do
+        case "$key" in
+            name)        R_GODOT_NAME="$value" ;;
+            exe)         R_GODOT_EXE="$value" ;;
+            pack)        R_GODOT_PACK="$value" ;;
+            version)     R_GODOT_VERSION="$value" ;;
+            unsupported) R_GODOT_UNSUPPORTED="$value" ;;
+        esac
+    done <<<"$out"
+    [ -n "$R_GODOT_NAME" ] && [ -n "$R_GODOT_EXE" ] && [ -n "$R_GODOT_PACK" ] \
+        && [ -n "$R_GODOT_VERSION" ]
+}
+
+# A Godot Windows export with nothing Linux to start instead: no .sh from
+# native_scripts and no Linux program from native_binaries.
+godot_windows_only() {                         # $1 = game dir
+    godot_info "$1" || return 1
+    [ -z "$(native_scripts "$1")" ] || return 1
+    [ -z "$(native_binaries "$1")" ] || return 1
+}
+
+# A Windows-only export the official runtime can run: no encrypted pack,
+# GDExtension, C# build or extra DLL.
+godot_supported() {                            # $1 = game dir
+    godot_windows_only "$1" && [ -z "$R_GODOT_UNSUPPORTED" ]
+}
+
+# Runtime file names for this machine, in a template folder or as an editor
+# binary. With a major version, only that engine's name (3.x and 4.x differ);
+# without one, both are listed.
+godot_runtime_names() {                        # $1 = optional major version
+    case "$(uname -m):${1:-}" in
+        aarch64:3|arm64:3) printf '%s\n' linux_x11_arm64_release ;;
+        *:3) printf '%s\n' linux_x11_64_release ;;
+        aarch64:*|arm64:*) printf '%s\n' linux_release.arm64 linux_x11_arm64_release ;;
+        *) printf '%s\n' linux_release.x86_64 linux_x11_64_release ;;
+    esac
+}
+
+# A template folder's version and status, from its version.txt (4.3.stable,
+# 4.4.1.stable; no patch means .0). Prints VERSION<TAB>STATUS<TAB>RUNTIME.
+godot_template_entry() {                       # $1 = folder
+    local dir="$1" text name major
+    [ -d "$dir" ] && [ -f "$dir/version.txt" ] || return 1
+    case "${dir##*/}" in *.mono*) return 1 ;; esac
+    text="$(sed -n '1{s/[[:space:]]//g;p;q}' -- "$dir/version.txt" 2>/dev/null || true)"
+    [ -n "$text" ] || return 1
+    [[ "$text" =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))?(\.(.+))?$ ]] || return 1
+    major="${BASH_REMATCH[1]}"
+    R_GODOT_STATUS="${BASH_REMATCH[6]:-stable}"
+    case "${R_GODOT_STATUS,,}" in *mono*) return 1 ;; esac
+    local version="${major}.${BASH_REMATCH[2]}.${BASH_REMATCH[4]:-0}"
+    while IFS= read -r name; do
+        if [ -f "$dir/$name" ] && [ -x "$dir/$name" ]; then
+            printf '%s\t%s\t%s\n' "$version" "$R_GODOT_STATUS" "$dir/$name"
+            return 0
+        fi
+    done < <(godot_runtime_names "$major")
+    return 1
+}
+
+# An editor binary's version and status, from its name: 4.x
+# Godot_v4.3-stable_linux.x86_64, 3.x Godot_v3.6-stable_x11.64. Never run to
+# ask. Prints VERSION<TAB>STATUS<TAB>PATH.
+godot_editor_entry() {                         # $1 = file
+    local path="$1" name="${1##*/}" suffix major
+    [ -f "$path" ] && [ -x "$path" ] || return 1
+    [[ "$name" =~ ^Godot_v([0-9]+)\.([0-9]+)(\.([0-9]+))?-([^_]+)_(linux|x11)\.(x86_64|64|arm64|32)$ ]] \
+        || return 1
+    suffix="${BASH_REMATCH[7]}"
+    case "$(uname -m):$suffix" in
+        x86_64:x86_64|amd64:x86_64|x86_64:64|amd64:64) ;;
+        aarch64:arm64|arm64:arm64) ;;
+        *) return 1 ;;
+    esac
+    major="${BASH_REMATCH[1]}"
+    printf '%s\t%s\t%s\n' \
+        "${major}.${BASH_REMATCH[2]}.${BASH_REMATCH[4]:-0}" "${BASH_REMATCH[5]}" "$path"
+}
+
+# Every runtime found, as VERSION<TAB>KIND<TAB>STATUS<TAB>PATH. KIND is
+# template or editor. The export template trees come first, then the folders
+# the other runtimes live in, where a template folder may itself be the
+# folder or its templates/ subfolder.
+godot_runtime_entries() {
+    local data base dir folder file line version kind status path
+    declare -A seen=()
+    data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    for base in "$data/godot/export_templates" "$data/godot/templates"; do
+        for dir in "$base"/*/; do
+            dir="${dir%/}"
+            line="$(godot_template_entry "$dir" || true)"
+            [ -n "$line" ] || continue
+            IFS=$'\t' read -r version status path <<<"$line"
+            [ -n "${seen[$path]:-}" ] && continue
+            seen[$path]=1
+            printf '%s\ttemplate\t%s\t%s\n' "$version" "$status" "$path"
+        done
+    done
+    for base in "$data"/godot*/ "$HOME/.local/opt"/godot*/ "$HOME"/godot*/ \
+                "$HOME/Games"/godot*/ /opt/godot*/; do
+        dir="${base%/}"
+        [ -d "$dir" ] || continue
+        for folder in "$dir" "$dir/templates"; do
+            line="$(godot_template_entry "$folder" || true)"
+            [ -n "$line" ] || continue
+            IFS=$'\t' read -r version status path <<<"$line"
+            [ -n "${seen[$path]:-}" ] && continue
+            seen[$path]=1
+            printf '%s\ttemplate\t%s\t%s\n' "$version" "$status" "$path"
+        done
+        for file in "$dir"/Godot_v*; do
+            line="$(godot_editor_entry "$file" || true)"
+            [ -n "$line" ] || continue
+            IFS=$'\t' read -r version status path <<<"$line"
+            [ -n "${seen[$path]:-}" ] && continue
+            seen[$path]=1
+            printf '%s\teditor\t%s\t%s\n' "$version" "$status" "$path"
+        done
+    done
+}
+
+# The same, as VERSION<TAB>KIND<TAB>PATH, in the search order above.
+godot_runtimes() {                             # -> one runtime per line
+    godot_runtime_entries | cut -f1,2,4
+}
+
+# The runtime file of a template folder, or an executable runtime file itself.
+godot_runtime_file() {                         # $1 = folder or file -> path
+    local path="$1" name
+    if [ -d "$path" ]; then
+        while IFS= read -r name; do
+            if [ -f "$path/$name" ] && [ -x "$path/$name" ]; then
+                realpath -- "$path/$name"
+                return 0
+            fi
+        done < <(godot_runtime_names)
+        return 1
+    fi
+    [ -f "$path" ] && [ -x "$path" ] || return 1
+    realpath -- "$path"
+}
+
+# A runtime's version, from the template's version.txt or the editor's name.
+# Returns 1 when the name says nothing (a plain linux_release.x86_64 copied
+# somewhere without its version.txt).
+godot_runtime_version() {                      # $1 = folder or file -> X.Y.Z
+    local path="$1" dir text line
+    if [ -d "$path" ]; then
+        line="$(godot_template_entry "$path" || true)"
+        [ -n "$line" ] || return 1
+        printf '%s\n' "${line%%$'\t'*}"
+        return 0
+    fi
+    line="$(godot_editor_entry "$path" || true)"
+    if [ -n "$line" ]; then
+        printf '%s\n' "${line%%$'\t'*}"
+        return 0
+    fi
+    dir="$(dirname -- "$path")"
+    [ -f "$dir/version.txt" ] || return 1
+    text="$(sed -n '1{s/[[:space:]]//g;p;q}' -- "$dir/version.txt" 2>/dev/null || true)"
+    [[ "$text" =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))?(\.(.+))?$ ]] || return 1
+    printf '%s.%s.%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]:-0}"
+}
+
+# The runtime of a game's exact engine version: stable before another status,
+# a template before an editor binary.
+find_godot_runtime() {                         # $1 = X.Y.Z -> runtime file
+    local want="$1" version kind status path best="" best_status=2 best_kind=2 s k
+    while IFS=$'\t' read -r version kind status path; do
+        [ "$version" = "$want" ] || continue
+        s=1; k=1
+        [ "${status,,}" = stable ] && s=0
+        [ "$kind" = template ] && k=0
+        if [ -z "$best" ] || [ "$s" -lt "$best_status" ] \
+           || { [ "$s" -eq "$best_status" ] && [ "$k" -lt "$best_kind" ]; }; then
+            best="$path"; best_status="$s"; best_kind="$k"
+        fi
+    done < <(godot_runtime_entries)
+    [ -n "$best" ] || return 1
+    printf '%s\n' "$best"
+}
+
+# The runtime for a Windows-only game: $GODOT_RUNTIME (a runtime file or a
+# template folder) wins, else the installed runtime of the game's version.
+godot_runtime_for() {                          # $1 = game dir -> runtime file
+    if [ -n "${GODOT_RUNTIME:-}" ]; then
+        godot_runtime_file "$GODOT_RUNTIME"
+        return
+    fi
+    godot_info "$1" || return 1
+    find_godot_runtime "$R_GODOT_VERSION"
+}
+
+# A Windows-only Godot game that can run natively: its matching runtime is
+# installed. Without one it stays a Windows game, under Proton.
+godot_native() {                               # $1 = game dir
+    godot_supported "$1" && [ -n "$(godot_runtime_for "$1")" ]
+}
+
+# Godot before 4.3 has no Wayland display driver (3.x has no display-driver
+# option at all); forced onto Wayland, it cannot open a window. The
+# preferences offer X11 only for such a game.
+godot_without_wayland() {                      # $1 = game dir
+    godot_native "$1" || return 1
+    local major minor
+    local IFS=.
+    read -r major minor _ <<<"$R_GODOT_VERSION"
+    (( 10#${major:-0} < 4 || (10#${major:-0} == 4 && 10#${minor:-0} < 3) ))
+}
+
+# The download's release name: 4.3 for 4.3.0, 4.4.1 otherwise.
+# shellcheck disable=SC2086  # split on the dots
+godot_release() {
+    local IFS=.
+    set -- $1
+    if [ "${3:-0}" = 0 ]; then printf '%s.%s\n' "$1" "${2:-0}"
+    else printf '%s.%s.%s\n' "$1" "${2:-0}" "$3"; fi
 }
 
 # The sandbox-game options the saved preferences stand for. The launcher and

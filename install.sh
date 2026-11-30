@@ -58,6 +58,7 @@ each() {
     "$@" 755 sandbox-game-icon        "$HELPERS"
     "$@" 644 nwjs-casefold.js         "$HELPERS"
     "$@" 644 sandbox-evb-unpack       "$HELPERS"
+    "$@" 644 sandbox-godot-pack       "$HELPERS"
     "$@" 755 "Sandbox game"             "$SCRIPTS"
     "$@" 755 "Sandbox game preferences" "$SCRIPTS"
     "$@" 755 "Stop sandboxed game"      "$SCRIPTS"

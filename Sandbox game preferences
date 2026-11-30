@@ -44,7 +44,7 @@ NAME="$("$SANDBOX" --print-name "${NAME_ARGS[@]}" "$GAMEDIR")" \
 game_engine "$SEL" auto
 CAN_PROTON=0; RENPY_X11=0
 if has_windows_exe "$GAMEDIR" || [ "$(cfg_get launch_with auto)" = proton ]; then CAN_PROTON=1; fi
-if [ "$R_ENGINE" = native ] && renpy_without_wayland "$GAMEDIR"; then RENPY_X11=1; fi
+if [ "$R_ENGINE" = native ] && { renpy_without_wayland "$GAMEDIR" || godot_without_wayland "$GAMEDIR"; }; then RENPY_X11=1; fi
 DOTNET_APP=0; is_dotnet "$GAMEDIR" && DOTNET_APP=1
 RES="$(xrandr --current 2>/dev/null | awk '/\*/ {print $1; exit}')"
 [ -n "$RES" ] || RES="$(wlr-randr 2>/dev/null | awk '/current/ {print $1; exit}')"
