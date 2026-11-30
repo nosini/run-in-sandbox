@@ -475,8 +475,10 @@ is_rgss() {
 }
 
 # What "Sandbox game" will run a selection with, in the order it goes by: an
-# NW.js app, a .sh launcher, a PGMMV or RGSS game, a Linux program, an NW.js
-# app packed into its .exe, a Windows .exe under Proton. For the preferences, which offer only what that engine can do.
+# NW.js app, a .sh launcher, a PGMMV or RGSS game, a Linux program, a Ren'Py
+# game released for Windows only with its SDK unpacked (native too), an NW.js
+# app packed into its .exe, a Windows .exe under Proton. For the preferences,
+# which offer only what that engine can do.
 # Sets R_ENGINE to nwjs, native, pgmmv, mkxp, proton, or empty when nothing is found.
 # shellcheck disable=SC2034  # an output, read by whoever sourced this
 game_engine() {                                # $1 = selection, $2 = optional launch_with override
@@ -498,6 +500,8 @@ game_engine() {                                # $1 = selection, $2 = optional l
             R_ENGINE=mkxp
         elif [ -n "$(native_binaries "$R_GAMEDIR")" ]; then
             R_ENGINE=native
+        elif renpy_native "$R_GAMEDIR"; then
+            R_ENGINE=native
         elif evb_nwapp "$R_GAMEDIR" >/dev/null; then
             R_ENGINE=nwjs
         elif has_windows_exe "$R_GAMEDIR"; then
@@ -507,6 +511,7 @@ game_engine() {                                # $1 = selection, $2 = optional l
         case "${1,,}" in
             *.exe) if is_pgmmv "$R_GAMEDIR"; then R_ENGINE=pgmmv
                    elif is_rgss "$R_GAMEDIR"; then R_ENGINE=mkxp
+                   elif renpy_native "$R_GAMEDIR"; then R_ENGINE=native
                    elif is_evb_nwapp "$1"; then R_ENGINE=nwjs; else R_ENGINE=proton; fi ;;
             *.json) if is_pgmmv "$R_GAMEDIR"; then R_ENGINE=pgmmv; else R_ENGINE=native; fi ;;
             *)     R_ENGINE=native ;;
@@ -519,19 +524,138 @@ game_engine() {                                # $1 = selection, $2 = optional l
 # Wayland, such a build dies at its GL test with "wayland not available".
 # True where the X11 driver is there and the Wayland one is not. Only when
 # both driver names can be looked for: a layout this does not know is false.
-renpy_without_wayland() {                      # $1 = game dir
-    local dir sos
+# A game released for Windows only is run on the Linux runtime of the Ren'Py
+# SDK it was made with; SDK names that one (see renpy_sdk_for), else it is
+# looked for here.
+renpy_without_wayland() {                      # $1 = game dir, $2 = optional SDK
+    local dir sos lib sdk="${2:-}"
     dir="$(find_root "$1")"
     [ -d "$dir/renpy" ] || return 1
-    local libs=( "$dir"/lib/*linux-"$(uname -m)" )
-    [ -d "${libs[0]}" ] || return 1
+    if ! lib="$(renpy_linux_lib "$dir")"; then
+        [ -n "$sdk" ] || sdk="$(renpy_sdk_for "$1")"
+        [ -n "$sdk" ] && lib="$(renpy_linux_lib "$sdk")" || return 1
+    fi
     # The shared objects only (librenpython.so, or a separate libSDL2): the
     # rest need not be read on every launch.
     # -H: the arch folder itself may be a symlink.
-    mapfile -t sos < <(find -H "${libs[@]}" -maxdepth 2 -type f -name '*.so*' 2>/dev/null || true)
+    mapfile -t sos < <(find -H "$lib" -maxdepth 2 -type f -name '*.so*' 2>/dev/null || true)
     [ "${#sos[@]}" -gt 0 ] || return 1
     grep -a -q -F "SDL X11 video driver" "${sos[@]}" 2>/dev/null \
         && ! grep -a -q -F "SDL Wayland video driver" "${sos[@]}" 2>/dev/null
+}
+
+# ---- Ren'Py released for Windows only ----------------------------------------
+# Ren'Py's build makes its Windows package by leaving out what only Linux
+# needs: lib/*linux-ARCH/ (the interpreter, with SDL and Ren'Py's compiled
+# modules) and NAME.sh (renpy.sh renamed). renpy/, game/, NAME.py and the
+# Python library in lib/ are the same for every platform. The SDK of the same
+# version holds the missing two, so sandbox-game --renpy binds them in where a
+# Linux release has them, and the game runs as one.
+
+# Every Ren'Py release has the engine in renpy/ beside the game's own game/.
+is_renpy() {                                   # $1 = dir
+    [ -d "$1/renpy" ] && [ -d "$1/game" ]
+}
+
+# The Linux runtime for this machine in a release or an SDK: lib/py3-linux-ARCH
+# (8.x), lib/py2-linux-ARCH (7.4 to 7.8) or lib/linux-ARCH (before).
+renpy_linux_lib() {                            # $1 = dir -> path
+    local libs=( "$1"/lib/*linux-"$(uname -m)" )
+    [ -d "${libs[0]}" ] || return 1
+    printf '%s\n' "${libs[0]}"
+}
+
+# The Ren'Py version, as renpy/vc_version.py has it since 7.4 (8.6.2.26112614),
+# or as renpy/__init__.py does before that (7.3.5).
+renpy_version() {                              # $1 = dir -> version
+    local v
+    v="$(sed -nE "s/^version[[:space:]]*=[[:space:]]*u?['\"]([0-9]+(\\.[0-9]+)+)['\"].*/\\1/p" \
+        -- "$1/renpy/vc_version.py" 2>/dev/null | head -n1 || true)"
+    [ -n "$v" ] || v="$(sed -nE 's/^version_tuple[[:space:]]*=[[:space:]]*\(([0-9]+),[[:space:]]*([0-9]+),[[:space:]]*([0-9]+).*/\1.\2.\3/p' \
+        -- "$1/renpy/__init__.py" 2>/dev/null | head -n1 || true)"
+    [ -n "$v" ] || return 1
+    printf '%s\n' "$v"
+}
+
+# The release's name: NAME.py, Ren'Py's start script, beside NAME.exe.
+renpy_name() {                                 # $1 = game dir -> NAME
+    local py exe name exes=()
+    while IFS= read -r -d '' exe; do
+        exe="${exe##*/}"; exes+=( "${exe,,}" )
+    done < <(find "$(find_root "$1")" -maxdepth 1 -type f -iname '*.exe' -print0 2>/dev/null || true)
+    while IFS= read -r -d '' py; do
+        name="${py##*/}"; name="${name%.py}"
+        for exe in "${exes[@]}"; do
+            [ "$exe" != "${name,,}.exe" ] || { printf '%s\n' "$name"; return 0; }
+        done
+    done < <(find "$(find_root "$1")" -maxdepth 1 -type f -name '*.py' -print0 2>/dev/null | sort -z || true)
+    return 1
+}
+
+# Its Windows starter, NAME.exe whatever its case: the one to give Proton,
+# rather than offering the NAME-32.exe beside it as well.
+renpy_exe() {                                  # $1 = game dir -> file name
+    local name exe
+    name="$(renpy_name "$1")" || return 1
+    while IFS= read -r -d '' exe; do
+        exe="${exe##*/}"
+        [ "${exe,,}" != "${name,,}.exe" ] || { printf '%s\n' "$exe"; return 0; }
+    done < <(find "$(find_root "$1")" -maxdepth 1 -type f -iname '*.exe' -print0 2>/dev/null | sort -z || true)
+    return 1
+}
+
+# A Ren'Py game released for Windows only, whose version is known: no Linux
+# runtime and no .sh, but NAME.py beside NAME.exe.
+renpy_windows_only() {                         # $1 = game dir
+    is_renpy "$1" && ! renpy_linux_lib "$1" >/dev/null && [ -z "$(native_scripts "$1")" ] \
+        && renpy_name "$1" >/dev/null && renpy_version "$1" >/dev/null
+}
+
+# An unpacked SDK: renpy.sh, renpy/ and a Linux runtime for this machine.
+is_renpy_sdk() {                               # $1 = dir
+    local lib
+    [ -f "$1/renpy.sh" ] && [ -d "$1/renpy" ] && lib="$(renpy_linux_lib "$1")" && [ -f "$lib/renpy" ]
+}
+
+# Unpacked Ren'Py SDKs (renpy-VERSION-sdk, as the archive names it), looked
+# for where mkxp-z is.
+renpy_sdks() {                                 # -> one folder per line
+    local d
+    for d in "${XDG_DATA_HOME:-$HOME/.local/share}"/renpy*/ "$HOME/.local/opt"/renpy*/ \
+             "$HOME"/renpy*/ "$HOME/Games"/renpy*/ /opt/renpy*/; do
+        d="${d%/}"
+        if [ -d "$d" ] && is_renpy_sdk "$d"; then printf '%s\n' "$d"; fi
+    done
+}
+
+# The SDK for a version: the same build if there is one, else the same
+# release (8.6.2 for 8.6.2.26112614). Ren'Py's compiled modules must match
+# the game's renpy/, so nothing older or newer will do.
+find_renpy_sdk() {                             # $1 = version -> SDK folder
+    local want="$1" sdk v release=""
+    while IFS= read -r sdk; do
+        v="$(renpy_version "$sdk")" || continue
+        if [ "$v" = "$want" ]; then printf '%s\n' "$sdk"; return 0; fi
+        [ -n "$release" ] || [ "$(renpy_release "$v")" != "$(renpy_release "$want")" ] || release="$sdk"
+    done < <(renpy_sdks)
+    [ -n "$release" ] || return 1
+    printf '%s\n' "$release"
+}
+# shellcheck disable=SC2086  # split on the dots
+renpy_release() { local IFS=.; set -- $1; printf '%s.%s.%s\n' "$1" "${2:-0}" "${3:-0}"; }
+
+# A Ren'Py game released for Windows only that can run natively: its SDK is
+# unpacked. Without one it stays a Windows game, under Proton.
+renpy_native() {                               # $1 = game dir
+    renpy_windows_only "$1" && [ -n "$(renpy_sdk_for "$1")" ]
+}
+
+# A Windows-only game's SDK, if one is unpacked; $RENPY_SDK_DIR wins.
+renpy_sdk_for() {                              # $1 = game dir -> SDK folder
+    local v
+    v="$(renpy_version "$1")" || return 0
+    if [ -n "${RENPY_SDK_DIR:-}" ]; then printf '%s\n' "$RENPY_SDK_DIR"; return 0; fi
+    find_renpy_sdk "$v" || true
 }
 
 # The sandbox-game options the saved preferences stand for. The launcher and

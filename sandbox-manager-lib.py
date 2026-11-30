@@ -1006,8 +1006,11 @@ PY
                 "proton": "Windows program · Proton"}
     # A native game that is Ren'Py runs its own Linux build through its .sh.
     # Told apart here rather than as an engine of its own: the launcher runs it
-    # like any other native game.
+    # like any other native game. One released for Windows only runs natively
+    # on the Linux runtime of its version's SDK, once that is unpacked.
     RENPY = "Ren'Py · Linux build"
+    RENPY_SDK = "Ren'Py · Linux runtime from its SDK"
+    RENPY_PROTON = "Ren'Py · Windows build · Proton"
 
     @staticmethod
     def is_renpy(directory):
@@ -1016,6 +1019,18 @@ PY
         try:
             folder = Path(directory)
             return (folder / "renpy").is_dir() and (folder / "game").is_dir()
+        except (OSError, ValueError):
+            return False
+
+    @classmethod
+    def is_renpy_windows_only(cls, directory):
+        """Ren'Py without a Linux runtime (lib/*linux-ARCH) or .sh of its own,
+        which sandbox-game-lib's renpy_windows_only checks in full."""
+        try:
+            folder = Path(directory)
+            return cls.is_renpy(folder) and not any(
+                path.is_dir() for path in (folder / "lib").glob(f"*linux-{os.uname().machine}")) \
+                and not any(path.is_file() for path in folder.glob("*.sh"))
         except (OSError, ValueError):
             return False
 
@@ -1028,15 +1043,22 @@ PY
             return self.RUNTIMES["proton"]
         engine = entry.get("engine", "")
         selection = entry.get("selection", "")
-        if not engine and selection:
+        # A Ren'Py game released for Windows only runs natively once the SDK of
+        # its version is unpacked, and under Proton until then (or once it is
+        # gone): looked at again each time rather than remembered.
+        windows_renpy = bool(entry.get("directory")) and self.is_renpy_windows_only(entry["directory"])
+        if (not engine or windows_renpy) and selection:
             try:
                 if Path(selection).exists():
-                    engine = self.describe(selection, entry["name"]).get("engine", "")
-                    if engine:
+                    detected = self.describe(selection, entry["name"]).get("engine", "")
+                    if detected and detected != engine:
+                        engine = detected
                         with self.lock:
                             self.update_entry(entry["name"], engine=engine)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 pass  # an unavailable game shows no runtime, as before
+        if windows_renpy and engine in ("native", "proton"):
+            return self.RENPY_SDK if engine == "native" else self.RENPY_PROTON
         if engine == "native" and entry.get("directory") and self.is_renpy(entry["directory"]):
             return self.RENPY
         return self.RUNTIMES.get(engine, "")

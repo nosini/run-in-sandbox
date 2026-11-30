@@ -839,7 +839,7 @@ class CompletionTests(ScriptTestCase):
                          ["--wayland", "--wayland-x11", "--x11-backend", "--x11-exe",
                           "--gamescope", "--host-x11", "--headless", "--proton",
                           "--mod-loaders", "--steam", "--hide-tray", "--mkxp",
-                          "--nwjs-version", "--pgmmv", "--dotnet", "--with-proton",
+                          "--nwjs-version", "--pgmmv", "--renpy", "--dotnet", "--with-proton",
                           "--net", "--allow-lan", "--lan", "--mac-vendor", "--hosts",
                           "--add-host", "--hosts-writable", "--ro", "--require",
                           "--name", "--env", "--mangohud", "--hdr", "--list", "--stop",
@@ -1141,6 +1141,55 @@ class SharedLibTests(ScriptTestCase):
                     "renpy-x11: yes",
                     f"abs: {game}/Start.sh",
                 ])
+
+    def test_renpy_windows_release_finds_the_sdk_of_its_version(self):
+        game = self.base / "-Novel"
+        for folder in ("renpy", "game", "lib/py2-windows-x86_64"):
+            (game / folder).mkdir(parents=True)
+        (game / "Novel.py").write_text("")
+        (game / "NOVEL.EXE").write_bytes(b"MZ")
+        (game / "Novel-32.exe").write_bytes(b"MZ")
+        (game / "renpy" / "vc_version.py").write_text("version = u'7.8.7.25031702'\n")
+        share = self.base / ".local" / "share"
+        def sdk(folder, version):
+            root = share / folder
+            (root / "renpy").mkdir(parents=True)
+            (root / "lib" / f"py2-linux-{os.uname().machine}").mkdir(parents=True)
+            (root / "lib" / f"py2-linux-{os.uname().machine}" / "renpy").write_text("")
+            (root / "renpy.sh").write_text("")
+            (root / "renpy" / "vc_version.py").write_text(f"version = u'{version}'\n")
+        sdk("renpy-7.8.6-sdk", "7.8.6.24120101")
+        sdk("renpy-7.8.7-a", "7.8.7.25010101")   # the same release, another build
+        sdk("renpy-7.8.7-sdk", "7.8.7.25031702")
+        body = ('printf "version: %s\\n" "$(renpy_version "$1")"\n'
+                'printf "name: %s\\n" "$(renpy_name "$1")"\n'
+                'printf "exe: %s\\n" "$(renpy_exe "$1")"\n'
+                'renpy_windows_only "$1" && echo "windows only: yes"\n'
+                'printf "sdk: %s\\n" "$(renpy_sdk_for "$1")"\n'
+                'R_APPDIR=; R_GAMEDIR=$1; game_engine "$1" auto; echo "engine: $R_ENGINE"\n')
+        result = self.lib(body, "-Novel", cwd=self.base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            "version: 7.8.7.25031702", "name: Novel", "exe: NOVEL.EXE",
+            "windows only: yes", f"sdk: {share}/renpy-7.8.7-sdk", "engine: native"])
+        # Before 7.4 the version is in renpy/__init__.py; only the release
+        # is known, and any build of it will do.
+        (game / "renpy" / "vc_version.py").write_text("vc_version = 6064\n")
+        (game / "renpy" / "__init__.py").write_text("version_tuple = (7, 8, 7, vc_version)\n")
+        result = self.lib(body, str(game))
+        self.assertIn("version: 7.8.7", result.stdout.splitlines())
+        self.assertIn(f"sdk: {share}/renpy-7.8.7-a", result.stdout.splitlines())
+        # Without a version, or with a Linux runtime of its own, it is not one.
+        for change in ("version", "linux"):
+            with self.subTest(change=change):
+                if change == "version":
+                    (game / "renpy" / "__init__.py").write_text("")
+                else:
+                    (game / "renpy" / "__init__.py").write_text("version_tuple = (7, 8, 7, 1)\n")
+                    (game / "lib" / f"py2-linux-{os.uname().machine}").mkdir()
+                result = self.lib(body, str(game))
+                self.assertNotIn("windows only: yes", result.stdout)
+                self.assertIn("engine: proton", result.stdout)
 
     def test_uid_helper_is_resolved_when_the_lib_is_sourced_by_file_name(self):
         # ${BASH_SOURCE%/*} on a slashless name is the file itself; the helper

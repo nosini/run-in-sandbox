@@ -2391,6 +2391,180 @@ main().catch((error) => { console.error(error); process.exit(1); });
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("mutually exclusive", result.stderr)
 
+    def renpy_windows_release(self, version="8.3.7.24061811", name="Game"):
+        """A Ren'Py game as its Windows package has it: no Linux runtime, no .sh."""
+        (self.game / "renpy").mkdir(exist_ok=True)
+        (self.game / "renpy" / "vc_version.py").write_text(
+            f"branch = 'fix'\nofficial = True\nversion = '{version}'\n")
+        (self.game / "game").mkdir(exist_ok=True)
+        (self.game / "lib" / "python3.9").mkdir(parents=True, exist_ok=True)
+        (self.game / "lib" / "py3-windows-x86_64").mkdir(exist_ok=True)
+        (self.game / f"{name}.py").write_text("# start script\n")
+        (self.game / f"{name}.exe").write_bytes(b"MZ")
+        (self.game / f"{name}-32.exe").write_bytes(b"MZ")
+
+    def renpy_sdk(self, version="8.3.7.24061811", folder=None, wayland=True,
+                  stub="#!/bin/sh\n"):
+        sdk = folder or self.home / ".local" / "share" / f"renpy-{version.rsplit('.', 1)[0]}-sdk"
+        lib = sdk / "lib" / f"py3-linux-{os.uname().machine}"
+        lib.mkdir(parents=True)
+        (sdk / "renpy").mkdir()
+        (sdk / "renpy" / "vc_version.py").write_text(f"version = u'{version}'\n")
+        # Ren'Py's own renpy.sh, cut down: the starter named after the script.
+        (sdk / "renpy.sh").write_text(
+            '#!/bin/sh\nROOT=$(dirname "$0")\nBASEFILE=$(basename "$0" .sh)\n'
+            f'exec "$ROOT/lib/py3-linux-{os.uname().machine}/$BASEFILE" "$@"\n')
+        for entry in ("renpy", "python"):
+            (lib / entry).write_text(stub)
+            (lib / entry).chmod(0o755)
+        drivers = b"\0SDL X11 video driver\0" + (b"SDL Wayland video driver\0" if wayland else b"")
+        (lib / "librenpython.so").write_bytes(drivers)
+        return sdk
+
+    def test_renpy_windows_release_launches_natively_once_its_sdk_is_there(self):
+        self.renpy_windows_release()
+        bindir = self.home / ".local" / "bin"
+        bindir.mkdir(parents=True)
+        helpers = self.home / ".local" / "lib" / "sandbox-game"
+        helpers.mkdir(parents=True)
+        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        recorded = self.base / "launched"
+        notes = self.base / "notes"
+        stub = bindir / "sandbox-game"
+        stub.write_text('#!/bin/sh\n'
+                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'printf "%s\\n" "$@" > "{recorded}"\n')
+        stub.chmod(0o755)
+        notify = bindir / "notify-send"
+        notify.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{notes}"\n')
+        notify.chmod(0o755)
+        self.env["PATH"] = f"{bindir}:/usr/bin:/bin"
+        def launch(selection):
+            notes.unlink(missing_ok=True)
+            self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(selection)
+            result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return recorded.read_text().splitlines(), notes.read_text()
+        # Without the SDK: Proton, as before, and a note on how to do better.
+        for selection in (self.game, self.game / "Game.exe"):
+            with self.subTest(selection=selection, sdk=False):
+                args, note = launch(selection)
+                self.assertIn("--proton", args)
+                self.assertNotIn("--renpy", args)
+                # Its own starter, not a choice with Game-32.exe.
+                self.assertEqual(args[-1], "/game/Game.exe")
+                self.assertIn("Ren'Py 8.3.7 SDK", note)
+        # With it: natively, the runtime being the program.
+        self.renpy_sdk()
+        for selection in (self.game, self.game / "Game.exe"):
+            with self.subTest(selection=selection, sdk=True):
+                args, note = launch(selection)
+                self.assertIn("--renpy", args)
+                self.assertNotIn("--proton", args)
+                self.assertEqual(args[-1], str(self.game))
+                self.assertNotIn("SDK", note)
+                combos, _ = self.preferences([], selection, gamedir=self.game)
+                self.assertNotIn("Proton version", combos)
+        # Launch with Proton still has the last word.
+        config = self.home / ".config" / "sandbox-game" / "games"
+        config.mkdir(parents=True)
+        (config / "game").write_text("launch_with=proton\n")
+        args, note = launch(self.game)
+        self.assertIn("--proton", args)
+        self.assertEqual(args[-1], "/game/Game.exe")
+        self.assertNotIn("SDK", note)
+
+    def test_renpy_windows_release_runs_on_its_sdks_runtime(self):
+        self.renpy_windows_release()
+        sdk = self.renpy_sdk()
+        lib = sdk / "lib" / f"py3-linux-{os.uname().machine}"
+        inside = f"/game/lib/py3-linux-{os.uname().machine}"
+        args = self.recorded_args("--renpy", "--headless")
+        triples = [args[i:i + 3] for i in range(len(args))]
+        # Each runtime entry where a Linux release has it, the starter once
+        # more under the game's name, renpy.sh as Game.sh -- all over the
+        # overlay, so bound after it.
+        binds = [["--ro-bind", str(lib / "renpy"), f"{inside}/renpy"],
+                 ["--ro-bind", str(lib / "python"), f"{inside}/python"],
+                 ["--ro-bind", str(lib / "librenpython.so"), f"{inside}/librenpython.so"],
+                 ["--ro-bind", str(lib / "renpy"), f"{inside}/Game"],
+                 ["--ro-bind", str(sdk / "renpy.sh"), "/game/Game.sh"]]
+        overlay = args.index("--overlay")
+        for bind in binds:
+            self.assertIn(bind, triples)
+            self.assertGreater(triples.index(bind), overlay)
+        self.assertIn(["--ro", "/game/Game.sh"], [args[i:i + 2] for i in range(len(args))])
+        self.assertEqual(args[-3:], ["/bin/sh", "/game/Game.sh", "/bin/true"])
+        # Nothing of the SDK lands in the game's folder.
+        self.assertFalse((self.game / "Game.sh").exists())
+        # The SDK named outright, or by $RENPY_SDK_DIR, which wins.
+        other = self.renpy_sdk(folder=self.base / "elsewhere sdk")
+        args = self.recorded_args("--renpy=" + str(other), "--headless")
+        self.assertIn(["--ro-bind", str(other / "renpy.sh"), "/game/Game.sh"],
+                      [args[i:i + 3] for i in range(len(args))])
+        self.env["RENPY_SDK_DIR"] = str(sdk)
+        args = self.recorded_args("--renpy=" + str(other), "--headless")
+        self.assertIn(["--ro-bind", str(sdk / "renpy.sh"), "/game/Game.sh"],
+                      [args[i:i + 3] for i in range(len(args))])
+        self.env.pop("RENPY_SDK_DIR")
+        for exclusive in ("--proton", "--mkxp", "--pgmmv"):
+            result = self.cli("--renpy", exclusive, self.game, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("mutually exclusive", result.stderr)
+
+    def test_renpy_needs_the_sdk_of_the_games_version(self):
+        self.renpy_windows_release()
+        self.recorded_args("--headless")             # makes the recorder
+        result = self.cli("--headless", "--renpy", self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("https://www.renpy.org/dl/8.3.7/", result.stderr)
+        self.assertIn("renpy-8.3.7-sdk.tar.bz2", result.stderr)
+        # Another release will not do, named or found.
+        older = self.renpy_sdk("8.3.6.24060707")
+        result = self.cli("--headless", "--renpy", self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no Ren'Py 8.3.7 SDK", result.stderr)
+        result = self.cli("--headless", "--renpy=" + str(older), self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must match", result.stderr)
+        # Another build of the same release does, with a note.
+        self.renpy_sdk("8.3.7.24070101")
+        result = self.cli("--headless", "--renpy", self.game, "/bin/true")
+        self.assertIn("note: Ren'Py 8.3.7.24061811 on the runtime of SDK 8.3.7.24070101", result.stderr)
+        # A game with a Linux runtime or launcher of its own runs that instead.
+        (self.game / "Game.sh").write_text("#!/bin/sh\n")
+        result = self.cli("--headless", "--renpy", self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("released for Windows only", result.stderr)
+
+    def test_renpy_sdk_without_wayland_driver_gets_xwayland(self):
+        self.renpy_windows_release("7.3.5")
+        (self.game / "renpy" / "vc_version.py").write_text("vc_version = 6064\n")
+        (self.game / "renpy" / "__init__.py").write_text("version_tuple = (7, 3, 5, vc_version)\n")
+        sdk = self.renpy_sdk("7.3.5", wayland=False)
+        (sdk / "renpy" / "vc_version.py").write_text("vc_version = 6064\n")
+        (sdk / "renpy" / "__init__.py").write_text("version_tuple = (7, 3, 5, vc_version)\n")
+        args = self.recorded_args("--renpy", "--wayland")
+        self.assertIn("gamescope", args)
+        self.assertNotIn("SDL_VIDEODRIVER", args)
+
+    def test_renpy_windows_release_writes_stay_in_the_sandbox(self):
+        self.renpy_windows_release()
+        machine = os.uname().machine
+        self.renpy_sdk(stub='#!/bin/sh -e\n'
+                            f'test "$0" = /game/lib/py3-linux-{machine}/Game\n'
+                            'test -f /game/Game.py\n'
+                            'test ! -w "$0"\n'
+                            'test ! -w /game/Game.sh\n'
+                            'printf "%s" "$*" > /game/started.txt\n')
+        self.cli("--headless", "--renpy", self.game, "--arg")
+        capture = self.home / "game-sandboxes" / "game"
+        self.assertEqual((capture / "overlay/rw" / "started.txt").read_text(), "--arg")
+        self.assertFalse((self.game / "started.txt").exists())
+        self.assertFalse((self.game / "Game.sh").exists())
+        self.assertFalse((self.game / "lib" / f"py3-linux-{machine}").exists())
+
     def test_pgmmv_writes_stay_in_the_sandbox(self):
         bundle = self.base / "player bundle"
         (bundle / "bin").mkdir(parents=True)

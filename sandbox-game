@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # sandbox-game [--wayland] [--name NAME] [--mangohud] [--gamescope[=ARGS]]
-#              [--hdr] [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]|--mkxp[=DIR]|--pgmmv[=DIR]] GAMEDIR CMD...
+#              [--hdr] [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]|--mkxp[=DIR]|--pgmmv[=DIR]
+#              |--renpy[=SDK]] GAMEDIR CMD...
 #   Runs CMD inside an isolated bwrap sandbox:
 #     - no network (--unshare-all includes the net namespace), unless --net
 #     - no nested user namespaces, a seccomp filter (see sandbox-seccomp), and
@@ -84,6 +85,14 @@
 #               in a generated config bound over the runtime's own mkxp.json.
 #               Kawariki is found beside the other runtimes and added to that
 #               config unless kawariki=0 or it is not installed.
+#   --renpy     run a Ren'Py game released for Windows only natively: the
+#               Linux runtime and renpy.sh from the Ren'Py SDK of the game's
+#               version are bound read-only into /game where a Linux release
+#               has them, under the game's name, and the game started as one.
+#               Nothing is copied. CMD is optional: arguments for the game.
+#               =DIR names the SDK, else renpy*/ under ~/.local/share,
+#               ~/.local/opt, ~, ~/Games and /opt is searched for the same
+#               version; $RENPY_SDK_DIR wins.
 #   --nwjs-version=VER  choose the NW.js build for an MV/MZ launch by the
 #               version in its directory name; $NWJS_DIR still overrides it.
 #               sandbox-game itself only resolves and checks it -- "Sandbox
@@ -1026,6 +1035,8 @@ Runtimes
   --mkxp[=DIR]          RPG Maker XP/VX/VX Ace under mkxp-z; CMD optional
   --nwjs-version=VER    the NW.js build for an MV/MZ game, by version
                         ($NWJS_DIR wins); used by "Sandbox game"
+  --renpy[=SDK]         a Windows-only Ren'Py game on the Linux runtime of the
+                        Ren'Py SDK of its version; CMD optional
   --pgmmv[=DIR]         Pixel Game Maker MV under the Linux player; CMD optional
   --dotnet[=DIR]        the host's .NET runtime, for a .NET program that does
                         not bundle it
@@ -1108,7 +1119,7 @@ need_value() {                        # $1 = value, $2 = message
 
 # MHUD, not MANGOHUD: that name belongs to MangoHud's own env var, and writing
 # to it here would switch the overlay off for anyone who exports MANGOHUD=1.
-WAYLAND=0; NAME=""; EXTRA_RO=(); PROTON_SPEC=""; MKXP_SPEC=""; NWJS_SPEC=""; PGMMV_SPEC=""; MHUD=0; PRINT_NAME=0
+WAYLAND=0; NAME=""; EXTRA_RO=(); PROTON_SPEC=""; MKXP_SPEC=""; NWJS_SPEC=""; PGMMV_SPEC=""; RENPY_SPEC=""; MHUD=0; PRINT_NAME=0
 GS=0; GS_ARGS=(); ENV_ARGS=(); HOST_X11=0; HEADLESS=0; NET=0; MODS=0; STEAM=0; HIDE_TRAY=0; MAC_VENDOR=0
 WAYLAND_X11=0; X11_EXE=""; HDR=0; X11_BACKEND=gamescope; X11_BACKEND_SET=0; GS_SET=0
 DOTNET_SPEC=""; WITH_PROTON_SPEC=""; LAN_ALLOW=(); LAN_ALL=0; HOSTS=0; HOSTS_RW=0; HOSTS_ADD=()
@@ -1171,6 +1182,8 @@ while [ "$#" -gt 0 ]; do
         --nwjs-version=*) NWJS_SPEC="${1#--nwjs-version=}"; NWJS_SPEC="${NWJS_SPEC:-auto}"; shift ;;
         --pgmmv)     PGMMV_SPEC="auto"; shift ;;
         --pgmmv=*)   PGMMV_SPEC="${1#--pgmmv=}"; PGMMV_SPEC="${PGMMV_SPEC:-auto}"; shift ;;
+        --renpy)     RENPY_SPEC="auto"; shift ;;
+        --renpy=*)   RENPY_SPEC="${1#--renpy=}"; RENPY_SPEC="${RENPY_SPEC:-auto}"; shift ;;
         --dotnet)    DOTNET_SPEC="auto"; shift ;;
         --dotnet=*)  DOTNET_SPEC="${1#--dotnet=}"; DOTNET_SPEC="${DOTNET_SPEC:-auto}"; shift ;;
         --with-proton) WITH_PROTON_SPEC="auto"; shift ;;
@@ -1222,6 +1235,8 @@ case "$X11_BACKEND" in gamescope|satellite) ;; *)
     echo "--proton and --mkxp are mutually exclusive" >&2; exit 1; }
 [ -z "$PGMMV_SPEC" ] || { [ -z "$PROTON_SPEC" ] && [ -z "$MKXP_SPEC" ]; } || {
     echo "--pgmmv, --proton and --mkxp are mutually exclusive" >&2; exit 1; }
+[ -z "$RENPY_SPEC" ] || [ -z "$PROTON_SPEC$MKXP_SPEC$PGMMV_SPEC" ] || {
+    echo "--renpy, --pgmmv, --proton and --mkxp are mutually exclusive" >&2; exit 1; }
 [ "$MODS" = 0 ] || [ -n "$PROTON_SPEC" ] || {
     echo "--mod-loaders is for Windows games: it needs --proton" >&2; exit 1; }
 [ "$STEAM" = 0 ] || [ -n "$PROTON_SPEC" ] || {
@@ -1319,7 +1334,7 @@ GAMEDIR="$(realpath -- "$1")"
     echo "(the game's own path then goes after it, under /game)" >&2; exit 1; }
 shift
 # Native replacement players supply their own command.
-[ "$#" -ge 1 ] || [ -n "$MKXP_SPEC" ] || [ -n "$PGMMV_SPEC" ] || [ "$PRINT_NAME" = 1 ] || {
+[ "$#" -ge 1 ] || [ -n "$MKXP_SPEC$PGMMV_SPEC$RENPY_SPEC" ] || [ "$PRINT_NAME" = 1 ] || {
     echo "need a command to run" >&2; exit 1; }
 [ -n "$NAME" ] || { derive_name "$GAMEDIR"; NAME="$R_NAME"; }
 valid_name "$NAME" || {
@@ -1334,11 +1349,44 @@ valid_name "$NAME" || {
 # backend selection, required-protection checks or filter compilation.
 security_prefs || exit 1
 
+# ---- Ren'Py released for Windows only --------------------------------------
+# The SDK is found first: the Wayland check below reads its runtime.
+RENPY_SDK=""; RENPY_NAME=""; RENPY_LIB=""
+if [ -n "$RENPY_SPEC" ]; then
+    renpy_windows_only "$GAMEDIR" || {
+        echo "--renpy is for a Ren'Py game released for Windows only: renpy/ and game/" >&2
+        echo "with NAME.py beside NAME.exe, a version in renpy/, and no Linux runtime" >&2
+        echo "or .sh of its own (run that one instead): $GAMEDIR" >&2; exit 1; }
+    RENPY_NAME="$(renpy_name "$GAMEDIR")"
+    RENPY_VERSION="$(renpy_version "$GAMEDIR")"
+    if [ -n "${RENPY_SDK_DIR:-}" ]; then RENPY_SDK="$RENPY_SDK_DIR"
+    elif [ "$RENPY_SPEC" != auto ]; then RENPY_SDK="$RENPY_SPEC"
+    else RENPY_SDK="$(find_renpy_sdk "$RENPY_VERSION" || true)"
+    fi
+    RENPY_RELEASE="$(renpy_release "$RENPY_VERSION")"
+    [ -n "$RENPY_SDK" ] || {
+        echo "no Ren'Py $RENPY_RELEASE SDK found; this game needs that version's" >&2
+        echo "Linux runtime. Download renpy-$RENPY_RELEASE-sdk.tar.bz2 from" >&2
+        echo "  https://www.renpy.org/dl/$RENPY_RELEASE/" >&2
+        echo "and unpack it into ~/.local/share/ (it makes renpy-$RENPY_RELEASE-sdk/ there)," >&2
+        echo "or set RENPY_SDK_DIR=/path/to/the/sdk" >&2; exit 1; }
+    RENPY_SDK="$(realpath -- "$RENPY_SDK" 2>/dev/null || true)"
+    is_renpy_sdk "$RENPY_SDK" || {
+        echo "not a Ren'Py SDK with a Linux runtime for $(uname -m): ${RENPY_SDK:-?}" >&2; exit 1; }
+    sdk_version="$(renpy_version "$RENPY_SDK" || true)"
+    [ "$(renpy_release "$sdk_version")" = "$RENPY_RELEASE" ] || {
+        echo "the SDK at $RENPY_SDK is Ren'Py ${sdk_version:-of unknown version}, the game" >&2
+        echo "Ren'Py $RENPY_VERSION: its compiled modules must match the game's renpy/" >&2; exit 1; }
+    [ "$sdk_version" = "$RENPY_VERSION" ] \
+        || echo "sandbox-game: note: Ren'Py $RENPY_VERSION on the runtime of SDK $sdk_version, the same release" >&2
+    RENPY_LIB="$(renpy_linux_lib "$RENPY_SDK")"
+fi
+
 # A Ren'Py build without SDL's Wayland driver (see renpy_without_wayland in
 # sandbox-game-lib) cannot run under --wayland: it gives way to the default,
 # gamescope's private Xwayland. The preferences do not offer Wayland for it.
 if [ "$WAYLAND" = 1 ] && [ -z "$PROTON_SPEC" ] && [ -z "$MKXP_SPEC" ] && [ -z "$PGMMV_SPEC" ] \
-   && renpy_without_wayland "$GAMEDIR"; then
+   && renpy_without_wayland "$GAMEDIR" "$RENPY_SDK"; then
     echo "sandbox-game: note: this Ren'Py build's SDL has no Wayland driver; using gamescope's" \
          "private Xwayland instead of --wayland" >&2
     WAYLAND=0
@@ -1596,7 +1644,7 @@ exec_bit() {                          # $1 = the command's /game/... path
     fi
 }
 EXEC_PREFIX=()
-if [ -z "$PROTON_SPEC$MKXP_SPEC$PGMMV_SPEC" ] && [[ "${1:-}" == /game/?* ]]; then
+if [ -z "$PROTON_SPEC$MKXP_SPEC$PGMMV_SPEC$RENPY_SPEC" ] && [[ "${1:-}" == /game/?* ]]; then
     exec_bit "$1"
     set -- "${EXEC_PREFIX[@]}" "$@"
 fi
@@ -2340,6 +2388,27 @@ if [ -n "$PGMMV_SPEC" ]; then
         PGMMV_ARGS+=( --setenv XDG_SESSION_TYPE x11 )
     fi
     set -- /pgmmv/bin/pgmmv-player --game-dir=/game "$@"
+fi
+
+# ---- Ren'Py SDK runtime ----------------------------------------------------
+# What a Linux release has and the Windows one left out, bound in over the
+# overlay (after it, in the bwrap command) from the SDK found above: each
+# entry of the SDK's lib/*linux-ARCH/, its renpy starter once more under the
+# game's name, and renpy.sh as NAME.sh. That starter runs the NAME.py its
+# own name gives, and older renpy.sh pass it as lib/*linux-ARCH/NAME. Entry by
+# entry so the name can sit among them; the empty mount points bwrap makes
+# for them are all that reaches overlay/rw/. The game is then started by its
+# .sh, as a Linux release is.
+RENPY_ARGS=()
+if [ -n "$RENPY_SPEC" ]; then
+    plat="/game/lib/${RENPY_LIB##*/}"
+    for f in "$RENPY_LIB"/*; do
+        if [ ! -e "$f" ] || [ "${f##*/}" = "$RENPY_NAME" ]; then continue; fi
+        RENPY_ARGS+=( --ro-bind "$f" "$plat/${f##*/}" )
+    done
+    RENPY_ARGS+=( --ro-bind "$RENPY_LIB/renpy" "$plat/$RENPY_NAME"
+                  --ro-bind "$RENPY_SDK/renpy.sh" "/game/$RENPY_NAME.sh" )
+    set -- /bin/sh "/game/$RENPY_NAME.sh" "$@"
 fi
 
 # What PATH the game gets; .NET and the pkexec stand-in add to it below.
@@ -3687,6 +3756,7 @@ BWRAP=( "${SCOPE[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwra
     "${PROTON_ARGS[@]}"
     "${MKXP_ARGS[@]}"
     "${PGMMV_ARGS[@]}"
+    "${RENPY_ARGS[@]}"
     "${DOTNET_ARGS[@]}"
     "${WITH_PROTON_ARGS[@]}"
     "${WINE_ENV_ARGS[@]}"

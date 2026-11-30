@@ -37,7 +37,8 @@ The host kernel, graphics drivers and exposed display services remain shared.
 Five engines are handled without being told which is which: RPG Maker MV/MZ
 (NW.js), Ren'Py and other native `.sh` games, RPG Maker XP/VX/VX Ace (natively,
 via mkxp-z — no Wine), Pixel Game Maker MV (natively, including encrypted
-games), and Windows `.exe` games via Proton.
+games), and Windows `.exe` games via Proton. Ren'Py games released for Windows
+only run natively too, once the Ren'Py SDK of their version is unpacked.
 
 ## Install
 
@@ -672,6 +673,53 @@ Saves in the player's home go under `~/game-sandboxes/<name>/home/`; saves and
 movies need system VLC; games that require Windows DLL plugins may not work
 with the Linux player. Use `--proton` explicitly to run their Windows player.
 
+#### Ren'Py games released for Windows only — Ren'Py SDK
+
+A Ren'Py game released for Windows only can still run as a native Linux
+program. Ren'Py makes its Windows package by leaving out two things a Linux
+release has: the Linux runtime in `lib/py3-linux-x86_64/` (`py2-linux-x86_64`
+for Ren'Py 7.4 to 7.8, `linux-x86_64` before that) and the `NAME.sh`
+launcher. Everything else — the engine's own Python in `renpy/`, the game in
+`game/`, `NAME.py` and the Python library in `lib/` — is the same on every
+platform. The Ren'Py SDK of the same version holds both missing parts.
+
+Download the SDK of the game's version from
+[renpy.org/dl](https://www.renpy.org/dl/), as `renpy-VERSION-sdk.tar.bz2`, and
+unpack it into `~/.local/share/`, which makes `renpy-VERSION-sdk/` there. The
+version is the first three numbers of `version` in the game's
+`renpy/vc_version.py` (from Ren'Py 7.4 on), or of `version_tuple` in
+`renpy/__init__.py` (before). When the SDK is missing, the launch notification
+names the version to get. It has to be that version: Ren'Py's compiled modules
+are in the runtime and must match the game's `renpy/`. Another build of the
+same release (8.3.7 for a game made with 8.3.7.24061811) will do, with a note
+in the log. Several SDKs can be unpacked side by side. They are also searched
+under `~/.local/opt/renpy*`, `~/renpy*`, `~/Games/renpy*` and `/opt/renpy*`;
+`RENPY_SDK_DIR=/path/to/sdk` overrides.
+
+Right-click the game folder or its `.exe` and choose **Sandbox game**. A
+Ren'Py game is recognised by `renpy/` and `game/` beside `NAME.py` and
+`NAME.exe`, with no `.sh` and no Linux runtime of its own. With its SDK
+unpacked it runs natively, and the library lists it as **Ren'Py · Linux
+runtime from its SDK**. Without the SDK it runs under Proton as before, listed
+as **Ren'Py · Windows build · Proton**. **Launch with Proton** in the
+preferences keeps it there either way. From the shell:
+
+```sh
+sandbox-game --renpy ~/Games/SomeRenpyGame
+```
+
+Nothing is copied and the game folder is not changed. Each file of the SDK's
+Linux runtime is mounted read-only into `/game` where a Linux release has it,
+the runtime's starter a second time under the game's name, and the SDK's
+`renpy.sh` as `/game/NAME.sh`. The game then starts through that `.sh`,
+exactly as a Linux release does. The empty mount points those mounts need are
+all that lands in the game's overlay. Saves go to `game/saves` in the overlay
+and to `~/.renpy` in the sandbox's home, as for any Ren'Py game.
+
+This covers all three runtime layouts named above. It does not help a game
+that ships Windows-only Python modules (`.pyd` files) or DLLs of its own;
+such a game needs Proton.
+
 #### Native programs that need .NET, or run Wine themselves
 
 Some games come with a Linux launcher of their own, written in .NET, that
@@ -722,7 +770,9 @@ looks like a launcher: `www`/`index.html`/`package.json` for RPG Maker MV/MZ,
 the `.sh`, the `.exe`. A Ren'Py or Unity game
 shipping both a `.sh` and a `.exe` runs the Linux build rather than emulating
 the Windows one, and an RPG Maker VX Ace game runs under mkxp-z rather than
-dragging its `Game.exe` through Wine. Pixel Game Maker MV games use the Linux
+dragging its `Game.exe` through Wine. A Ren'Py game released for Windows only
+runs natively once its SDK is unpacked; see [Ren'Py games released for Windows
+only](#renpy-games-released-for-windows-only--renpy-sdk). Pixel Game Maker MV games use the Linux
 player when their project data is present, including when selecting `player.exe`.
 `.exe` files are looked for at the top
 level first, then deeper — past a top level with nothing but junk
@@ -738,7 +788,8 @@ come up as a notification a few seconds into a launch that is going well.
 MangoHud, HDR, network, gamescope resolution and fullscreen, and engine settings.
 When a Windows `.exe` is present, **Launch with** offers **Automatic** and
 **Proton (Windows .exe)**. Proton skips
-NW.js, mkxp-z, PGMMV and native `.sh` launchers and runs the Windows executable.
+NW.js, mkxp-z, PGMMV, the Ren'Py SDK runtime and native `.sh` launchers and
+runs the Windows executable.
 This choice is saved per game or as the library-wide default; choose Automatic
 for an individual game to override a default that forces Proton. The Windows
 executable still gets a picker when several candidates remain.
@@ -816,7 +867,8 @@ sandbox-game [--wayland] [--name NAME] [--mangohud] [--gamescope[=ARGS]]
              [--dotnet[=DIR]] [--with-proton[=VER]] [--net [--allow-lan LIST|--lan]]
              [--hosts] [--add-host "ADDR NAME..."] [--hosts-writable]
              [--nwjs-version=VER]
-             [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]|--mkxp[=DIR]|--pgmmv[=DIR]] GAMEDIR CMD...
+             [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]|--mkxp[=DIR]|--pgmmv[=DIR]|--renpy[=SDK]]
+             GAMEDIR CMD...
 sandbox-game --stop NAME | --stop-all
 sandbox-game --list | --reset-install NAME | --delete NAME | --list-nwjs
 ```
@@ -834,6 +886,7 @@ sandbox-game --proton ~/Games/SomeWindowsGame /game/game.exe
 sandbox-game --proton=GE-Proton11 ~/Games/Foo /game/bin/foo.exe -windowed
 sandbox-game --mkxp ~/Games/SomeVXAceGame          # CMD omitted: the runtime is the program
 sandbox-game --pgmmv ~/Games/SomePixelGameMakerGame
+sandbox-game --renpy ~/Games/SomeWindowsOnlyRenpyGame   # the Linux runtime of its Ren'Py SDK
 sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/game.x86_64
 ```
 
@@ -865,6 +918,7 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--mkxp[=DIR]` | run an RGSS game natively under mkxp-z; Kawariki is used when installed and `kawariki=1` |
 | `--nwjs-version=VER` | the NW.js build for an RPG Maker MV/MZ game, by the version in its directory name; `NWJS_DIR` still wins |
 | `--pgmmv[=DIR]` | run a Pixel Game Maker MV game natively; `CMD` is optional and supplies extra player arguments |
+| `--renpy[=SDK]` | run a Ren'Py game released for Windows only natively, on the Linux runtime of the Ren'Py SDK of its version; `CMD` is optional and supplies arguments for the game; see [Ren'Py games released for Windows only](#renpy-games-released-for-windows-only--renpy-sdk) |
 | `--env K=V` | set a variable inside the sandbox; repeatable, applied last so it wins |
 | `--ro SRC DST` | bind something else in read-only |
 | `--print-name` | print the sandbox name for a directory and exit |

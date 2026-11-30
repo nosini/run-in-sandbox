@@ -4,6 +4,8 @@
 # ~/game-sandboxes/<name>/). Auto-detects:
 #   * RPG Maker / NW.js  -> right-click the game folder or its "www" folder
 #   * Ren'Py / native    -> right-click the game folder, .sh or Linux binary
+#                           (a Windows-only Ren'Py release too, once the SDK of
+#                           its version is unpacked in ~/.local/share)
 #   * RPG Maker XP/VX/VX Ace -> native via mkxp-z, no Wine (folder or Game.exe)
 #   * Pixel Game Maker MV -> native Linux player (folder or player.exe)
 #   * Windows / Proton   -> right-click the game folder or the .exe itself
@@ -102,7 +104,8 @@ pick() {                       # $1 = dir to strip, $@ = paths; sets PICKED
     PICKED="$dir/$rel"
 }
 
-RO=(); CMD=(); GAMEDIR=""; PROTON=0; MKXP=0; PGMMV=0; ALLOW_MANGOHUD=1
+RO=(); CMD=(); GAMEDIR=""; PROTON=0; MKXP=0; PGMMV=0; RENPY=0; ALLOW_MANGOHUD=1
+RENPY_MISSING=""
 
 # ---- figure out what was selected -----------------------------------------
 # Shared with the preferences dialog, so both agree on which game this is.
@@ -133,6 +136,8 @@ if [ "$(cfg_get launch_with auto)" = proton ]; then
     PROTON=1
     if [ -f "$SEL" ] && [[ "${SEL,,}" = *.exe ]]; then
         LAUNCHER="$SEL"
+    elif renpy_windows_only "$GAMEDIR"; then
+        LAUNCHER="$GAMEDIR/$(renpy_exe "$GAMEDIR")"
     else
         mapfile -t exes < <(find_exes "$GAMEDIR")
         [ "${#exes[@]}" -gt 0 ] \
@@ -299,6 +304,13 @@ else
             PGMMV=1
         elif is_rgss "$GAMEDIR"; then
             MKXP=1
+        elif renpy_native "$GAMEDIR"; then
+            RENPY=1
+        elif renpy_windows_only "$GAMEDIR"; then
+            # No SDK for it yet: its own Windows starter, under Proton.
+            RENPY_MISSING="$(renpy_release "$(renpy_version "$GAMEDIR")")"
+            LAUNCHER="$GAMEDIR/$(renpy_exe "$GAMEDIR")"
+            PROTON=1
         else
             mapfile -t exes < <(find_exes "$GAMEDIR")
             [ "${#exes[@]}" -gt 0 ] \
@@ -312,11 +324,16 @@ else
         # Selecting a Windows player still uses a recognised native runtime.
         case "${SEL,,}" in
             *.exe) if is_pgmmv "$GAMEDIR"; then PGMMV=1
-                   elif is_rgss "$GAMEDIR"; then MKXP=1; else PROTON=1; fi ;;
+                   elif is_rgss "$GAMEDIR"; then MKXP=1
+                   elif renpy_native "$GAMEDIR"; then RENPY=1
+                   else
+                       PROTON=1
+                       renpy_windows_only "$GAMEDIR" && RENPY_MISSING="$(renpy_release "$(renpy_version "$GAMEDIR")")"
+                   fi ;;
             *.json) is_pgmmv "$GAMEDIR" && PGMMV=1 ;;
         esac
     fi
-    if [ "$MKXP" = 1 ] || [ "$PGMMV" = 1 ]; then
+    if [ "$MKXP" = 1 ] || [ "$PGMMV" = 1 ] || [ "$RENPY" = 1 ]; then
         CMD=()            # the runtime is the program, so there is no launcher
     else
         REL="${LAUNCHER#"$GAMEDIR"/}"
@@ -359,6 +376,8 @@ if [ "$PGMMV" = 1 ]; then
     FLAG+=( "--pgmmv${PGMMV_DIR:+=$PGMMV_DIR}" )
 elif [ "$MKXP" = 1 ]; then
     FLAG+=( "--mkxp${MKXP_DIR:+=$MKXP_DIR}" )
+elif [ "$RENPY" = 1 ]; then
+    FLAG+=( --renpy )               # sandbox-game finds the SDK, or $RENPY_SDK_DIR
 fi
 
 # In the sandbox's folder, where the manager looks for it. The game never
@@ -386,6 +405,10 @@ RUN=( env "SANDBOX_WARNING_BOUNDARY=$BOUNDARY" "$SANDBOX" )
 
 if [ -n "$EVB_EXE" ] && [ ! -e "$CAP/overlay/rw/.evb-unpacked" ]; then
     msg "Unpacking ${BASE} before its first start; a large game can take a few minutes…"
+elif [ -n "$RENPY_MISSING" ]; then
+    # A Ren'Py game released for Windows only runs under Proton until the SDK
+    # of its version is unpacked; then it runs natively, as a Linux release.
+    msg "Launching ${BASE} under Proton. Unpacking the Ren'Py $RENPY_MISSING SDK into ~/.local/share/ runs it natively instead."
 else
     msg "Launching ${BASE}…"
 fi

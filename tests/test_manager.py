@@ -143,6 +143,32 @@ class LibraryTests(unittest.TestCase):
         self.library.save_preferences("novel", {"scope": "game", "launch_with": "proton"})
         self.assertEqual(self.library.runtime(entry), "Windows program · Proton")
 
+    def test_windows_only_renpy_follows_whether_its_sdk_is_there(self):
+        # No Linux runtime and no .sh: native once the SDK of its version is
+        # unpacked, Proton until then, so detected afresh each time.
+        game = self.home / "Games/Novel"
+        for folder in ("renpy", "game", "lib/py3-windows-x86_64"):
+            (game / folder).mkdir(parents=True)
+        (game / "Novel.exe").write_bytes(b"MZ")
+        entry = dict(name="novel", title="Novel", kind="existing", directory=str(game),
+                     selection=str(game / "Novel.exe"), program="", arguments="", engine="proton")
+        self.library.capture("novel").mkdir(parents=True)
+        self.library.save_entry(entry)
+        with patch.object(self.library, "describe", return_value={"engine": "native"}):
+            runtime = self.library.runtime(entry)
+        self.assertEqual(runtime, "Ren'Py · Linux runtime from its SDK")
+        self.assertTrue(self.library.matches(entry, "renpy", runtime=runtime))
+        self.assertEqual(self.library.entry("novel")["engine"], "native")
+        with patch.object(self.library, "describe", return_value={"engine": "proton"}):
+            self.assertEqual(self.library.runtime(self.library.entry("novel")),
+                             "Ren'Py · Windows build · Proton")
+        self.assertEqual(self.library.entry("novel")["engine"], "proton")
+        # A release with its own Linux runtime is not looked at again.
+        (game / f"lib/py3-linux-{os.uname().machine}").mkdir()
+        native = dict(entry, engine="native")
+        with patch.object(self.library, "describe", side_effect=AssertionError("Already detected")):
+            self.assertEqual(self.library.runtime(native), "Ren'Py · Linux build")
+
     def test_runtime_detects_and_keeps_the_engine_of_older_captures(self):
         game = self.native_game(self.home / "Games/Old")
         entry = dict(name="old", title="Old", kind="existing", directory=str(game),
