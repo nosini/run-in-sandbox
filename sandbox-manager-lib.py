@@ -245,7 +245,11 @@ class Library:
         The query also finds games by what runs them (RUNTIME), so "VX Ace" or
         "mkxp" lists those."""
         query = query.casefold()
-        return (query in entry["title"].casefold() or query in runtime.casefold()) and (
+        # "renpy" finds Ren'Py games too.
+        bare = query.replace("'", "")
+        return (query in entry["title"].casefold()
+                or (bare and bare in runtime.casefold().replace("'", ""))
+                or query in runtime.casefold()) and (
             location == "all" or (installation or self.installation(entry)) == location)
 
     def game_folders(self):
@@ -1000,6 +1004,20 @@ PY
     RUNTIMES = {"nwjs": "RPG Maker MV/MZ · NW.js", "mkxp": "RPG Maker XP/VX/VX Ace · mkxp-z",
                 "pgmmv": "Pixel Game Maker MV · Linux player", "native": "Linux program",
                 "proton": "Windows program · Proton"}
+    # A native game that is Ren'Py runs its own Linux build through its .sh.
+    # Told apart here rather than as an engine of its own: the launcher runs it
+    # like any other native game.
+    RENPY = "Ren'Py · Linux build"
+
+    @staticmethod
+    def is_renpy(directory):
+        """Ren'Py's engine folder beside the game's scripts, as every Ren'Py
+        distribution has them at its top."""
+        try:
+            folder = Path(directory)
+            return (folder / "renpy").is_dir() and (folder / "game").is_dir()
+        except (OSError, ValueError):
+            return False
 
     def runtime(self, entry):
         """What Play starts the game with, or "" while that is unknown. Like
@@ -1019,6 +1037,8 @@ PY
                             self.update_entry(entry["name"], engine=engine)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 pass  # an unavailable game shows no runtime, as before
+        if engine == "native" and entry.get("directory") and self.is_renpy(entry["directory"]):
+            return self.RENPY
         return self.RUNTIMES.get(engine, "")
 
     def uses_proton(self, entry):

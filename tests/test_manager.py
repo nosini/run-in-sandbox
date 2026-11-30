@@ -124,6 +124,25 @@ class LibraryTests(unittest.TestCase):
         self.library.save_preferences("ace", {"scope": "game", "launch_with": "proton"})
         self.assertEqual(self.library.runtime(entry), "Windows program · Proton")
 
+    def test_runtime_names_renpy_games_started_by_their_sh(self):
+        game = self.native_game(self.home / "Games/Novel")
+        entry = dict(name="novel", title="Novel", kind="existing", directory=str(game),
+                     selection=str(game / "play.sh"), program="", arguments="", engine="native")
+        self.library.capture("novel").mkdir(parents=True)
+        self.library.save_entry(entry)
+        self.assertEqual(self.library.runtime(entry), "Linux program")
+        (game / "renpy").mkdir()
+        self.assertEqual(self.library.runtime(entry), "Linux program")  # no game/ yet
+        (game / "game").mkdir()
+        runtime = self.library.runtime(entry)
+        self.assertEqual(runtime, "Ren'Py · Linux build")
+        self.assertTrue(self.library.matches(entry, "renpy", runtime=runtime))
+        self.assertTrue(self.library.matches(entry, "Ren'Py", runtime=runtime))
+        self.assertFalse(self.library.matches(entry, "renpy", runtime="Linux program"))
+        # Launch with Proton still decides it.
+        self.library.save_preferences("novel", {"scope": "game", "launch_with": "proton"})
+        self.assertEqual(self.library.runtime(entry), "Windows program · Proton")
+
     def test_runtime_detects_and_keeps_the_engine_of_older_captures(self):
         game = self.native_game(self.home / "Games/Old")
         entry = dict(name="old", title="Old", kind="existing", directory=str(game),
