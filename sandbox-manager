@@ -689,6 +689,15 @@ def main():
             self.action(self.maintenance, "Reset install changes", "Discard changes written to the game folder. "
                         "Files recognized as saves and the Windows prefix are kept.", "Reset install changes",
                         lambda *_: self.confirm_operation(entry, "reset-install"))
+            if self.library.prefix_obsolete(
+                    entry, runtime if row and row.entry is entry else None):
+                self.action(self.maintenance, "Remove Windows prefix",
+                            "This game no longer runs under Proton. Remove the Windows prefix it left "
+                            "behind; Godot and Ren'Py saves made under Proton are moved to where the game "
+                            "now looks. Running it under Proton again makes a new prefix.",
+                            "Remove Windows prefix",
+                            lambda *_: self.confirm_operation(entry, "remove-prefix"),
+                            "destructive-action")
             self.action(self.maintenance, "Delete sandbox", "Remove this sandbox's data, including saves "
                         "and the Windows prefix.", "Delete sandbox",
                         lambda *_: self.confirm_operation(entry, "delete"), "destructive-action")
@@ -1232,13 +1241,25 @@ def main():
                       if not error and self.selected and self.selected["name"] == entry["name"] else None)
 
         def confirm_operation(self, entry, operation):
-            delete = operation == "delete"
-            dialog = Adw.AlertDialog(heading="Delete sandbox?" if delete else "Reset install changes?",
-                body=(f"Delete {entry['title']} and all of its sandbox data, including saves and the Windows prefix? "
-                      "An existing game folder outside the sandbox is kept." if delete else
-                      "Discard changes written to the game folder? Files named like saves and the Windows prefix are kept."))
+            if operation == "delete":
+                heading = "Delete sandbox?"
+                body = (f"Delete {entry['title']} and all of its sandbox data, including saves and "
+                        "the Windows prefix? An existing game folder outside the sandbox is kept.")
+                accept = "Delete"
+            elif operation == "remove-prefix":
+                heading = "Remove Windows prefix?"
+                body = ("Remove the Windows prefix this game left behind? Godot and Ren'Py saves "
+                        "made under Proton are moved to where the game now looks. Running it under "
+                        "Proton again makes a new prefix.")
+                accept = "Remove"
+            else:
+                heading = "Reset install changes?"
+                body = ("Discard changes written to the game folder? Files named like saves and "
+                        "the Windows prefix are kept.")
+                accept = "Reset"
+            dialog = Adw.AlertDialog(heading=heading, body=body)
             dialog.add_response("cancel", "Cancel")
-            dialog.add_response("accept", "Delete" if delete else "Reset")
+            dialog.add_response("accept", accept)
             dialog.set_response_appearance("accept", Adw.ResponseAppearance.DESTRUCTIVE)
             dialog.set_default_response("cancel")
             dialog.set_close_response("cancel")
@@ -1252,7 +1273,15 @@ def main():
             def done(value, error):
                 self.pending.discard(name)
                 if not error:
-                    self.toast("Sandbox deleted" if operation == "delete" else "Sandbox stopped" if operation == "stop" else "Install changes reset")
+                    if operation == "delete":
+                        toast = "Sandbox deleted"
+                    elif operation == "stop":
+                        toast = "Sandbox stopped"
+                    elif operation == "remove-prefix":
+                        toast = "Windows prefix removed"
+                    else:
+                        toast = "Install changes reset"
+                    self.toast(toast)
                     self.reload()
                 self.update_state()
             self.work(lambda: self.library.operate(name, operation), done)

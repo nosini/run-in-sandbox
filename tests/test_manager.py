@@ -240,6 +240,63 @@ class LibraryTests(unittest.TestCase):
         self.library.save_entry(gone)
         self.assertEqual(self.library.runtime(gone), "")
 
+    def test_prefix_obsolete_only_for_a_native_game_with_a_leftover_prefix(self):
+        game = self.native_game(self.home / "Games/Native")
+        entry = dict(name="native", title="Native", kind="existing", directory=str(game),
+                     selection=str(game), program="", arguments="", engine="native")
+        capture = self.library.capture("native")
+        capture.mkdir(parents=True)
+        self.library.save_entry(entry)
+        self.assertFalse(self.library.prefix_obsolete(entry))
+        prefix = capture / "compat/pfx"
+        prefix.mkdir(parents=True)
+        self.assertTrue(self.library.prefix_obsolete(entry))
+        # A runtime already known from the overview row is not detected again.
+        with patch.object(self.library, "runtime", side_effect=AssertionError("Already known")):
+            self.assertTrue(self.library.prefix_obsolete(entry, "Linux program"))
+        # A link in place of compat or pfx is not a prefix this may touch.
+        (capture / "compat").rename(capture / "real-compat")
+        (capture / "compat").symlink_to(capture / "real-compat", target_is_directory=True)
+        self.assertFalse(self.library.prefix_obsolete(entry))
+        (capture / "compat").unlink()
+        (capture / "real-compat").rename(capture / "compat")
+        (capture / "compat/pfx").rename(capture / "compat/real-pfx")
+        (capture / "compat/pfx").symlink_to(capture / "compat/real-pfx", target_is_directory=True)
+        self.assertFalse(self.library.prefix_obsolete(entry))
+
+    def test_prefix_obsolete_rejects_proton_and_unknown_runtimes(self):
+        game = self.native_game(self.home / "Games/Native")
+        entry = dict(name="native", title="Native", kind="existing", directory=str(game),
+                     selection=str(game), program="", arguments="", engine="native")
+        capture = self.library.capture("native")
+        capture.mkdir(parents=True)
+        (capture / "compat/pfx").mkdir(parents=True)
+        self.library.save_entry(entry)
+        self.assertTrue(self.library.prefix_obsolete(entry))
+        for change in ({"kind": "windows"},
+                       {"program": "/compat/pfx/drive_c/Game/Game.exe"},
+                       {"engine": "unknown"}):
+            with self.subTest(change=change):
+                self.assertFalse(self.library.prefix_obsolete({**entry, **change}))
+        self.library.save_preferences("native", {"scope": "game", "launch_with": "proton"})
+        self.assertFalse(self.library.prefix_obsolete(entry))
+        self.library.save_preferences("native", {"scope": "game", "launch_with": "auto"})
+        self.assertTrue(self.library.prefix_obsolete(entry))
+        # Proton runtime labels count even where uses_proton itself would not.
+        with patch.object(self.library, "uses_proton", return_value=False):
+            for label in (self.library.RUNTIMES["proton"], self.library.RENPY_PROTON,
+                          self.library.GODOT_PROTON):
+                with self.subTest(runtime=label):
+                    self.assertFalse(self.library.prefix_obsolete(entry, label))
+
+    def test_operate_runs_remove_prefix_in_the_backend(self):
+        name = self.library.create("Game")["name"]
+        with patch.object(core.subprocess, "run",
+                          return_value=subprocess.CompletedProcess([], 0, "removed", "")) as run:
+            self.assertEqual(self.library.operate(name, "remove-prefix"), "removed")
+        self.assertEqual(run.call_args.args[0],
+                         [str(self.library.backend), "--remove-prefix", name])
+
     def test_icon_discovery_does_not_follow_links_to_host_files(self):
         entry = self.library.create("game")
         original = self.home / "private.ico"

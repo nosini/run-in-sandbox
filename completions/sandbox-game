@@ -3,9 +3,9 @@
 # bash-completion picks it up the first time sandbox-game is completed.
 #
 # Completes the options; running sandboxes after --stop; existing ones after
-# --name, --delete and --reset-install; requirement names after --require;
-# Proton installs after --proton= and --with-proton=, NW.js versions after
-# --nwjs-version=; directories for GAMEDIR;
+# --name, --delete, --reset-install and --remove-prefix; requirement names
+# after --require; Proton installs after --proton= and --with-proton=, NW.js
+# versions after --nwjs-version=; directories for GAMEDIR;
 # and, for the command, paths inside GAMEDIR written the way the sandbox sees
 # them -- type /game/ and it lists the game's folder.
 
@@ -162,7 +162,7 @@ _sandbox_game()
     for ((i = 1; i < cword; i++)); do
         if ((skip)); then ((skip--)); continue; fi
         case ${words[i]} in
-            --name | --env | --stop | --delete | --reset-install | --allow-lan | --add-host | --x11-backend | --x11-exe | --require | --nwjs-version) skip=1 ;;
+            --name | --env | --stop | --delete | --reset-install | --remove-prefix | --allow-lan | --add-host | --x11-backend | --x11-exe | --require | --nwjs-version) skip=1 ;;
             --ro) skip=2 ;;
             --) dashdash=1; gamedir=${words[i + 1]-}; at=$((i + 1)); break ;;
             -*) ;;
@@ -226,7 +226,7 @@ _sandbox_game()
             mapfile -t known < <(_sandbox_game_known)
             _sandbox_game_value_matches "$prefix" "$value" 0 ${known[@]+"${known[@]}"}
             return ;;
-        --delete | --reset-install)
+        --delete | --reset-install | --remove-prefix)
             # sandbox-game parses these as "--delete NAME", never "--delete=NAME".
             ((split_here)) && return
             local -a known
@@ -280,7 +280,7 @@ _sandbox_game()
         _sandbox_game_matches --wayland --wayland-x11 --x11-backend --x11-exe --gamescope --host-x11 --headless \
             --proton --mod-loaders --steam --hide-tray --mkxp --nwjs-version --pgmmv --renpy --godot --dotnet --with-proton --net --allow-lan \
             --lan --mac-vendor --hosts --add-host --hosts-writable --ro --require --name --env --mangohud --hdr --list --stop \
-            --stop-all --reset-install --delete --print-name --list-proton --list-nwjs --check --help
+            --stop-all --reset-install --remove-prefix --delete --print-name --list-proton --list-nwjs --check --help
         return
     fi
     _sandbox_game_filedir -d                   # GAMEDIR

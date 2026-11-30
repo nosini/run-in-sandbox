@@ -291,10 +291,10 @@ selinux_has_type() {
 }
 
 # One prefix/overlay may only have one owner, including during startup before
-# bwrap exists, and nothing may launch it while --delete or --reset-install
-# changes it. Taken on descriptor 18 and held until this script ends:
-# everything long-lived started from here (bwrap, fuse-overlayfs, pasta)
-# closes it. Kept out of the capture, which --delete removes while holding
+# bwrap exists, and nothing may launch it while --delete, --reset-install or
+# --remove-prefix changes it. Taken on descriptor 18 and held until this
+# script ends: everything long-lived started from here (bwrap, fuse-overlayfs,
+# pasta) closes it. Kept out of the capture, which --delete removes while holding
 # it, and out of sight, in .locks/. The files stay: removed after use, one a
 # waiting launch already has open could be locked again by it while a new
 # file is locked by another. $1 = NAME.
@@ -446,6 +446,100 @@ delete_sandbox() {                    # $1 = NAME
     echo "deleted $1"
     [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/sandbox-game/games/$1" ] \
         || echo "its preferences are kept: ${XDG_CONFIG_HOME:-$HOME/.config}/sandbox-game/games/$1"
+}
+
+# Whether $1 is a directory reached from $2 without a symlink. $2 itself may
+# be reached through one (a home folder linked to /var/home, say).
+real_dir_below() {                    # $1 = path, $2 = folder above it
+    local real expected
+    [ ! -L "$1" ] && [ -d "$1" ] || return 1
+    real="$(realpath -- "$1" 2>/dev/null)" || return 1
+    expected="$(realpath -- "$2" 2>/dev/null)" || return 1
+    [ "$real" = "$expected/${1#"${2}/"}" ]
+}
+
+# Whether $1/$2 is reached without a symlink in any existing part below $1.
+no_symlink_below() {                  # $1 = base folder, $2 = relative path
+    local p="$1" part
+    local -a parts
+    [ ! -L "$p" ] || return 1
+    IFS=/ read -r -a parts <<<"$2"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        p="$p/$part"
+        [ ! -L "$p" ] || return 1
+    done
+}
+
+dir_has_content() { [ -n "$(find "$1" -mindepth 1 -print -quit 2>/dev/null)" ]; }
+
+# The Windows prefix a game left behind when it stopped running under Proton.
+# Saves made there move to where the native game looks, then the rest goes.
+# $1 = NAME.
+remove_prefix() {
+    stopped_sandbox "$1" || return 1
+    local d="$SANDBOXES/$1"
+    if [ -L "$d/compat" ] || [ ! -d "$d/compat" ] \
+       || [ -L "$d/compat/pfx" ] || [ ! -d "$d/compat/pfx" ]; then
+        echo "$1 has no Windows prefix" >&2
+        return 1
+    fi
+    confirm "Remove $1's Windows prefix ($(du -sh "$d/compat" 2>/dev/null | cut -f1 || true))?" || {
+        echo "left alone"; return 1; }
+    reclaim "$d" || return 1
+    local paths=( "$d/compat" "$d/steam" "$d/registry-backup" "$d/tray-hidden" "$d/proton" )
+    unlock_dirs "${paths[@]}"
+    local roaming="$d/compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+    local src dest rel label i conflicts=()
+    local -a sources=( "$roaming/Godot" "$roaming/RenPy" )
+    local -a destinations=( "$d/home/.local/share/godot" "$d/home/.renpy" )
+    local -a labels=( "Godot saves to home/.local/share/godot" \
+                      "Ren'Py saves to home/.renpy" )
+    local -a moves=()
+    # Both destinations are looked at before either source is moved: a
+    # conflict in one must leave the other where it is too.
+    for i in 0 1; do
+        src="${sources[i]}"; dest="${destinations[i]}"
+        if ! real_dir_below "$src" "$d" || ! dir_has_content "$src"; then
+            continue
+        fi
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+            if [ -L "$dest" ] || [ ! -d "$dest" ] || dir_has_content "$dest"; then
+                conflicts+=( "$src and $dest both hold data" )
+                continue
+            fi
+        fi
+        moves+=( "$i" )
+    done
+    if [ "${#conflicts[@]}" -gt 0 ]; then
+        for i in "${conflicts[@]}"; do
+            printf '%s: %s; nothing was removed\n' "$1" "$i" >&2
+        done
+        return 1
+    fi
+    for i in ${moves[@]+"${moves[@]}"}; do
+        src="${sources[i]}"; dest="${destinations[i]}"; label="${labels[i]}"
+        rel="${dest#"$d/home"/}"
+        if ! no_symlink_below "$d/home" "$rel"; then
+            echo "$1: $dest is reached through a symbolic link; nothing was removed" >&2
+            return 1
+        fi
+        mkdir -p -- "${dest%/*}" || {
+            echo "sandbox-game: cannot create ${dest%/*}; nothing was removed" >&2
+            return 1; }
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+            rmdir -- "$dest" || {
+                echo "sandbox-game: cannot remove the empty $dest; nothing was removed" >&2
+                return 1; }
+        fi
+        if ! mv -T -- "$src" "$dest"; then
+            echo "sandbox-game: cannot move $src to $dest; the prefix was left alone" >&2
+            return 1
+        fi
+        echo "moved $label"
+    done
+    rm -rf -- "${paths[@]}"
+    echo "removed the Windows prefix of $1; a later Proton launch makes a new one"
 }
 
 # Throw away what the game changed in its own install folder -- overlay/rw/,
@@ -1012,7 +1106,7 @@ usage() {
     cat <<'EOF'
 usage: sandbox-game [OPTIONS] GAMEDIR CMD...
        sandbox-game --list | --stop NAME | --stop-all
-       sandbox-game --reset-install NAME | --delete NAME
+       sandbox-game --reset-install NAME | --remove-prefix NAME | --delete NAME
        sandbox-game --print-name GAMEDIR | --list-proton | --list-nwjs | --check | --help
 
 Runs CMD in a bwrap sandbox: no network, no home directory, GAMEDIR at /game
@@ -1084,6 +1178,9 @@ Managing sandboxes
   --reset-install NAME  discard the game's changes to its install folder
                         (after updating it); settings, and anything in there
                         named like a save, are kept
+  --remove-prefix NAME  remove the Windows prefix a game that now runs
+                        natively left behind; Godot and Ren'Py saves made
+                        under Proton are moved to where the game now looks
   --delete NAME         delete a sandbox: saves, settings, Wine prefix
   --print-name GAMEDIR  the sandbox name a folder gets
   --list-proton         the Proton installs found, newest first
@@ -1176,6 +1273,11 @@ while [ "$#" -gt 0 ]; do
                              echo "--reset-install needs a sandbox name" >&2; exit 1
                          fi
                          reset_install "$2"; exit ;;
+        --remove-prefix) need_args "$#" 2 "--remove-prefix needs a sandbox name"
+                         if [ -z "$2" ]; then
+                             echo "--remove-prefix needs a sandbox name" >&2; exit 1
+                         fi
+                         remove_prefix "$2"; exit ;;
         --name)      need_args "$#" 2 "--name needs a sandbox name"
                      NAME="$2"; shift 2 ;;
         --name=*)    NAME="${1#--name=}"; shift ;;

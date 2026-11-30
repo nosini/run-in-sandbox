@@ -4812,6 +4812,153 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.assertIn("is not a folder; not resetting", result.stderr)
         self.assertEqual((secret / "saves" / "1").read_text(), "host secret\n")
 
+    def test_remove_prefix_removes_proton_state_and_keeps_shared_files(self):
+        capture = self.home / "game-sandboxes" / "native-game"
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        for path in (roaming / "Godot/1.0", roaming / "RenPy/saves",
+                     capture / "home", capture / "overlay/rw", capture / "icons",
+                     capture / "steam/legacycompat", capture / "registry-backup",
+                     capture / "proton/rw"):
+            path.mkdir(parents=True)
+        (roaming / "Godot/1.0/save.dat").write_text("godot save\n")
+        (roaming / "RenPy/saves/1.save").write_text("renpy save\n")
+        (capture / "compat/pfx/system.reg").write_text("WINE REGISTRY Version 2\n")
+        (capture / "tray-hidden").write_text("")
+        (capture / "home/save").write_text("home save\n")
+        (capture / "overlay/rw/change").write_text("changed\n")
+        (capture / "mac-address").write_text("00:11:22:33:44:55\n")
+        (capture / "lastrun.log").write_text("log\n")
+        (capture / "manager.json").write_text("{}\n")
+        (capture / "source.json").write_text("{}\n")
+        (capture / "icons/icon.png").write_text("icon\n")
+
+        result = self.cli("--remove-prefix", "native-game")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((capture / "home/.local/share/godot/1.0/save.dat").read_text(),
+                         "godot save\n")
+        self.assertEqual((capture / "home/.renpy/saves/1.save").read_text(), "renpy save\n")
+        for gone in ("compat", "steam", "registry-backup", "tray-hidden", "proton"):
+            self.assertFalse((capture / gone).exists(), gone)
+        for kept in ("home/save", "overlay/rw/change", "mac-address", "lastrun.log",
+                     "manager.json", "source.json", "icons/icon.png"):
+            self.assertTrue((capture / kept).exists(), kept)
+        self.assertIn("moved Godot saves to home/.local/share/godot", result.stdout)
+        self.assertIn("moved Ren'Py saves to home/.renpy", result.stdout)
+        self.assertIn("removed the Windows prefix of native-game; a later Proton launch "
+                      "makes a new one", result.stdout)
+
+    def test_remove_prefix_moves_saves_into_empty_destinations(self):
+        capture = self.home / "game-sandboxes" / "empty-dest"
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        (roaming / "Godot").mkdir(parents=True)
+        (roaming / "RenPy").mkdir(parents=True)
+        (roaming / "Godot/save.dat").write_text("godot save\n")
+        (roaming / "RenPy/1.save").write_text("renpy save\n")
+        (capture / "home/.local/share/godot").mkdir(parents=True)
+        (capture / "home/.renpy").mkdir(parents=True)
+
+        result = self.cli("--remove-prefix", "empty-dest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((capture / "home/.local/share/godot/save.dat").read_text(),
+                         "godot save\n")
+        self.assertEqual((capture / "home/.renpy/1.save").read_text(), "renpy save\n")
+        self.assertFalse((capture / "compat").exists())
+        self.assertFalse((capture / "home/.local/share/godot/godot").exists())
+        self.assertFalse((capture / "home/.renpy/RenPy").exists())
+
+    def test_remove_prefix_refuses_when_a_destination_has_data(self):
+        capture = self.home / "game-sandboxes" / "both-hold-data"
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        (roaming / "Godot").mkdir(parents=True)
+        (roaming / "RenPy").mkdir(parents=True)
+        (roaming / "Godot/save.dat").write_text("godot save\n")
+        (roaming / "RenPy/1.save").write_text("renpy save\n")
+        godot_dest = capture / "home/.local/share/godot"
+        renpy_dest = capture / "home/.renpy"
+        godot_dest.mkdir(parents=True)
+        renpy_dest.mkdir(parents=True)
+        (renpy_dest / "existing").write_text("native save\n")
+        (capture / "steam").mkdir()
+        (capture / "tray-hidden").write_text("")
+
+        result = self.cli("--remove-prefix", "both-hold-data", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("nothing was removed", result.stderr)
+        self.assertIn(str(roaming / "RenPy"), result.stderr)
+        self.assertIn(str(renpy_dest), result.stderr)
+        # The conflict was found before the other pair moved anything.
+        self.assertTrue((roaming / "Godot/save.dat").is_file())
+        self.assertFalse((godot_dest / "save.dat").exists())
+        self.assertEqual((renpy_dest / "existing").read_text(), "native save\n")
+        self.assertTrue((capture / "compat").is_dir())
+        self.assertTrue((capture / "steam").is_dir())
+        self.assertTrue((capture / "tray-hidden").exists())
+
+    def test_remove_prefix_never_follows_a_symlinked_save_folder(self):
+        outside = self.base / "outside-godot"
+        outside.mkdir()
+        (outside / "save.dat").write_text("outside save\n")
+        capture = self.home / "game-sandboxes" / "linked-saves"
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        roaming.mkdir(parents=True)
+        (roaming / "Godot").symlink_to(outside, target_is_directory=True)
+        (capture / "home").mkdir()
+
+        result = self.cli("--remove-prefix", "linked-saves")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((outside / "save.dat").is_file())
+        self.assertEqual((outside / "save.dat").read_text(), "outside save\n")
+        self.assertFalse((capture / "home/.local/share/godot").exists())
+        self.assertFalse((capture / "compat").exists())
+        self.assertNotIn("moved Godot saves", result.stdout)
+
+    def test_remove_prefix_refuses_a_symlinked_compat(self):
+        outside = self.base / "outside-prefix"
+        (outside / "pfx/drive_c").mkdir(parents=True)
+        (outside / "pfx/drive_c/save").write_text("outside save\n")
+        capture = self.home / "game-sandboxes" / "linked-compat"
+        (capture / "home").mkdir(parents=True)
+        (capture / "steam").mkdir()
+        (capture / "compat").symlink_to(outside, target_is_directory=True)
+
+        result = self.cli("--remove-prefix", "linked-compat", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("linked-compat has no Windows prefix", result.stderr)
+        self.assertTrue((capture / "compat").is_symlink())
+        self.assertTrue((outside / "pfx/drive_c/save").is_file())
+        self.assertTrue((capture / "steam").is_dir())
+
+    def test_remove_prefix_needs_a_prefix(self):
+        capture = self.home / "game-sandboxes" / "no-prefix"
+        (capture / "home").mkdir(parents=True)
+
+        result = self.cli("--remove-prefix", "no-prefix", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no-prefix has no Windows prefix", result.stderr)
+        self.assertTrue((capture / "home").is_dir())
+
+    def test_remove_prefix_refuses_a_running_sandbox(self):
+        capture = self.home / "game-sandboxes" / "busy-prefix"
+        (capture / "home").mkdir(parents=True)
+        (capture / "compat/pfx").mkdir(parents=True)
+        script = ("import os, signal, sys, time\n"
+                  "capture, home = sys.argv[3], sys.argv[4]\n"
+                  + AttachHelperTests.AS_OUTER_BWRAP +
+                  "print(flush=True); time.sleep(60)\n")
+        proc = subprocess.Popen(
+            ["/bin/bash", "-c", 'exec -a bwrap python3 -c "$0" "$1" --bind "$2" "$3"',
+             script, "busy-prefix", str(capture / "home"), str(self.home)],
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        proc.stdout.readline()             # the outer bwrap command line is there
+        proc.stdout.close()
+
+        result = self.cli("--remove-prefix", "busy-prefix", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is running", result.stderr)
+        self.assertTrue((capture / "compat/pfx").is_dir())
+
     def test_list_reset_install_and_delete(self):
         (self.game / "www").mkdir()
         (self.game / "www" / "data.js").write_text("original\n")

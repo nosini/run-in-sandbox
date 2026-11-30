@@ -1150,6 +1150,28 @@ PY
             pass
         return False
 
+    def prefix_obsolete(self, entry, runtime=None):
+        """Whether a Windows prefix is left from when this game ran under
+        Proton although it now runs natively. RUNTIME, when already known,
+        saves detecting it again. Cheap, and never raises."""
+        try:
+            capture = self.capture(entry["name"])
+            compat = capture / "compat"
+            prefix = compat / "pfx"
+            if compat.is_symlink() or not compat.is_dir() \
+                    or prefix.is_symlink() or not prefix.is_dir():
+                return False
+            if entry.get("kind") == "windows" \
+                    or str(entry.get("program") or "").startswith("/compat") \
+                    or self.uses_proton(entry):
+                return False
+            if runtime is None:
+                runtime = self.runtime(entry)
+            return bool(runtime) and runtime not in (
+                self.RUNTIMES["proton"], self.RENPY_PROTON, self.GODOT_PROTON)
+        except OSError:
+            return False
+
     def shortcut_text(self, entry, icon=None):
         manager = self.backend.with_name("sandbox-manager")
         return "".join(line + "\n" for line in (
@@ -1595,11 +1617,13 @@ PY
 
     def operate(self, name, operation):
         self.capture(name)
-        if operation not in ("stop", "delete", "reset-install"):
+        if operation not in ("stop", "delete", "reset-install", "remove-prefix"):
             raise ValueError("Unknown sandbox operation")
+        # Removing a large prefix, or a whole sandbox, can outlast a stop.
         result = subprocess.run([str(self.backend), "--" + operation, name],
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                errors="replace", timeout=40)
+                                errors="replace",
+                                timeout=600 if operation in ("delete", "remove-prefix") else 40)
         if result.returncode:
             raise ValueError(result.stderr.strip() or result.stdout.strip() or "Operation failed")
         if operation == "delete":

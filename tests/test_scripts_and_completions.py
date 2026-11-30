@@ -971,10 +971,15 @@ class CompletionTests(ScriptTestCase):
         self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
                                        "sandbox-game", "--reset-install=my"), [])
         self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
+                                       "sandbox-game", "--remove-prefix=my"), [])
+        self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
                                        "sandbox-game", "--delete", "my"),
                          ["mygame"])
         self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
                                        "sandbox-game", "--reset-install", "my"),
+                         ["mygame"])
+        self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
+                                       "sandbox-game", "--remove-prefix", "my"),
                          ["mygame"])
         # --stop and --name do parse =NAME, so both spellings complete. The
         # -s split hands over cur=NAME alone, and that is all COMPREPLY may
@@ -1068,7 +1073,7 @@ class CompletionTests(ScriptTestCase):
                           "--net", "--allow-lan", "--lan", "--mac-vendor", "--hosts",
                           "--add-host", "--hosts-writable", "--ro", "--require",
                           "--name", "--env", "--mangohud", "--hdr", "--list", "--stop",
-                          "--stop-all", "--reset-install", "--delete", "--print-name",
+                          "--stop-all", "--reset-install", "--remove-prefix", "--delete", "--print-name",
                           "--list-proton", "--list-nwjs", "--check", "--help"])
 
     def test_split_option_value_completes_the_value_alone(self):

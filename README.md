@@ -245,6 +245,11 @@ alone. Each game's own settings still take precedence.
 confirmation. An existing game folder outside the sandbox is kept. A Windows
 game installed into the sandbox is deleted with it.
 
+**Remove Windows prefix**, in **Overview**, **Maintenance**, appears when a game
+used to run under Proton and now runs natively. It removes the prefix the game
+left behind, moving Godot and Ren'Py saves made under Proton to where the game
+now looks. Running the game under Proton again makes a new prefix.
+
 ## Dependencies
 
 Package names vary between distributions; the binary is what matters, and the
@@ -953,7 +958,7 @@ sandbox-game [--wayland] [--name NAME] [--mangohud] [--gamescope[=ARGS]]
              [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]|--mkxp[=DIR]|--pgmmv[=DIR]|--renpy[=SDK]|--godot[=RUNTIME]]
              GAMEDIR CMD...
 sandbox-game --stop NAME | --stop-all
-sandbox-game --list | --reset-install NAME | --delete NAME | --list-nwjs
+sandbox-game --list | --reset-install NAME | --remove-prefix NAME | --delete NAME | --list-nwjs
 ```
 
 `sandbox-game --help` lists the options. With bash-completion, Tab completes
@@ -1014,6 +1019,7 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--stop-all` | the same, for every running sandbox |
 | `--list` | every sandbox: size, time played, when last played, whether running |
 | `--reset-install NAME` | discard what the game changed in its install folder; see [Managing sandboxes](#managing-sandboxes) |
+| `--remove-prefix NAME` | remove the Windows prefix a game that now runs natively left behind; Godot and Ren'Py saves from it move to where the game now looks; see [Managing sandboxes](#managing-sandboxes) |
 | `--delete NAME` | delete a sandbox, saves and all |
 
 ### Keeping games from starting outside the sandbox
@@ -1218,8 +1224,8 @@ A capture that still has `rw/` and `work/` directly in it has them moved
 into `overlay/` on its next launch.
 
 In the hidden `.locks/` folder beside them, a file named after each sandbox
-lets only one launch, `--delete` or `--reset-install` use it at a time. It
-stays when the sandbox is deleted.
+lets only one launch, `--delete`, `--reset-install` or `--remove-prefix` use it
+at a time. It stays when the sandbox is deleted.
 
 ### Managing sandboxes
 
@@ -1241,6 +1247,18 @@ MV and MZ in `www/save`, Ren'Py in `game/saves`, RPG Maker XP/VX/VX Ace as
 `Save01.rxdata` and the like in the game folder itself. That keeps a little too
 much at worst: an updated file that happens to be named so stays hidden, rather
 than a save being lost. `home/` and the Wine prefix are left alone.
+
+`--remove-prefix NAME` is for a game that used to run under Proton and now runs
+natively: a Windows-only Ren'Py or Godot game once its Linux runtime is
+installed, or one whose launcher changed. It removes the leftover `compat/`,
+`steam/`, `registry-backup/`, `tray-hidden` marker and any old `proton/` layer,
+and keeps `home/`, `overlay/`, the network address and the rest. Before
+anything is deleted, Godot saves from the prefix's `AppData\Roaming\Godot` move
+to `home/.local/share/godot`, and Ren'Py saves from `AppData\Roaming\RenPy` to
+`home/.renpy`, where the native game looks. A source reached through a symbolic
+link is never followed. A destination that does not exist or is an empty folder
+receives the saves; if a destination already holds data, both folders are named
+and nothing is removed.
 
 `--delete NAME` removes the whole capture folder; the game's preferences stay.
 Both refuse while the game runs, and ask first when run in a terminal.
