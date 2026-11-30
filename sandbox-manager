@@ -208,6 +208,10 @@ def main():
             self.defaults_window = None
             self.defaults_preferences = None
             self.pending = set()
+            # Runtime downloads by (engine, version): {"fraction", "text"},
+            # written by the download's thread, read by every control showing it.
+            self.downloads = {}
+            self.engines_window = self.engines_body = self.engines_request = self.engines_data = None
             self.locate_button = None
             self.refreshing = False
             self.search_pending, self.search_request = False, None
@@ -230,7 +234,7 @@ def main():
             menu = Gio.Menu()
             for label, action in (("Add game", "add"), ("Refresh library", "refresh"),
                                   ("Default settings…", "defaults"),
-                                  ("Game folders…", "game-folders"),
+                                  ("Game folders…", "game-folders"), ("Engines…", "engines"),
                                   ("Check system", "check"), ("Quit", "quit")):
                 menu.append(label, "app." + action)
             header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu))
@@ -332,6 +336,7 @@ def main():
                                     ("refresh", lambda *_: self.reload(rescan=True, search=True)),
                                     ("defaults", lambda *_: self.open_defaults()),
                                     ("game-folders", lambda *_: self.game_folders()),
+                                    ("engines", lambda *_: self.engines()),
                                     ("check", lambda *_: self.check_system()),
                                     ("quit", lambda *_: self.window.close())):
                 action = Gio.SimpleAction.new(name, None)
@@ -518,10 +523,10 @@ def main():
                 self.poll(True)
             self.work(lambda: self.with_locations(self.library.entries()), loaded)
 
-        def refresh_runtimes(self):
+        def refresh_runtimes(self, then=None):
             """What runs each game, read again without rebuilding the list or the
             page being edited: saved settings can choose Proton for one game, or
-            the defaults for all of them."""
+            the defaults for all of them. THEN runs once they are shown."""
             entries = {name: row.entry for name, row in self.rows.items()}
             def done(runtimes, error):
                 if error:
@@ -532,6 +537,8 @@ def main():
                         row.runtime = runtime
                 self.listbox.invalidate_filter()
                 self.update_state()
+                if then:
+                    then()
             self.work(lambda: {name: self.library.runtime(entry) for name, entry in entries.items()}, done)
 
         def search_folders(self):
@@ -679,6 +686,8 @@ def main():
             location = row.location if row and row.entry is entry else self.library.installation(entry)
             runtime = row.runtime if row and row.entry is entry else ""
             self.info(files, "Runs with", runtime or "Not known until the game folder is found")
+            if runtime in (self.library.RENPY_PROTON, self.library.GODOT_PROTON):
+                self.native_runtime_row(files, entry)
             self.info(files, "Installation", {"sandbox": "Inside this sandbox", "external": "External game folder",
                                             "unknown": "Installation location unknown"}[location])
             self.size_label = Gtk.Label(label="Not calculated", xalign=0, selectable=True, wrap=True)
@@ -1304,6 +1313,273 @@ def main():
                 window.set_child(scroll)
                 window.present()
             self.work(check, loaded)
+
+        # ---- engine runtimes: Godot runtimes and Ren'Py SDKs -----------------
+
+        @staticmethod
+        def runtime_name(engine, version):
+            return f"Godot {version} runtime" if engine == "godot" else f"Ren'Py {version} SDK"
+
+        @staticmethod
+        def version_key(version):
+            return [int(part) for part in re.findall(r"\d+", version)]
+
+        def download_runtime(self, engine, version):
+            """Start a download, unless the same one is running already."""
+            version = version.strip()
+            key = (engine, version)
+            if not version or key in self.downloads:
+                return
+            state = self.downloads[key] = {"fraction": None, "text": "Starting the download…"}
+            name = self.runtime_name(engine, version)
+            def progress(done, total, text):
+                if text is not None:
+                    state["text"] = text
+                elif total:
+                    state["fraction"] = min(done / total, 1.0)
+            def download():
+                try:
+                    self.library.download_runtime(engine, version, progress)
+                except (OSError, RuntimeError, ValueError) as error:
+                    raise RuntimeError(f"Could not download the {name}: {error}") from None
+            def finished(_, error):
+                self.downloads.pop(key, None)
+                if not error:
+                    self.toast(f"Installed the {name}")
+                self.runtimes_changed()
+            self.work(download, finished)
+            self.render_engines()
+
+        def download_control(self, engine, version, label="Download"):
+            """A Download button that shows the download's progress while it runs,
+            here and wherever else the same runtime is offered."""
+            key = (engine, version)
+            box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+            bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER, width_request=120, visible=False)
+            button = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+            button.connect("clicked", lambda *_: self.download_runtime(engine, version))
+            box.append(bar)
+            box.append(button)
+            ticking = [False]
+            def tick():
+                if not box.get_mapped():
+                    ticking[0] = False
+                    return False
+                state = self.downloads.get(key)
+                bar.set_visible(state is not None)
+                button.set_sensitive(state is None)
+                button.set_label("Downloading…" if state else label)
+                box.set_tooltip_text(state["text"] if state else None)
+                if state and state["fraction"] is None:
+                    bar.pulse()
+                elif state:
+                    bar.set_fraction(state["fraction"])
+                return True
+            def mapped(*_):
+                if not ticking[0]:
+                    ticking[0] = True
+                    tick()
+                    GLib.timeout_add(200, tick)
+            box.connect("map", mapped)
+            return box
+
+        def runtimes_changed(self):
+            """After a runtime came or went: the Engines window, every game's
+            label and the selected game's page show it."""
+            def relabelled():
+                # What the games need is read from their labels: refreshed first.
+                if self.engines_window is not None:
+                    self.fill_engines()
+                if self.selected and not self.overview_edited():
+                    self.build_overview(self.selected)
+                    self.update_state()
+            self.refresh_runtimes(relabelled)
+
+        def native_runtime_row(self, rows, entry):
+            """For a Windows-only Ren'Py or Godot game under Proton: the runtime
+            that would run it natively, and a button to get it."""
+            row = Adw.ActionRow(title="Native Linux runtime", subtitle="Checking what this game needs…",
+                                use_markup=False, title_lines=0, subtitle_lines=0)
+            rows.append(row)
+            def need():
+                try:
+                    return self.library.runtime_need(entry)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    return error
+            def loaded(need, _):
+                if row.get_root() is None:
+                    return  # the page was rebuilt meanwhile
+                if isinstance(need, Exception):
+                    row.set_subtitle(f"Cannot tell which runtime this game needs: {need}")
+                elif need is None:
+                    row.set_visible(False)
+                elif need["reason"]:
+                    row.set_subtitle("This Windows build cannot run on the official Linux runtime: "
+                                     f"{need['reason']}. It runs under Proton.")
+                elif need["installed"]:
+                    row.set_subtitle(f"The {self.runtime_name(need['engine'], need['version'])} is "
+                                     "installed. Refresh library to run the game with it.")
+                else:
+                    name = self.runtime_name(need["engine"], need["version"])
+                    row.set_subtitle(f"This Windows build runs as a native Linux program with the {name}. "
+                                     "Until that is installed, it runs under Proton.")
+                    row.add_suffix(self.download_control(need["engine"], need["version"]))
+            self.work(need, loaded)
+
+        def engines(self):
+            if self.engines_window is not None:
+                self.engines_window.present()
+                return
+            window, box = self.dialog_window("Engines", 720, 680)
+            # Not selectable: the first focusable widget would open with its text selected.
+            self.label(box, "Engine runtimes", "title-3").set_selectable(False)
+            self.label(box, "Godot and Ren'Py games released for Windows only run as native Linux programs "
+                       "with the Linux runtime of their exact engine version. Without it they run under "
+                       "Proton.", "dim-label").set_selectable(False)
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+            body.set_margin_end(12)
+            scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+            scroll.set_child(body)
+            box.append(scroll)
+            footer = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+            self.button(footer, "Close", lambda *_: window.close())
+            box.append(footer)
+            self.engines_window, self.engines_body, self.engines_data = window, body, None
+            def closed(*_):
+                self.engines_window = self.engines_body = self.engines_data = None
+                return False
+            window.connect("close-request", closed)
+            self.label(body, "Looking for installed engines…", "dim-label")
+            self.fill_engines()
+            window.present()
+
+        def fill_engines(self):
+            """Read what is installed and what the games need, then show it."""
+            request = object()
+            self.engines_request = request
+            games = [(row.entry, row.runtime) for row in self.rows.values()]
+            def load():
+                installed = self.library.engine_runtimes()
+                needs = {}
+                for entry, runtime in games:
+                    if runtime not in (self.library.RENPY_PROTON, self.library.GODOT_PROTON):
+                        continue
+                    try:
+                        need = self.library.runtime_need(entry)
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                        continue
+                    if need and not need["reason"] and not need["installed"]:
+                        needs.setdefault((need["engine"], need["version"]), []).append(entry["title"])
+                others = {}
+                for title, lister in (("Proton", self.protons), ("NW.js", self.nwjs_versions)):
+                    try:
+                        others[title] = lister()
+                    except (OSError, subprocess.SubprocessError):
+                        others[title] = []
+                return dict(installed=installed, needs=needs, others=others)
+            def loaded(data, error):
+                if self.engines_request is not request or self.engines_window is None:
+                    return
+                if error:
+                    self.clear(self.engines_body)
+                    self.label(self.engines_body, f"Could not list the installed engines: {error}", "error")
+                    return
+                self.engines_data = data
+                self.render_engines()
+            self.work(load, loaded)
+
+        def render_engines(self):
+            body, data = self.engines_body, self.engines_data
+            if body is None or data is None:
+                return
+            self.clear(body)
+            needs = data["needs"]
+            if needs:
+                rows = self.section(body, "Needed by your games",
+                                    "These games run under Proton until their runtime is installed.")
+                for engine, version in sorted(needs, key=lambda key: (key[0], self.version_key(key[1]))):
+                    titles = sorted(needs[(engine, version)], key=str.casefold)
+                    shown = ", ".join(titles[:4]) + (f" and {len(titles) - 4} more" if len(titles) > 4 else "")
+                    row = Adw.ActionRow(title=self.runtime_name(engine, version), subtitle=shown,
+                                        use_markup=False, title_lines=0, subtitle_lines=0)
+                    row.add_suffix(self.download_control(engine, version))
+                    rows.append(row)
+            for engine, title, description, example in (
+                    ("godot", "Godot", "The official Linux runtime of each Godot version, from its "
+                     "export templates. The Godot editor's own export templates count as well.", "4.3"),
+                    ("renpy", "Ren'Py", "The Ren'Py SDK of each version, which holds its Linux runtime.",
+                     "8.3.7")):
+                rows = self.section(body, title, description)
+                found = sorted((item for item in data["installed"] if item["engine"] == engine),
+                               key=lambda item: self.version_key(item["version"]), reverse=True)
+                shown = set()
+                for item in found:
+                    version = item["version"]
+                    if engine == "godot":
+                        version = re.sub(r"^(\d+\.\d+)\.0$", r"\1", version)
+                        if item["status"] and item["status"] != "stable":
+                            version += f" {item['status']}"
+                    else:
+                        version = ".".join(version.split(".")[:3])
+                    shown.add(version)
+                    where = item["folder"]
+                    if not item["removable"]:
+                        where += ("\nThe Godot editor's export templates"
+                                  if engine == "godot" and item["kind"] == "template"
+                                  and "/godot/" in item["folder"] else "\nInstalled outside the manager")
+                    row = Adw.ActionRow(title=f"{title} {version}", subtitle=where, use_markup=False,
+                                        title_lines=0, subtitle_lines=0, subtitle_selectable=True)
+                    if item["removable"]:
+                        button = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER)
+                        button.connect("clicked", lambda *_, item=item, version=version:
+                                       self.confirm_remove_runtime(item, version))
+                        row.add_suffix(button)
+                    rows.append(row)
+                # Downloads running that no row above shows.
+                for key in list(self.downloads):
+                    if key[0] == engine and key not in needs and key[1] not in shown:
+                        row = Adw.ActionRow(title=self.runtime_name(*key), use_markup=False)
+                        row.add_suffix(self.download_control(*key))
+                        rows.append(row)
+                if not found:
+                    self.info(rows, "None installed",
+                              "No Godot runtime was found." if engine == "godot" else "No Ren'Py SDK was found.")
+                entry = Gtk.Entry(placeholder_text=f"Version, for example {example}", hexpand=True,
+                                  valign=Gtk.Align.CENTER)
+                get = Gtk.Button(label="Download", valign=Gtk.Align.CENTER)
+                start = lambda *_, engine=engine, entry=entry: self.download_runtime(engine, entry.get_text())
+                get.connect("clicked", start)
+                entry.connect("activate", start)
+                row = Adw.ActionRow(title="Download a version", use_markup=False)
+                row.add_suffix(entry)
+                row.add_suffix(get)
+                rows.append(row)
+            rows = self.section(body, "Other engines", "Found where the games' launcher looks for them.")
+            for title, lines in data["others"].items():
+                found = [line.split("\t") for line in lines if line.strip()]
+                text = "\n".join(" · ".join(part for part in fields if part) for fields in found)
+                self.info(rows, title, text or "None found")
+
+        def confirm_remove_runtime(self, item, version):
+            name = self.runtime_name(item["engine"], version)
+            dialog = Adw.AlertDialog(heading=f"Remove the {name}?",
+                                     body=f"Delete {item['folder']}? Games that need it run under Proton "
+                                          "again until it is downloaded again.")
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("remove", "Remove")
+            dialog.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
+            def response(_, answer):
+                if answer != "remove":
+                    return
+                def removed(_, error):
+                    if not error:
+                        self.toast(f"Removed the {name}")
+                    self.runtimes_changed()
+                self.work(lambda: self.library.remove_runtime(item["folder"]), removed)
+            dialog.connect("response", response)
+            dialog.present(self.engines_window or self.window)
 
         def add_game(self):
             window = Gtk.Window(title="Add game", transient_for=self.window, modal=True,

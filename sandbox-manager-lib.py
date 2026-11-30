@@ -914,6 +914,89 @@ PY
                                 check=True, text=True, timeout=10)
         return result.stdout.splitlines()
 
+    # ---- Godot runtimes and Ren'Py SDKs, through sandbox-get-runtime ----------
+    # It finds and downloads them as sandbox-game looks for them; the manager
+    # only shows its answers.
+
+    def runtime_tool(self):
+        for path in (self.backend.with_name("sandbox-get-runtime"),
+                     self.home / ".local/bin/sandbox-get-runtime"):
+            if path.is_file():
+                return path
+        raise ValueError("sandbox-get-runtime is not installed; run install.sh again")
+
+    def runtime_tool_run(self, *args, timeout=60):
+        env = dict(os.environ, HOME=str(self.home), XDG_DATA_HOME=str(self.data))
+        return subprocess.run([str(self.runtime_tool()), *args], capture_output=True, text=True,
+                              errors="replace", env=env, timeout=timeout)
+
+    @staticmethod
+    def runtime_tool_error(result):
+        lines = [line for line in result.stderr.splitlines() if line.strip()]
+        message = lines[-1] if lines else f"sandbox-get-runtime failed (exit {result.returncode})"
+        return message.removeprefix("sandbox-get-runtime: ")
+
+    def engine_runtimes(self):
+        """Installed Godot runtimes and Ren'Py SDKs, as dicts: engine, version,
+        status, kind, folder, removable."""
+        result = self.runtime_tool_run("--list")
+        if result.returncode:
+            raise RuntimeError(self.runtime_tool_error(result))
+        found = []
+        for line in result.stdout.splitlines():
+            fields = line.split("\t")
+            if len(fields) == 6:
+                engine, version, status, kind, folder, removable = fields
+                found.append(dict(engine=engine, version=version, status=status, kind=kind,
+                                  folder=folder, removable=removable == "1"))
+        return found
+
+    def runtime_need(self, entry):
+        """For a Windows-only Ren'Py or Godot game: {engine, version, reason,
+        installed}, where reason says why it cannot run natively and installed
+        is the runtime found. None for any other game, or one not found."""
+        directory = entry.get("directory")
+        if not directory or not Path(directory).is_dir():
+            return None
+        result = self.runtime_tool_run("--needs", "--", directory)
+        if result.returncode == 3:
+            return None
+        if result.returncode:
+            raise RuntimeError(self.runtime_tool_error(result))
+        engine, version, reason, installed = (result.stdout.rstrip("\n").split("\t") + [""] * 4)[:4]
+        return dict(engine=engine, version=version, reason=reason, installed=installed)
+
+    def download_runtime(self, engine, version, progress=None):
+        """Download a Godot runtime or Ren'Py SDK. PROGRESS(done, total, text)
+        is called from this thread: with byte counts (total 0 while unknown),
+        or with what the download is doing now."""
+        if engine not in ("godot", "renpy"):
+            raise ValueError(f"unknown engine: {engine}")
+        env = dict(os.environ, HOME=str(self.home), XDG_DATA_HOME=str(self.data))
+        with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as errors, \
+                subprocess.Popen([str(self.runtime_tool()), "--progress", engine, version],
+                                 stdout=subprocess.PIPE, stderr=errors, text=True,
+                                 errors="replace", env=env) as process:
+            for line in process.stdout:
+                line = line.strip()
+                words = line.split()
+                if len(words) == 3 and words[0] == "progress" \
+                        and words[1].isdigit() and words[2].isdigit():
+                    if progress:
+                        progress(int(words[1]), int(words[2]), None)
+                elif line and progress:
+                    progress(None, None, line)
+            code = process.wait()
+            if code:
+                errors.seek(0)
+                raise RuntimeError(self.runtime_tool_error(
+                    subprocess.CompletedProcess([], code, "", errors.read())))
+
+    def remove_runtime(self, folder):
+        result = self.runtime_tool_run("--remove", "--", str(folder))
+        if result.returncode:
+            raise RuntimeError(self.runtime_tool_error(result))
+
     def running(self):
         """Ask the existing namespace-aware process scanner, never trust metadata."""
         attach = self.backend.with_name("sandbox-attach")

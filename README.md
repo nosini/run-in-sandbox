@@ -192,6 +192,19 @@ Btrfs or XFS, with the game on the same filesystem as the sandbox, that copy
 takes no extra space. The copy is replaced when the game is updated, and removed
 once the original is executable again.
 
+Open **Engines…** in the manager menu for the Godot runtimes and Ren'Py SDKs
+that Windows-only Godot and Ren'Py games run on natively (see
+[below](#renpy-games-released-for-windows-only--renpy-sdk)). It lists the
+versions installed, with their folders, and the versions the library's games
+still need, each with a **Download** button. Any other version can be typed in
+and downloaded. **Remove** deletes a runtime the manager installed, or one
+unpacked the same way by hand; the Godot editor's own export templates are
+listed but left to the editor. The page of a game running under Proton for
+want of its runtime has the same **Download** button under **Files**, or says
+why the game cannot run natively. A download shows its progress in both
+places, and the games' labels change as soon as it is installed. The section
+also lists the Proton and NW.js installs found.
+
 Open **Game folders…** in the manager menu to set default search locations for
 external games, then choose **Save and search**. On startup and library refresh,
 the manager shows the library straight away, then searches those locations
@@ -692,9 +705,10 @@ launcher. Everything else — the engine's own Python in `renpy/`, the game in
 `game/`, `NAME.py` and the Python library in `lib/` — is the same on every
 platform. The Ren'Py SDK of the same version holds both missing parts.
 
-`sandbox-get-runtime` downloads the SDK the game needs, checks it against the
-SHA-256 in the release's `checksums.txt`, and unpacks it into
-`~/.local/share/renpy-VERSION-sdk/`:
+In Sandbox Manager, the game's page and **Engines…** in the menu download it
+with one click. From the shell, `sandbox-get-runtime` downloads the SDK the
+game needs, checks it against the SHA-256 in the release's `checksums.txt`, and
+unpacks it into `~/.local/share/renpy-VERSION-sdk/`:
 
 ```sh
 sandbox-get-runtime ~/Games/SomeRenpyGame     # reads the version from the game
@@ -745,12 +759,13 @@ pack embedded at the end of `NAME.exe`. The official Linux release runtime
 loads `NAME.pck` from the folder of its own executable, so the game runs
 natively with the runtime of the same engine version.
 
-`sandbox-get-runtime` installs that runtime. It reads only the Linux release
-runtime and `version.txt` out of the version's export templates on
-[godot-builds](https://github.com/godotengine/godot-builds/releases), about
-25 MB of the 1 GB archive, and checks each file's CRC-32 from the archive. They
-go into `~/.local/share/godot-VERSION-stable-runtime/`, apart from the Godot
-editor's own templates folder:
+In Sandbox Manager, the game's page and **Engines…** in the menu download it
+with one click. From the shell, `sandbox-get-runtime` does the same. It reads
+only the Linux release runtime and `version.txt` out of the version's export
+templates on [godot-builds](https://github.com/godotengine/godot-builds/releases),
+about 25 MB of the 1 GB archive, and checks each file's CRC-32 from the
+archive. They go into `~/.local/share/godot-VERSION-stable-runtime/`, apart
+from the Godot editor's own templates folder:
 
 ```sh
 sandbox-get-runtime ~/Games/SomeGodotGame     # reads the version from the game
@@ -793,8 +808,9 @@ Windows export is recognised by `NAME.exe` and its pack, with no `.sh` or Linux
 program of its own. With the runtime installed it starts natively and the
 library lists it as **Godot · Linux runtime**. Without it, and for exports the
 runtime cannot run, the game runs under Proton and is listed as **Godot ·
-Windows build · Proton**. **Refresh library** updates the label after
-installing or removing a runtime. From the shell:
+Windows build · Proton**. A runtime downloaded or removed in the manager
+updates the label at once; after installing or removing one some other way,
+**Refresh library** does. From the shell:
 
 ```sh
 sandbox-game --godot ~/Games/SomeGodotGame

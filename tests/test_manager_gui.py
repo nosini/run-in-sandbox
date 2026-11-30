@@ -992,5 +992,146 @@ sys.exit(result)
             self.assertIn("GUI lifecycle passed", result.stdout)
 
 
+
+@unittest.skipUnless(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"), "needs a display")
+class EngineRuntimeGuiTests(unittest.TestCase):
+    def test_download_from_a_game_then_remove_from_engines(self):
+        try:
+            import gi
+            gi.require_version("Gtk", "4.0")
+            gi.require_version("Adw", "1")
+        except (ImportError, ValueError):
+            self.skipTest("GTK 4 and libadwaita are not installed")
+        import threading
+        sys.path.insert(0, str(ROOT / "tests"))
+        from test_get_runtime import Site, templates_zip
+        from test_scripts_and_completions import godot_pack
+        site = Site()
+        site.files["/godot/4.2.2-stable/Godot_v4.2.2-stable_export_templates.tpz"] = \
+            templates_zip("4.2.2.stable")
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        script = r'''
+import os, runpy, sys, traceback
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk
+module = runpy.run_path(sys.argv[1])
+NATIVE, PROTON = "Godot · Linux runtime", "Godot · Windows build · Proton"
+dialogs = []
+Adw.AlertDialog.present = lambda self, parent=None: dialogs.append(self)
+stage = 0
+failure = []
+
+def children(widget):
+    yield widget
+    child = widget.get_first_child()
+    while child:
+        yield from children(child)
+        child = child.get_next_sibling()
+
+def row(widget, title):
+    return next((w for w in children(widget) if isinstance(w, Adw.ActionRow)
+                 and w.get_title() == title and w.get_visible()), None)
+
+def button(widget, label):
+    return next((w for w in children(widget) if isinstance(w, Gtk.Button)
+                 and w.get_label() == label), None)
+
+def tick():
+    global stage
+    app = Gio.Application.get_default()
+    if not app or not hasattr(app, "manager"):
+        return True
+    manager = app.manager
+    try:
+        if stage == 0:
+            entry = manager.library.add_existing(os.environ["QUEST"])
+            manager.quest = entry["name"]
+            manager.reload(entry["name"])
+        elif stage == 1:
+            # The game's page offers the runtime of its version.
+            native = manager.selected and row(manager.overview, "Native Linux runtime")
+            if not native or "Godot 4.2.2 runtime" not in (native.get_subtitle() or ""):
+                return True
+            assert manager.rows[manager.quest].runtime == PROTON
+            button(native, "Download").emit("clicked")
+        elif stage == 2:
+            # Once it is in, the game runs natively and the offer is gone.
+            if manager.rows[manager.quest].runtime != NATIVE or manager.downloads:
+                return True
+            if row(manager.overview, "Native Linux runtime"):
+                return True
+            manager.engines()
+        elif stage == 3:
+            installed = manager.engines_body and row(manager.engines_body, "Godot 4.2.2")
+            if not installed:
+                return True
+            assert not row(manager.engines_body, "Godot 4.2.2 runtime"), "still listed as needed"
+            button(installed, "Remove").emit("clicked")
+        elif stage == 4:
+            if not dialogs:
+                return True
+            dialogs[-1].emit("response", "remove")
+        elif stage == 5:
+            # Removed: Proton again, and the Engines window lists it as needed.
+            if manager.rows[manager.quest].runtime != PROTON:
+                return True
+            needed = manager.engines_body and row(manager.engines_body, "Godot 4.2.2 runtime")
+            if not needed or "Quest" not in needed.get_subtitle():
+                return True
+            assert not row(manager.engines_body, "Godot 4.2.2")
+            manager.engines_window.close()
+            manager.window.close()
+            print("Engine runtimes passed", flush=True)
+            return False
+        stage += 1
+        return True
+    except BaseException:
+        failure.append(traceback.format_exc())
+        app.quit()
+        return False
+
+def expired():
+    failure.append("Timed out at engine runtime stage " + str(stage))
+    app = Gio.Application.get_default()
+    manager = getattr(app, "manager", None)
+    if manager is not None:
+        failure.append("runtime: " + str(manager.rows[manager.quest].runtime))
+        if manager.engines_body is not None:
+            failure.append("engines: " + repr([(w.get_title(), w.get_subtitle())
+                                               for w in children(manager.engines_body)
+                                               if isinstance(w, Adw.ActionRow)]))
+    if app:
+        app.quit()
+    return False
+GLib.timeout_add(100, tick)
+GLib.timeout_add_seconds(40, expired)
+code = module["main"]()
+if failure:
+    print("\n".join(failure), file=sys.stderr)
+    sys.exit(1)
+sys.exit(code)
+'''
+        with tempfile.TemporaryDirectory(prefix="manager-engines-") as temporary:
+            home = Path(temporary)
+            quest = home / "Games" / "Quest"
+            quest.mkdir(parents=True)
+            (quest / "Quest.exe").write_bytes(b"MZ")
+            (quest / "Quest.pck").write_bytes(godot_pack((4, 2, 2), files=[("res://project.binary", 0)]))
+            env = {**os.environ, "HOME": temporary, "XDG_CONFIG_HOME": str(home / ".config"),
+                   "XDG_DATA_HOME": str(home / ".local/share"), "QUEST": str(quest),
+                   "SANDBOX_GODOT_DOWNLOADS": f"http://127.0.0.1:{site.server_address[1]}/godot"}
+            for name in ("PROTON_DIR", "GODOT_RUNTIME", "no_proxy", "NO_PROXY", "http_proxy", "HTTP_PROXY"):
+                env.pop(name, None)
+            env["no_proxy"] = "127.0.0.1"
+            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+                                    env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Engine runtimes passed", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

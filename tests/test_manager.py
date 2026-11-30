@@ -176,6 +176,76 @@ class LibraryTests(unittest.TestCase):
         with patch.object(self.library, "describe", side_effect=AssertionError("Already detected")):
             self.assertEqual(self.library.runtime(native), "Ren'Py · Linux build")
 
+    def fake_runtime_tool(self):
+        """A Library whose sandbox-get-runtime answers from a script here."""
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        tool = bin_dir / "sandbox-get-runtime"
+        tool.write_text(r"""#!/bin/bash
+printf '%s|%s\n' "$XDG_DATA_HOME" "$*" >> "$HOME/calls"
+case "$1" in
+--list) printf 'godot\t4.3.0\tstable\ttemplate\t/x/godot-4.3-stable-runtime\t1\n'
+        printf 'renpy\t8.3.7.1\tsdk\tsdk\t/x/renpy-8.3.7-sdk\t0\n'
+        echo 'not a row' ;;
+--needs) case "$3" in
+         */Quest) printf 'godot\t4.3\t\t\n' ;;
+         */Locked) printf 'godot\t4.3\tits pack is encrypted\t\n' ;;
+         */Broken) echo 'sandbox-get-runtime: sandbox-game-lib not found' >&2; exit 1 ;;
+         *) exit 3 ;;
+         esac ;;
+--progress) echo 'Downloading x'; echo 'progress 10 100'; echo 'progress 100 100'
+            if [ "$3" = 9.9 ]; then echo 'sandbox-get-runtime: no Godot 9.9 here' >&2; exit 1; fi
+            echo 'Installed it' ;;
+--remove) [ "$3" = /x/ok ] || { echo "sandbox-get-runtime: not a runtime this can remove: $3" >&2; exit 1; } ;;
+esac
+""")
+        tool.chmod(0o755)
+        return core.Library(bin_dir / "sandbox-game", ROOT, ROOT / "Sandbox game", home=self.home,
+                            config=self.home / "config", data=self.home / "data")
+
+    def test_engine_runtimes_come_from_sandbox_get_runtime(self):
+        library = self.fake_runtime_tool()
+        self.assertEqual(library.engine_runtimes(), [
+            dict(engine="godot", version="4.3.0", status="stable", kind="template",
+                 folder="/x/godot-4.3-stable-runtime", removable=True),
+            dict(engine="renpy", version="8.3.7.1", status="sdk", kind="sdk",
+                 folder="/x/renpy-8.3.7-sdk", removable=False)])
+        # The library's own data folder is where it looks.
+        self.assertIn(f"{self.home / 'data'}|--list", (self.home / "calls").read_text())
+        games = self.home / "games"
+        for name in ("Quest", "Locked", "Broken", "Other"):
+            (games / name).mkdir(parents=True)
+        need = lambda name: library.runtime_need(dict(directory=str(games / name)))
+        self.assertEqual(need("Quest"), dict(engine="godot", version="4.3", reason="", installed=""))
+        self.assertEqual(need("Locked")["reason"], "its pack is encrypted")
+        self.assertIsNone(need("Other"))
+        self.assertIsNone(need("Missing"))
+        self.assertIsNone(library.runtime_need(dict(directory="")))
+        with self.assertRaisesRegex(RuntimeError, "^sandbox-game-lib not found$"):
+            need("Broken")
+
+    def test_runtime_downloads_report_progress_and_failures(self):
+        library = self.fake_runtime_tool()
+        seen = []
+        library.download_runtime("godot", "4.3", lambda *args: seen.append(args))
+        self.assertEqual(seen, [(None, None, "Downloading x"), (10, 100, None), (100, 100, None),
+                                (None, None, "Installed it")])
+        with self.assertRaisesRegex(RuntimeError, "^no Godot 9.9 here$"):
+            library.download_runtime("godot", "9.9")
+        with self.assertRaises(ValueError):
+            library.download_runtime("unity", "6")
+        library.remove_runtime("/x/ok")
+        with self.assertRaisesRegex(RuntimeError, "not a runtime this can remove"):
+            library.remove_runtime("/x/other")
+        # Arguments are never options to the tool.
+        self.assertIn("--remove -- /x/ok", (self.home / "calls").read_text())
+
+    def test_runtime_tool_missing_is_said_plainly(self):
+        library = core.Library(self.home / "nowhere/sandbox-game", ROOT, ROOT / "Sandbox game",
+                               home=self.home, config=self.home / "config", data=self.home / "data")
+        with self.assertRaisesRegex(ValueError, "sandbox-get-runtime is not installed"):
+            library.engine_runtimes()
+
     def test_windows_only_godot_follows_whether_its_runtime_is_there(self):
         # A Godot Windows export is native once the official runtime of its
         # exact version is installed, and under Proton until then.
