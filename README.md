@@ -712,7 +712,10 @@ platform. The Ren'Py SDK of the same version holds both missing parts.
 In Sandbox Manager, the game's page and **Engines…** in the menu download it
 with one click. From the shell, `sandbox-get-runtime` downloads the SDK the
 game needs, checks it against the SHA-256 in the release's `checksums.txt`, and
-unpacks it into `~/.local/share/renpy-VERSION-sdk/`:
+unpacks it into `~/.local/share/renpy-VERSION-sdk/`. That checksum comes from
+renpy.org over HTTPS like the archive, so it catches a damaged download; that
+the SDK is Ren'Py's own rests on HTTPS to renpy.org (the file's PGP signature
+is not checked):
 
 ```sh
 sandbox-get-runtime ~/Games/SomeRenpyGame     # reads the version from the game
@@ -769,7 +772,8 @@ with one click. From the shell, `sandbox-get-runtime` does the same. It reads
 only the Linux release runtime and `version.txt` out of the version's export
 templates on [godot-builds](https://github.com/godotengine/godot-builds/releases),
 about 25 MB of the 1 GB archive, and checks each file's CRC-32 from the
-archive. They go into `~/.local/share/godot-VERSION-stable-runtime/`, apart
+archive. That catches a damaged download; that the runtime is Godot's own
+rests on HTTPS to GitHub. They go into `~/.local/share/godot-VERSION-stable-runtime/`, apart
 from the Godot editor's own templates folder:
 
 ```sh

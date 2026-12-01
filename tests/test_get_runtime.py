@@ -286,6 +286,26 @@ class GetRuntimeTests(unittest.TestCase):
         result = self.run_tool("renpy", "8.3.7")
         self.assertIn("already installed", result.stdout)
 
+    def test_renpy_checksums_are_read_in_every_form_and_missing_ones_stop_it(self):
+        data = sdk_tar("renpy-8.3.7-sdk", "8.3.7.1")
+        name = "renpy-8.3.7-sdk.tar.bz2"
+        digest = hashlib.sha256(data).hexdigest()
+        # sha256sum's binary-mode *NAME, and the digest in capitals.
+        self.serve_renpy("8.3.7", data, sums=False)
+        self.site.files["/renpy/8.3.7/checksums.txt"] = \
+            f"# sha256\n{digest.upper()} *{name}\n".encode()
+        result = self.run_tool("renpy", "8.3.7")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("HTTPS alone", result.stderr)
+        shutil.rmtree(self.data / "renpy-8.3.7-sdk")
+        # Sums listed, none for this archive: not installed.
+        self.site.files["/renpy/8.3.7/checksums.txt"] = \
+            f"# sha256\n{digest} renpy-8.3.7-sdkarm.tar.bz2\n".encode()
+        result = self.run_tool("renpy", "8.3.7")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("none for renpy-8.3.7-sdk.tar.bz2", result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+
     def test_renpy_build_folders_are_found_from_the_index(self):
         # 6.99.14.3 is its own download folder; a game says 6.99.14.
         self.serve_renpy("6.99.14.1", sdk_tar("renpy-6.99.14.1-sdk", "6.99.14.1"))

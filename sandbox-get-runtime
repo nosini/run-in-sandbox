@@ -13,11 +13,13 @@ next start; Refresh library updates its label in the manager.
   25 MB), through HTTP range requests, into ~/.local/share/godot-VERSION-STATUS-
   runtime/. The editor's own export_templates/ folder is left alone: a folder
   there with only these two files would look to the editor like a complete
-  install. The zip's CRC-32 of each file is checked. The release's
-  SHA512-SUMS.txt covers the whole zip only, and comes from the same GitHub
-  release over the same HTTPS, so it would add no assurance this lacks.
+  install. The zip's CRC-32 of each file is checked, which catches a damaged
+  download, not a forged one: that rests on HTTPS to GitHub alone. The
+  release's SHA512-SUMS.txt covers the whole zip only, and comes from the
+  same GitHub release over the same HTTPS, so it would add no assurance.
 - Ren'Py: the SDK archive is downloaded, checked against the SHA-256 the
-  release's checksums.txt gives (old releases without one get a note), and
+  release's checksums.txt gives (old releases without one get a note; one
+  that lists sums but not this archive's stops it), and
   unpacked into ~/.local/share/renpy-VERSION-sdk/, every entry checked to
   stay inside that folder.
 
@@ -406,17 +408,21 @@ def renpy_folders(text, base):
 
 
 def sha256_of(checksums, name):
-    """NAME's SHA-256 from a release's checksums.txt, or None."""
-    section = None
+    """NAME's SHA-256 from a release's checksums.txt: the digest, "" when the
+    file lists SHA-256 sums but none for NAME, None when it lists none."""
+    section, listed = None, False
     for line in checksums.splitlines():
         line = line.strip()
         if line.startswith("#"):
             section = line.lstrip("# ").lower()
-        elif section == "sha256":
+        elif section == "sha256" and line:
+            listed = True
             fields = line.split()
-            if len(fields) == 2 and fields[1] == name and re.fullmatch(r"[0-9a-f]{64}", fields[0]):
-                return fields[0]
-    return None
+            # sha256sum writes binary-mode names as *NAME.
+            if len(fields) == 2 and fields[1].removeprefix("*") == name \
+                    and re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]):
+                return fields[0].lower()
+    return "" if listed else None
 
 
 def inside(path, root):
@@ -497,7 +503,7 @@ def get_renpy(text):
     try:
         archive_path = stage / "sdk.tar.bz2"
         for folder in renpy_folders(text, base):
-            checksums = fetch_text(f"{base}/{folder}/checksums.txt") or ""
+            checksums = fetch_text(f"{base}/{folder}/checksums.txt")
             for flavour in flavours:
                 name = f"renpy-{folder}-{flavour}.tar.bz2"
                 url = f"{base}/{folder}/{name}"
@@ -510,7 +516,10 @@ def get_renpy(text):
         else:
             raise Failure(f"no Ren'Py {release} SDK found under {base}/; check the version")
 
-        want = sha256_of(checksums, name)
+        want = sha256_of(checksums or "", name)
+        if want == "":
+            raise Failure(f"{base}/{folder}/checksums.txt lists SHA-256 sums but none for "
+                          f"{name}; not installing it")
         if want is None:
             print(f"note: {base}/{folder}/ publishes no SHA-256 for {name}; "
                   "relying on HTTPS alone", file=sys.stderr)
