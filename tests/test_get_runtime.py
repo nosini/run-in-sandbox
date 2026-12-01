@@ -6,6 +6,8 @@ Run: python3 -m unittest tests.test_get_runtime -v
 """
 import hashlib
 import http.server
+import importlib.machinery
+import importlib.util
 import io
 import os
 import re
@@ -16,6 +18,8 @@ import tarfile
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -60,12 +64,13 @@ def signed(text, key="renpy"):
 
 class Site(http.server.ThreadingHTTPServer):
     """FILES maps a path to bytes; RANGES says whether byte ranges are
-    served. REQUESTS records (path, Range header) per request."""
+    served. REQUESTS records (path, Range header) per request; REDIRECTS
+    maps a path to the Location a 302 sends it to."""
     daemon_threads = True
 
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
-        self.files, self.ranges, self.requests = {}, True, []
+        self.files, self.ranges, self.requests, self.redirects = {}, True, [], {}
         # How ranges are answered: None as asked; "short" with at most 100
         # bytes (allowed); "extra" with bytes past the range sent too;
         # "longer" claiming a longer range than was asked.
@@ -85,6 +90,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         site = self.server
         rng = self.headers.get("Range")
         site.requests.append((self.path, rng))
+        if self.path in site.redirects:
+            self.send_response(302)
+            self.send_header("Location", site.redirects[self.path])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path.endswith("/") and self.path not in site.files:
             names = sorted({p[len(self.path):].split("/", 1)[0] + "/"
                             for p in site.files if p.startswith(self.path)
@@ -293,6 +304,38 @@ class GetRuntimeTests(unittest.TestCase):
         result = self.run_tool("godot", "4.2.2")
         self.assertEqual(result.returncode, 1)
         self.assertIn("larger than any Godot runtime", result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_redirects_lead_to_http_and_https_only_and_never_down(self):
+        loader = importlib.machinery.SourceFileLoader("sandbox_get_runtime",
+                                                      str(ROOT / "sandbox-get-runtime"))
+        tool = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(tool)
+        for old, new, allowed in [("HTTPS://a.test/x", "http://b.test/y", False),
+                                  ("https://a.test/x", "HTTPS://b.test/y", True),
+                                  ("http://a.test/x", "https://b.test/y", True),
+                                  ("http://a.test/x", "file:///etc/passwd", False),
+                                  ("http://a.test/x", "ftp://b.test/y", False),
+                                  ("http://a.test/x", "data:,x", False)]:
+            with self.subTest(f"{old} -> {new}"):
+                redirect = lambda: tool.NoDowngrade().redirect_request(
+                    urllib.request.Request(old), None, 302, "Found", {}, new)
+                if allowed:
+                    self.assertEqual(redirect().full_url, new)
+                else:
+                    self.assertRaises(urllib.error.HTTPError, redirect)
+        # urllib itself refuses a redirect to file:, but follows one to ftp:.
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        self.site.redirects["/renpy/8.3.7/checksums.txt"] = "ftp://127.0.0.1:1/checksums.txt"
+        result = self.run_tool("renpy", "8.3.7")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("redirect to ftp: refused", result.stderr)
+        # A local folder named as the mirror is read from no more.
+        self.env["SANDBOX_RENPY_DOWNLOADS"] = (self.base / "mirror").as_uri()
+        result = self.run_tool("renpy", "8.3.7")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("only HTTP and HTTPS downloads are made", result.stderr)
         self.assertEqual(list(self.data.iterdir()), [])
 
     def test_text_from_the_server_is_bounded(self):
