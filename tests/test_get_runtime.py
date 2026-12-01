@@ -4,6 +4,7 @@ export templates and Ren'Py SDKs, honest and otherwise.
 
 Run: python3 -m unittest tests.test_get_runtime -v
 """
+import contextlib
 import hashlib
 import http.server
 import importlib.machinery
@@ -22,6 +23,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_scripts_and_completions import godot_pack  # noqa: E402
@@ -77,6 +79,11 @@ class Site(http.server.ThreadingHTTPServer):
         self.range_mode = None
         # True: every answer is chunked and ends in the middle of a chunk.
         self.cut_off = False
+        # Paths whose answer waits until RELEASE is set; STALLED says one is
+        # waiting.
+        self.stall = set()
+        self.stalled = threading.Event()
+        self.release = threading.Event()
 
     def handle_error(self, request, client_address):
         # A client that read what it needed and hung up is no error.
@@ -92,6 +99,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         site = self.server
         rng = self.headers.get("Range")
         site.requests.append((self.path, rng))
+        if self.path in site.stall:
+            site.stalled.set()
+            site.release.wait(30)
+            return
         if self.path in site.redirects:
             self.send_response(302)
             self.send_header("Location", site.redirects[self.path])
@@ -194,6 +205,7 @@ class GetRuntimeTests(unittest.TestCase):
         threading.Thread(target=self.site.serve_forever, daemon=True).start()
         self.addCleanup(self.site.server_close)
         self.addCleanup(self.site.shutdown)
+        self.addCleanup(self.site.release.set)
         url = f"http://127.0.0.1:{self.site.server_address[1]}"
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home),
                     "SANDBOX_GODOT_DOWNLOADS": f"{url}/godot",
@@ -209,6 +221,14 @@ class GetRuntimeTests(unittest.TestCase):
         return subprocess.run(["bash", "-c", f'. "$1"; shift; {script}', "bash",
                                str(ROOT / "sandbox-game-lib"), *args],
                               env=self.env, capture_output=True, text=True).stdout.strip()
+
+    def load_tool(self):
+        loader = importlib.machinery.SourceFileLoader("sandbox_get_runtime",
+                                                      str(ROOT / "sandbox-get-runtime"))
+        tool = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(tool)
+        return tool
 
     def serve_godot(self, tag, data):
         name = f"Godot_v{tag}_export_templates.tpz"
@@ -335,6 +355,69 @@ class GetRuntimeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("larger than any Godot runtime", result.stderr)
         self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_a_dangling_link_at_the_install_target_stops_before_downloading(self):
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
+        target = self.data / "godot-4.2.2-stable-runtime"
+        target.symlink_to(self.base / "missing")
+        result = self.run_tool("godot", "4.2.2")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("in the way", result.stderr)
+        self.assertEqual(self.site.requests, [])
+        self.assertTrue(target.is_symlink())
+
+    def test_an_install_that_finishes_during_a_download_counts_as_installed(self):
+        # Another process reaches the rename first: this one then finds the
+        # runtime in place and reports it rather than failing.
+        tool = self.load_tool()
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
+        target = self.data / "godot-4.2.2-stable-runtime"
+        runtime = "linux_release.arm64" if ARCH in ("aarch64", "arm64") \
+            else "linux_release.x86_64"
+        original_staging = tool.staging
+
+        def another_install(parent):
+            # After this download saw no runtime at the target, but before it
+            # renames its own there.
+            target.mkdir()
+            (target / "version.txt").write_text("4.2.2.stable\n")
+            (target / runtime).write_bytes(b"\x7fELF")
+            (target / runtime).chmod(0o755)
+            return original_staging(parent)
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(tool, "staging", side_effect=another_install):
+            tool.get_godot("4.2.2")
+        self.assertEqual((target / "version.txt").read_text(), "4.2.2.stable\n")
+        self.assertEqual(list(self.data.glob(".sandbox-get-runtime-*")), [])
+
+    def test_sigterm_during_a_download_leaves_no_staging_folder(self):
+        self.site.files["/renpy/8.3.7/checksums.txt"] = b"not a checksums file"
+        self.site.stall.add("/renpy/8.3.7/checksums.txt")
+        process = subprocess.Popen(
+            [sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), "renpy", "8.3.7"],
+            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.assertTrue(self.site.stalled.wait(30))
+            self.assertEqual(len(list(self.data.glob(".sandbox-get-runtime-*"))), 1)
+            process.terminate()
+            self.assertNotEqual(process.wait(timeout=30), 0)
+        finally:
+            self.site.release.set()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        self.assertEqual(list(self.data.glob(".sandbox-get-runtime-*")), [])
+
+    def test_relative_xdg_data_home_is_used_as_sandbox_game_lib_does(self):
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
+        env = dict(self.env, XDG_DATA_HOME="relative-data")
+        result = subprocess.run(
+            [sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), "godot", "4.2.2"],
+            env=env, cwd=self.base, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.base / "relative-data" /
+                         "godot-4.2.2-stable-runtime" / "version.txt").is_file())
 
     def test_redirects_lead_to_http_and_https_only_and_never_down(self):
         loader = importlib.machinery.SourceFileLoader("sandbox_get_runtime",
@@ -568,6 +651,22 @@ class GetRuntimeTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(list(self.data.iterdir()), [])
 
+    def test_library_output_keeps_spaces_before_the_newline(self):
+        tool = self.load_tool()
+        self.assertEqual(tool.lib("printf '%s\\n' 'a path '")[1], "a path ")
+
+    def test_non_download_failures_are_not_called_download_failures(self):
+        tool = self.load_tool()
+        folder = str(self.base / "Game")
+        for args in (["--list"], ["--needs", folder], ["--remove", folder]):
+            with self.subTest(args):
+                with mock.patch.object(tool, "installed", side_effect=OSError("boom")), \
+                        mock.patch.object(tool, "game_need", side_effect=OSError("boom")), \
+                        mock.patch.object(tool, "remove", side_effect=OSError("boom")), \
+                        contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(tool.main(args), 1)
+                self.assertNotIn("download failed", error.getvalue())
+
     def test_failures_of_every_other_kind_are_one_line_errors(self):
         loader = importlib.machinery.SourceFileLoader("sandbox_get_runtime",
                                                       str(ROOT / "sandbox-get-runtime"))
@@ -723,6 +822,17 @@ class GetRuntimeTests(unittest.TestCase):
             result = self.run_tool("--needs", str(link))
             self.assertEqual((result.returncode, result.stdout), (0, real.stdout), result.stderr)
 
+    def test_a_failed_game_query_is_an_error_not_a_game_needing_nothing(self):
+        tool = self.load_tool()
+        folder = self.base / "Game"
+        folder.mkdir()
+        with mock.patch.object(tool, "lib", return_value=(3, "")):
+            self.assertIsNone(tool.game_need(str(folder)))
+        with mock.patch.object(tool, "lib", return_value=(4, "")), \
+                self.assertRaises(tool.Failure) as caught:
+            tool.game_need(str(folder))
+        self.assertIn("exited 4", str(caught.exception))
+
     def test_list_and_remove_only_touch_their_own_folders(self):
         self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
         self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
@@ -768,7 +878,8 @@ class GetRuntimeTests(unittest.TestCase):
         self.assertIn("Installed the Godot 4.2.2 runtime", result.stdout)
 
     def test_usage(self):
-        for args in ((), ("godot",), ("godot", "4.3", "x"), ("-x",)):
+        for args in ((), ("godot",), ("godot", "4.3", "x"), ("-x",),
+                     ("--needs", "--"), ("--remove", "--")):
             with self.subTest(args):
                 self.assertEqual(self.run_tool(*args).returncode, 2)
         self.assertEqual(self.run_tool("--help").returncode, 0)
