@@ -401,6 +401,10 @@ def extract(data, children, folder, path="", top=True):
         is_folder = isinstance(child, list)
         if not valid_name(name):
             raise Corrupt(f"refusing the file name {name!r}")
+        # The marker is written there afterwards, so an entry by that name
+        # could only be in the way.
+        if top and name.casefold() == MARKER:
+            raise Corrupt(f"refusing the file name {name!r}")
         where = f"{path}{name}"
         if top and runtime_file(name, is_folder):
             continue
@@ -440,6 +444,19 @@ def identity(info):
     return {"size": info.st_size, "mtime_ns": info.st_mtime_ns}
 
 
+def packed_exe(path):
+    """Open PATH for reading without blocking on a FIFO or following a link."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            raise NotEVB()
+        return os.fdopen(fd, "rb"), info
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def main(arguments):
     show = arguments[:1] == ["--list"]
     if show:
@@ -447,10 +464,8 @@ def main(arguments):
     if len(arguments) != (1 if show else 2):
         print("usage: sandbox-evb-unpack [--list] EXE [DEST]", file=sys.stderr)
         return 2
-    with open(arguments[0], "rb") as packed:
-        info = os.fstat(packed.fileno())
-        if not stat.S_ISREG(info.st_mode) or not info.st_size:
-            raise NotEVB()
+    packed, info = packed_exe(arguments[0])
+    with packed:
         with mmap.mmap(packed.fileno(), 0, access=mmap.ACCESS_READ) as data:
             if show:
                 listing(contents(read_tree(data)))
@@ -469,11 +484,21 @@ def main(arguments):
                 print(f"sandbox-evb-unpack: unpacking {marker['exe']}", file=sys.stderr)
                 extract(data, children, dest)
                 temporary = f".evb-{os.getpid()}.tmp"
-                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+                try:
+                    os.unlink(temporary, dir_fd=dest)
+                except FileNotFoundError:
+                    pass
+                fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                              | os.O_CLOEXEC, 0o644, dir_fd=dest)
-                with os.fdopen(fd, "w", encoding="utf-8") as output:
-                    json.dump(marker, output)
-                os.replace(temporary, MARKER, src_dir_fd=dest, dst_dir_fd=dest)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as output:
+                        json.dump(marker, output)
+                    os.replace(temporary, MARKER, src_dir_fd=dest, dst_dir_fd=dest)
+                except BaseException:
+                    os.unlink(temporary, dir_fd=dest)
+                    raise
+                finally:
+                    os.close(fd)
             finally:
                 os.close(dest)
     return 0

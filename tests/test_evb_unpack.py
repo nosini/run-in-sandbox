@@ -268,6 +268,38 @@ class UnpackTests(unittest.TestCase):
         self.assertFalse((self.dest / "index.html").is_symlink())
         self.assertFalse((outside / "target").exists())
 
+    def test_a_top_level_marker_folder_is_refused_without_leaving_a_temporary_file(self):
+        exe = self.pack(folder("%DEFAULT FOLDER%",
+                               folder(evb.MARKER, stored("inside.txt", b"x")),
+                               stored("index.html", b"x")))
+        result = self.unpack(exe)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse((self.dest / evb.MARKER).exists())
+        self.assertEqual(list(self.dest.glob(".evb-*.tmp")), [])
+
+    def test_a_failed_marker_write_removes_the_temporary_file(self):
+        (self.dest / evb.MARKER).mkdir()
+        exe = self.pack(folder("%DEFAULT FOLDER%", stored("index.html", b"x")))
+        result = self.unpack(exe)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(list(self.dest.glob(".evb-*.tmp")), [])
+
+    def test_listing_a_fifo_fails_without_hanging(self):
+        pipe = self.base / "Game.exe"
+        os.mkfifo(pipe)
+        result = subprocess.run(["python3", "-I", str(UNPACK), "--list", str(pipe)],
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sandbox-evb-unpack:", result.stderr)
+
+    def test_a_symlink_as_the_exe_is_refused(self):
+        exe = self.pack(folder("%DEFAULT FOLDER%", stored("index.html", b"x")))
+        link = self.base / "Link.exe"
+        link.symlink_to(exe)
+        result = self.unpack(link)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(self.dest.iterdir()), [])
+
     def test_names_that_leave_the_folder_are_refused(self):
         for name in ("..", ".", "a/b", "a\\b", "C:x", ""):
             with self.subTest(name=name):
