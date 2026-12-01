@@ -350,6 +350,33 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(self.engine(game), "native")
 
 
+    def test_detection_reads_in_bounded_steps(self):
+        # A sparse .exe of gigabytes, with no line break in it, used to be held
+        # whole in memory by grep; the check now reads it a chunk at a time.
+        game = self.base / "Huge"
+        game.mkdir()
+        exe = game / "Game.exe"
+        with open(exe, "wb") as out:
+            out.write(b"MZ.enigma1\n")
+            out.truncate(3 << 30)
+        result = subprocess.run(
+            ["bash", "-c", f". {shlex.quote(str(ROOT / 'sandbox-game-lib'))}\n"
+             'ulimit -v 1048576; is_evb_nwapp "$1"; echo "rc=$?"', "lib", str(exe)],
+            capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": str(self.base)})
+        self.assertEqual(result.stdout, "rc=1\n", result.stderr)
+        self.assertNotIn("memory", result.stderr)
+        # Found across a chunk's edge, far into the file, all the same.
+        packed = evb_exe([folder("%DEFAULT FOLDER%", stored("package.json", b"{}"))])
+        at = packed.index(b"EVB\x00")
+        moved = packed[:at] + bytes((1 << 20) - 2 - at) + packed[at:]
+        exe.write_bytes(moved)
+        self.assertEqual(self.lib('is_evb_nwapp "$1" && echo yes', str(exe)).stdout, "yes\n")
+        # Never through a link.
+        link = game / "Link.exe"
+        link.symlink_to(exe)
+        self.assertEqual(self.lib('is_evb_nwapp "$1" || echo no', str(link)).stdout, "no\n")
+
+
 class LauncherTests(unittest.TestCase):
     """What "Sandbox game" hands sandbox-game for a packed game."""
 

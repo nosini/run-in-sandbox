@@ -928,6 +928,39 @@ class GodotPackTests(ScriptTestCase):
         (folder / "Game.pck").write_bytes(pack)
         self.assertEqual(self.fields(folder)["unsupported"], "extension")
 
+    def test_extension_files_are_read_once_each_and_only_so_many(self):
+        # A pack can list one extension file under any number of names, or
+        # very many: each distinct one is read once, and past a limit the
+        # pack counts as shipping one. Too many files in the folder to look
+        # through count as shipping it, too.
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("godot_pack_tool", str(ROOT / "sandbox-godot-pack"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        tool = importlib.util.module_from_spec(spec)
+        loader.exec_module(tool)
+        reads = []
+        real_read_at = tool.read_at
+        tool.read_at = lambda fd, offset, size: reads.append(offset) or real_read_at(fd, offset, size)
+        folder = self.game("many-extensions")
+        block = self.GDEXTENSION + b"#" * (60000 - len(self.GDEXTENSION))
+        (folder / "blob").write_bytes(block * 2)
+        fd = os.open(folder / "blob", os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        size = len(block) * 2
+        same = [(0, len(block), 0)] * 25_000
+        self.assertFalse(tool.extension_shipped(fd, size, 0, same, str(folder)))
+        self.assertEqual(len(reads), 1)
+        many = [(index, 100, 0) for index in range(tool.MAX_LIBRARIES + 1)]
+        reads.clear()
+        self.assertTrue(tool.extension_shipped(fd, size, 0, many, str(folder)))
+        self.assertEqual(reads, [])
+        crowded = self.base / "crowded"
+        crowded.mkdir()
+        for index in range(30):
+            (crowded / f"f{index}").write_bytes(b"")
+        self.assertIsNone(tool.shipped_files(str(crowded), limit=20))
+        self.assertIsNotNone(tool.shipped_files(str(crowded), limit=40))
+
     def test_a_truncated_directory_is_a_format_problem(self):
         folder = self.game("truncated")
         pack = godot_pack(files=[("res://project.binary", 0)])
@@ -1731,6 +1764,34 @@ class SharedLibTests(ScriptTestCase):
         result = self.lib('godot_info "$1"; echo "$?|$R_GODOT_PACK|$R_GODOT_USER_LINUX"',
                           str(game), env=env)
         self.assertEqual(result.stdout, "0|Game.pck|a=b/C.\n", result.stderr)
+
+    def test_renpy_version_reads_only_a_little_of_regular_files(self):
+        # The game's renpy/vc_version.py is read on the host: a link to
+        # /dev/zero, a FIFO or a huge file must not hang or fill memory.
+        game = self.base / "novel"
+        (game / "renpy").mkdir(parents=True)
+        (game / "game").mkdir()
+        version = game / "renpy" / "vc_version.py"
+        cases = {
+            "zero": lambda: version.symlink_to("/dev/zero"),
+            "fifo": lambda: os.mkfifo(version),
+            "huge": lambda: version.write_bytes(b"x" * (8 << 20) + b"\nversion = '8.3.7.1'\n"),
+        }
+        for label, make in cases.items():
+            with self.subTest(label):
+                if version.exists() or version.is_symlink():
+                    version.unlink()
+                make()
+                # Capped: should this regress, the old sed would take all
+                # the memory it can get reading /dev/zero.
+                result = self.lib('ulimit -v 262144; renpy_version "$1"; echo "rc=$?"', str(game))
+                self.assertEqual(result.stdout, "rc=1\n", result.stderr)
+        version.unlink()
+        version.write_text("version = '8.3.7.1'\n")
+        self.assertEqual(self.lib('renpy_version "$1"', str(game)).stdout, "8.3.7.1\n")
+        (game / "renpy").rename(game / "real")
+        (game / "renpy").symlink_to("real")
+        self.assertEqual(self.lib('renpy_version "$1"; echo "rc=$?"', str(game)).stdout, "rc=1\n")
 
     def test_uid_helper_is_resolved_when_the_lib_is_sourced_by_file_name(self):
         # ${BASH_SOURCE%/*} on a slashless name is the file itself; the helper

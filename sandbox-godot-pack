@@ -32,6 +32,9 @@ NOT_GODOT = 3
 MAX_ENTRIES = 1_000_000
 MAX_PATH = 4096
 MAX_SETTINGS = 1 << 24                 # project.binary is a few kilobytes
+# Each .gdnlib/.gdextension file is read whole (up to 64 KiB): a pack listing
+# more than this many distinct ones counts as shipping one.
+MAX_LIBRARIES = 256
 # DLLs every Godot Windows export may carry from its graphics stack.
 ALLOWED_DLLS = {"libegl.dll", "libglesv2.dll", "d3d12core.dll",
                 "d3d12sdklayers.dll", "dxil.dll"}
@@ -345,7 +348,7 @@ def windows_libraries(text):
 
 def shipped_files(directory, depth=4, limit=50_000):
     """Names (casefolded) of the regular files in DIRECTORY, a few levels
-    down, without following links."""
+    down, without following links; None past LIMIT entries."""
     names, folders, seen = set(), [(directory, 0)], 0
     while folders:
         folder, level = folders.pop()
@@ -354,7 +357,7 @@ def shipped_files(directory, depth=4, limit=50_000):
                 for entry in entries:
                     seen += 1
                     if seen > limit:
-                        return names
+                        return None
                     try:
                         if entry.is_file(follow_symlinks=False):
                             names.add(entry.name.casefold())
@@ -374,6 +377,9 @@ def extension_shipped(fd, size, base, libraries, directory):
     too, and so the same on Linux. Anything this cannot read counts as
     shipped."""
     wanted = set()
+    libraries = set(libraries)
+    if len(libraries) > MAX_LIBRARIES:
+        return True
     for file_ofs, file_size, file_flags in libraries:
         start = base + file_ofs
         if file_flags & 1 or file_size > 1 << 16 or start < 0 or start + file_size > size:
@@ -382,7 +388,10 @@ def extension_shipped(fd, size, base, libraries, directory):
         if names is None:
             return True
         wanted |= names
-    return bool(wanted & shipped_files(directory))
+    if not wanted:
+        return False
+    shipped = shipped_files(directory)
+    return shipped is None or bool(wanted & shipped)
 
 
 def read_user_dirs(fd, size, base, project, version):

@@ -436,19 +436,50 @@ has_windows_exe() {
 # and the file table after EVB's magic lists package.json, as UTF-16. grep -c
 # reads to the end, where -q would leave its writer a SIGPIPE under pipefail.
 is_evb_nwapp() {                               # $1 = .exe
-    local at count
-    [ -f "$1" ] || return 1
+    local count
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
     count="$(head -c 4096 -- "$1" 2>/dev/null | LC_ALL=C grep -acF .enigma1 || true)"
     [ "${count:-0}" != 0 ] || return 1
-    at="$(LC_ALL=C grep -m1 -aboP 'EVB(?=\x00)' -- "$1" 2>/dev/null || true)"
-    at="${at%%:*}"
-    [[ "$at" =~ ^[0-9]+$ ]] || return 1
-    # The table comes first in every version since 2018; older ones list each
-    # file's data after its entry, so look well past the start of it.
-    count="$(dd if="$1" bs=1M iflag=skip_bytes,count_bytes skip="$at" count=64M status=none 2>/dev/null \
-        | LC_ALL=C grep -acP '(?i)p\x00a\x00c\x00k\x00a\x00g\x00e\x00\.\x00j\x00s\x00o\x00n\x00\x00\x00|i\x00n\x00d\x00e\x00x\x00\.\x00h\x00t\x00m\x00l\x00\x00\x00' \
-        || true)"
-    [ "${count:-0}" != 0 ]
+    # In fixed chunks: the .exe may be gigabytes with no line break in it,
+    # which grep would hold whole in memory.
+    python3 -I - "$1" <<'PY' 2>/dev/null
+import os, re, stat, sys
+
+CHUNK = 1 << 20
+MAGIC = b"EVB\0"
+NAMES = re.compile(rb"(?i)p\0a\0c\0k\0a\0g\0e\0\.\0j\0s\0o\0n\0\0\0"
+                   rb"|i\0n\0d\0e\0x\0\.\0h\0t\0m\0l\0\0\0")
+
+
+def scan(fd, start, end, found):
+    """The first offset from START where FOUND finds something, or -1."""
+    offset, tail = start, b""
+    while end is None or offset < end:
+        chunk = os.pread(fd, CHUNK if end is None else min(CHUNK, end - offset), offset)
+        if not chunk:
+            break
+        data = tail + chunk
+        at = found(data)
+        if at >= 0:
+            return offset - len(tail) + at
+        tail = data[-31:]
+        offset += len(chunk)
+    return -1
+
+
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        sys.exit(1)
+    at = scan(fd, 0, None, lambda data: data.find(MAGIC))
+    # The table comes first in every version since 2018; older ones list
+    # each file's data after its entry, so look well past the start of it.
+    if at < 0 or scan(fd, at, at + (64 << 20),
+                      lambda data: m.start() if (m := NAMES.search(data)) else -1) < 0:
+        sys.exit(1)
+except OSError:
+    sys.exit(1)
+PY
 }
 
 # The packed NW.js game's .exe at the top of a game folder, by name, if any:
@@ -572,12 +603,22 @@ renpy_linux_lib() {                            # $1 = dir -> path
 # or as renpy/__init__.py does before that (7.3.5).
 renpy_version() {                              # $1 = dir -> version
     local v
-    v="$(sed -nE "s/^version[[:space:]]*=[[:space:]]*u?['\"]([0-9]+(\\.[0-9]+)+)['\"].*/\\1/p" \
-        -- "$1/renpy/vc_version.py" 2>/dev/null | head -n1 || true)"
-    [ -n "$v" ] || v="$(sed -nE 's/^version_tuple[[:space:]]*=[[:space:]]*\(([0-9]+),[[:space:]]*([0-9]+),[[:space:]]*([0-9]+).*/\1.\2.\3/p' \
-        -- "$1/renpy/__init__.py" 2>/dev/null | head -n1 || true)"
+    [ ! -L "$1/renpy" ] && [ -d "$1/renpy" ] || return 1
+    v="$(small_file "$1/renpy/vc_version.py" \
+        | sed -nE "s/^version[[:space:]]*=[[:space:]]*u?['\"]([0-9]+(\\.[0-9]+)+)['\"].*/\\1/p" \
+        | head -n1 || true)"
+    [ -n "$v" ] || v="$(small_file "$1/renpy/__init__.py" \
+        | sed -nE 's/^version_tuple[[:space:]]*=[[:space:]]*\(([0-9]+),[[:space:]]*([0-9]+),[[:space:]]*([0-9]+).*/\1.\2.\3/p' \
+        | head -n1 || true)"
     [ -n "$v" ] || return 1
     printf '%s\n' "$v"
+}
+
+# The start of a game's file, for a look at what it says: a regular file
+# only, never through a link (/dev/zero, say), and no more than 64 KiB.
+small_file() {                                 # $1 = file -> stdout
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    head -c 65536 -- "$1" 2>/dev/null || true
 }
 
 # The release's name: NAME.py, Ren'Py's start script, beside NAME.exe.
