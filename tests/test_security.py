@@ -2864,6 +2864,22 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("executable", result.stderr)
 
+    def test_godot_runtime_version_is_read_through_a_symlink_to_a_template(self):
+        self.godot_windows_release("4.4.1")
+        _, runtime = self.godot_runtime("4.2.2")
+        linked = self.base / "linked-runtime"
+        linked.symlink_to(runtime)
+        result = self.cli("--headless", "--godot=" + str(linked), self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("4.2.2", result.stderr)
+        self.assertIn("4.4.1", result.stderr)
+        self.assertIn("must match", result.stderr)
+        # The same link is the right runtime for a game of that version.
+        self.godot_windows_release("4.2.2")
+        args = self.recorded_args("--godot=" + str(linked), "--headless")
+        self.assertIn(["--ro-bind", str(runtime), "/game/Game.x86_64"],
+                      [args[i:i + 3] for i in range(len(args))])
+
     def test_godot_display_flag_follows_the_mode_and_version(self):
         self.godot_windows_release("4.2.2")
         self.godot_runtime("4.2.2")

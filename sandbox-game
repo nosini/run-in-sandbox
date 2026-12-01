@@ -1794,6 +1794,10 @@ if [ -n "$GODOT_SPEC" ]; then
             echo "one: $godot_runtime_spec" >&2; exit 1; }
         GODOT_FILE="$(realpath -- "$GODOT_FILE" 2>/dev/null || true)"
         godot_runtime_version="$(godot_runtime_version "$godot_runtime_spec" || true)"
+        # A link's own folder need not hold version.txt; the resolved runtime's
+        # folder still says which version it is.
+        [ -n "$godot_runtime_version" ] || \
+            godot_runtime_version="$(godot_runtime_version "$GODOT_FILE" || true)"
         if [ -n "$godot_runtime_version" ]; then
             [ "$godot_runtime_version" = "$GODOT_VERSION" ] || {
                 echo "the Godot runtime at $godot_runtime_spec is Godot $godot_runtime_version," >&2
