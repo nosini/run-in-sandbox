@@ -1267,7 +1267,8 @@ def main():
                 heading = "Remove Windows prefix?"
                 body = ("Remove the Windows prefix this game left behind? Godot and Ren'Py saves "
                         "made under Proton are moved to where the game now looks. Other files games "
-                        "left in its user folders are kept in the sandbox folder, in prefix-userdata. "
+                        "left in its user folders, and the registry when games keep settings there, are "
+                        "kept in the sandbox folder, in prefix-userdata. "
                         "Running it under Proton again makes a new prefix.")
                 accept = "Remove"
             else:

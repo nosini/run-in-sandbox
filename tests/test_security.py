@@ -5378,6 +5378,60 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.assertFalse((capture / "prefix-userdata").exists())
         self.assertEqual((outside / "host.txt").read_text(), "host file\n")
 
+    def test_remove_prefix_keeps_a_registry_games_keep_settings_in(self):
+        stock = ('WINE REGISTRY Version 2\n;; All keys relative to \\User\n\n'
+                 '#arch=win64\n\n'
+                 '[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Explorer] 1700000000\n'
+                 '#time=1da\n"x"=dword:00000001\n\n'
+                 '[Software\\\\Valve\\\\Steam] 1700000000\n\n'
+                 '[Software\\\\Wine\\\\Explorer] 1700000000\n"ShowSystray"=dword:00000000\n\n'
+                 '[Software\\\\Wow6432Node\\\\Microsoft\\\\Direct3D] 1700000000\n\n'
+                 '[Control Panel\\\\Desktop] 1700000000\n')
+
+        def prefix(name, user_reg, backup=None):
+            capture = self.home / "game-sandboxes" / name
+            (capture / "compat/pfx/drive_c/users/steamuser").mkdir(parents=True)
+            (capture / "compat/pfx/user.reg").write_text(user_reg)
+            if backup is not None:
+                (capture / "registry-backup").mkdir()
+                (capture / "registry-backup/user.reg").write_text(backup)
+            return capture
+
+        # Wine's, Microsoft's and Proton's own keys only: nothing to keep.
+        capture = prefix("stock-registry", stock)
+        result = self.cli("--remove-prefix", "stock-registry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((capture / "compat").exists())
+        self.assertFalse((capture / "prefix-userdata").exists())
+        self.assertNotIn("kept", result.stdout)
+        # A game's own, as Unity's PlayerPrefs are, 64- or 32-bit.
+        game = (stock + '\n[Software\\\\ExampleStudio\\\\MyGame] 1700000000\n'
+                '"unlocked_h1234"=dword:00000001\n\n'
+                '[Software\\\\Wow6432Node\\\\Old Vendor\\\\Novel] 1700000000\n"route"="b"\n')
+        capture = prefix("game-registry", game)
+        result = self.cli("--remove-prefix", "game-registry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((capture / "compat").exists())
+        self.assertEqual((capture / "prefix-userdata/user.reg").read_text(), game)
+        self.assertIn("user.reg, the registry with the games' settings "
+                      "(HKCU\\Software\\ExampleStudio, HKCU\\Software\\Old Vendor)", result.stdout)
+        # One emptied by a crash: its last good copy is what is kept.
+        capture = prefix("damaged-registry", "", backup=game)
+        result = self.cli("--remove-prefix", "damaged-registry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((capture / "prefix-userdata/user.reg").read_text(), game)
+        self.assertFalse((capture / "registry-backup").exists())
+        # A link is not followed: the file it names stays where it is.
+        outside = self.base / "outside.reg"
+        outside.write_text(game)
+        capture = prefix("linked-registry", stock)
+        (capture / "compat/pfx/user.reg").unlink()
+        (capture / "compat/pfx/user.reg").symlink_to(outside)
+        result = self.cli("--remove-prefix", "linked-registry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((capture / "prefix-userdata").exists())
+        self.assertEqual(outside.read_text(), game)
+
     def test_remove_prefix_refuses_a_running_sandbox(self):
         capture = self.home / "game-sandboxes" / "busy-prefix"
         (capture / "home").mkdir(parents=True)

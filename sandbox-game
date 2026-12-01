@@ -518,10 +518,14 @@ PY
 # what holds such files, whole, to prefix-userdata/ in the sandbox (or
 # prefix-userdata-2/ and so on when that is taken), laid out as C:\ is, and
 # says what it kept. Temporary files and caches don't count. Nothing follows a
-# link. $1 = capture folder; fails on any error, and then the prefix stays.
+# link. The prefix's user.reg goes along when a game wrote a key of its own
+# below HKCU\Software (Unity's PlayerPrefs, many visual novels' settings and
+# flags): Wine's, Microsoft's and Proton's own don't count. A user.reg that
+# no longer reads as a registry is looked at in its copy in registry-backup/.
+# $1 = capture folder; fails on any error, and then the prefix stays.
 keep_prefix_userdata() {
     python3 -I - "$1" <<'PY'
-import os, stat, sys
+import os, re, stat, sys
 
 capture = sys.argv[1]
 drive = os.path.join(capture, "compat", "pfx", "drive_c")
@@ -551,6 +555,41 @@ def label(parts):
 
 def fail(error):
     raise error
+
+
+# Below HKCU\Software, what Wine, Proton and Windows' own parts make.
+STOCK_VENDORS = {"wine", "microsoft", "valve", "classes", "policies", "khronos",
+                 "clients", "odbc", "registeredapplications", "appdatalow", "wow6432node"}
+SECTION = re.compile(r"\[(.*)\](?: \d+)?$")
+
+
+def game_registry():
+    """The user.reg holding game keys and those keys' vendors, or None."""
+    for path in (os.path.join(capture, "compat", "pfx", "user.reg"),
+                 os.path.join(capture, "registry-backup", "user.reg")):
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                continue
+            with open(path, "rb") as registry:
+                text = registry.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            continue
+        if not text.startswith("WINE REGISTRY Version 2"):
+            continue
+        vendors = set()
+        for line in text.splitlines():
+            match = SECTION.match(line.rstrip())
+            if not match:
+                continue
+            parts = match.group(1).split("\\\\")       # Wine doubles a key's backslashes
+            if parts[0].casefold() != "software":
+                continue
+            if len(parts) > 2 and parts[1].casefold() == "wow6432node":
+                parts = parts[1:]
+            if len(parts) > 1 and parts[1].casefold() not in STOCK_VENDORS:
+                vendors.add(parts[1])
+        return (path, vendors) if vendors else None
+    return None
 
 
 def shown(text):
@@ -583,7 +622,8 @@ try:
                 parts = base + [name]
                 if not disposable(parts):
                     found.setdefault(top, set()).add(label(parts))
-    if not found:
+    registry = game_registry()
+    if not found and not registry:
         sys.exit(0)
     for number in range(1, 1000):
         kept = "prefix-userdata" + ("" if number == 1 else f"-{number}")
@@ -596,12 +636,18 @@ try:
         raise OSError("no free prefix-userdata folder name")
     for top in sorted(found):
         os.rename(os.path.join(drive, top), os.path.join(capture, kept, top))
+    if registry:
+        os.rename(registry[0], os.path.join(capture, kept, "user.reg"))
 except OSError as error:
     print(f"sandbox-game: {error}; the prefix was left alone", file=sys.stderr)
     sys.exit(1)
 print(f"kept other files games left in the prefix, laid out as on C:, in {shown(os.path.join(capture, kept))}:")
-for name in sorted(set().union(*found.values()), key=str.casefold):
+for name in sorted(set().union(set(), *found.values()), key=str.casefold):
     print(f"  {shown(name)}")
+if registry:
+    keys = ", ".join("HKCU\\Software\\" + shown(vendor)
+                     for vendor in sorted(registry[1], key=str.casefold))
+    print(f"  user.reg, the registry with the games' settings ({keys})")
 PY
 }
 
@@ -617,7 +663,7 @@ remove_prefix() {
         echo "$1 has no Windows prefix" >&2
         return 1
     fi
-    confirm "Remove $1's Windows prefix ($(du -sh "$d/compat" 2>/dev/null | cut -f1 || true))? Godot and Ren'Py saves move to where the game now looks; other files games left in it are kept in $d/prefix-userdata." || {
+    confirm "Remove $1's Windows prefix ($(du -sh "$d/compat" 2>/dev/null | cut -f1 || true))? Godot and Ren'Py saves move to where the game now looks; other files games left in it, and the registry when games keep settings there, are kept in $d/prefix-userdata." || {
         echo "left alone"; return 1; }
     reclaim "$d" || return 1
     local paths=( "$d/compat" "$d/steam" "$d/registry-backup" "$d/tray-hidden" "$d/proton" )

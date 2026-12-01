@@ -262,8 +262,8 @@ game installed into the sandbox is deleted with it.
 used to run under Proton and now runs natively. It removes the prefix the game
 left behind, moving Godot and Ren'Py saves made under Proton to where the game
 now looks. Any other files games left in the prefix's user folders are kept in
-the sandbox folder, in `prefix-userdata`, laid out as on drive C:; a dialog
-lists them, and **Files** offers to open that folder. Running the game under
+the sandbox folder, in `prefix-userdata`, laid out as on drive C:, and so is
+the prefix's registry when games keep settings there; a dialog lists them, and **Files** offers to open that folder. Running the game under
 Proton again makes a new prefix.
 
 ## Dependencies
@@ -1080,7 +1080,7 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--stop-all` | the same, for every running sandbox |
 | `--list` | every sandbox: size, time played, when last played, whether running |
 | `--reset-install NAME` | discard what the game changed in its install folder; see [Managing sandboxes](#managing-sandboxes) |
-| `--remove-prefix NAME` | remove the Windows prefix a game that now runs natively left behind; Godot and Ren'Py saves from it move to where the game now looks, other files games left in it are kept in `prefix-userdata/`; see [Managing sandboxes](#managing-sandboxes) |
+| `--remove-prefix NAME` | remove the Windows prefix a game that now runs natively left behind; Godot and Ren'Py saves from it move to where the game now looks, other files games left in it, and the registry when games keep settings there, are kept in `prefix-userdata/`; see [Managing sandboxes](#managing-sandboxes) |
 | `--delete NAME` | delete a sandbox, saves and all |
 
 ### Keeping games from starting outside the sandbox
@@ -1334,6 +1334,14 @@ the folders holding them, in `prefix-userdata/` in the sandbox (then
 is named. Temporary files and caches (`Temp`, `D3DSCache`, `INetCache`) and
 the Windows system itself in `windows/` and `Program Files/`, with what Proton
 writes into `openxr/` and `vrclient/` on every launch, are not kept.
+
+Some games keep their settings and progress in the Windows registry instead:
+Unity's `PlayerPrefs` and many visual novels' flags go below
+`HKCU\Software\<company>`. When the prefix's `user.reg` has such a key — any
+below `HKCU\Software` but Wine's, Microsoft's and Proton's own — it is kept as
+`prefix-userdata/user.reg`, and the companies' keys are named. A native build
+of the game does not read it, but it is plain text: the values can be looked
+up there.
 
 `--delete NAME` removes the whole capture folder; the game's preferences stay.
 Both refuse while the game runs, and ask first when run in a terminal.
