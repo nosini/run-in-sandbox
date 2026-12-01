@@ -8,6 +8,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -21,6 +22,9 @@ loader = importlib.machinery.SourceFileLoader("manager_core", str(ROOT / "sandbo
 spec = importlib.util.spec_from_loader(loader.name, loader)
 core = importlib.util.module_from_spec(spec)
 loader.exec_module(core)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_evb_unpack import evb_exe, folder as evb_folder, stored as evb_stored  # noqa: E402
 
 
 def png_chunk(kind, data):
@@ -718,6 +722,34 @@ esac
         self.assertEqual(updated["directory"], str(new_game))
         self.assertEqual(updated["volume"], str(self.home / "new-drive"))
         self.assertEqual(self.library.entry("foo")["volume"], str(self.home / "new-drive"))
+
+    def test_a_game_saved_as_proton_that_now_runs_natively_is_detected_on_refresh(self):
+        # An Enigma Virtual Box-packed RPG Maker MV/MZ game, played under
+        # Proton before such games ran on NW.js.
+        game = self.home / "Games/Foo"
+        game.mkdir(parents=True)
+        exe = game / "Game.exe"
+        exe.write_bytes(evb_exe([evb_folder("%DEFAULT FOLDER%", evb_stored("package.json", b"{}"))]))
+        self.library.capture("foo").mkdir(parents=True)
+        (self.library.capture("foo") / "compat/pfx").mkdir(parents=True)
+        entry = dict(name="foo", title="Foo", kind="existing", directory=str(game),
+                     selection=str(exe), program="", arguments="", engine="proton",
+                     volume="/")
+        self.library.save_entry(entry)
+        updated, = self.library.refresh()
+        self.assertEqual(updated["engine"], "nwjs")
+        self.assertEqual(self.library.entry("foo")["engine"], "nwjs")
+        self.assertEqual(self.library.runtime(updated), "RPG Maker MV/MZ · NW.js")
+        self.assertTrue(self.library.prefix_obsolete(updated))
+
+    def test_a_game_still_under_proton_is_not_detected_again_without_a_prefix(self):
+        game = self.native_game(self.home / "Games/Foo")
+        self.library.capture("foo").mkdir(parents=True)
+        entry = dict(name="foo", title="Foo", kind="existing", directory=str(game),
+                     selection=str(game), program="", arguments="", engine="proton", volume="/")
+        self.library.save_entry(entry)
+        with patch.object(self.library, "describe", side_effect=AssertionError("No prefix")):
+            self.assertEqual(self.library.refresh()[0]["engine"], "proton")
 
     def test_game_on_an_unplugged_drive_keeps_its_location(self):
         drive = self.home / "drive"

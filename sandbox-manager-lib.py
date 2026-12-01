@@ -422,13 +422,35 @@ class Library:
     def refresh(self):
         """entries(), once missing games found in the game folders are reconnected."""
         with self.search_lock:
-            entries = self.entries()
+            entries = self.redetect_proton(self.entries())
             states = {entry["name"]: self.folder_state(entry) for entry in entries
                       if entry.get("kind") == "existing"}
             found = self.search_game_folders([entry for entry in entries
                                               if states.get(entry["name"]) == "missing"])
             with self.lock:
                 return self.apply_search(entries, states, found)
+
+    def redetect_proton(self, entries):
+        """ENTRIES, with those saved as Proton that still hold a Windows prefix
+        detected again: a game that runs natively now (an EVB-packed RPG Maker
+        one, or one updated with a Linux build) would otherwise stay labelled
+        Proton, and never offer Remove Windows prefix. Only the ones with a
+        prefix, since nothing else shows the difference."""
+        result = []
+        for entry in entries:
+            try:
+                selection = entry.get("selection", "")
+                if entry.get("engine") == "proton" and entry.get("kind") != "windows" and selection \
+                        and (self.capture(entry["name"]) / "compat" / "pfx").is_dir() \
+                        and Path(selection).exists():
+                    engine = self.describe(selection, entry["name"]).get("engine", "")
+                    if engine and engine != "proton":
+                        with self.lock:
+                            entry = self.update_entry(entry["name"], engine=engine)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                pass  # an unavailable game keeps what was saved
+            result.append(entry)
+        return result
 
     def apply_search(self, entries, states, found):
         """refresh()'s reconnections, under the lock, over what was saved during the walk."""
