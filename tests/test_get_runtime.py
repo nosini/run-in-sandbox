@@ -233,6 +233,31 @@ def pax_archive(value_size=200 << 20):
     return bytes(out)
 
 
+def global_pax_archive(count=350, value_size=900 << 10):
+    """A tiny .tar.bz2 of COUNT global pax headers under MAX_TAR_READ each,
+    whose combined keys would exhaust memory if accumulated."""
+    compressor = bz2.BZ2Compressor(1)
+    out = bytearray()
+    value = b"a" * value_size
+    for index in range(count):
+        record = f"k{index}=".encode() + value + b"\n"
+        length = len(record) + 1
+        while True:
+            entry = f"{length} ".encode() + record
+            if len(entry) == length:
+                break
+            length = len(entry)
+        info = tarfile.TarInfo(f"././@PaxHeader.{index}")
+        info.type, info.size, info.mode = tarfile.XGLTYPE, len(entry), 0o644
+        out += compressor.compress(info.tobuf(format=tarfile.USTAR_FORMAT) + entry
+                                   + b"\0" * ((-len(entry)) % tarfile.BLOCKSIZE))
+    info = tarfile.TarInfo("renpy-8.3.7-sdk")
+    info.type, info.mode = tarfile.DIRTYPE, 0o755
+    out += compressor.compress(info.tobuf(format=tarfile.USTAR_FORMAT) + b"\0" * 1024)
+    out += compressor.flush()
+    return bytes(out)
+
+
 def patched(data, signature, offset, new):
     """DATA with the bytes NEW written OFFSET bytes after every SIGNATURE."""
     out = bytearray(data)
@@ -569,17 +594,19 @@ class GetRuntimeTests(unittest.TestCase):
         self.assertEqual(list(self.data.iterdir()), [])
 
     def test_an_oversized_pax_header_is_refused_before_it_is_buffered(self):
-        data = pax_archive()
         name = "renpy-8.3.7-sdk.tar.bz2"
-        self.serve_renpy("8.3.7", data, sums=False)
-        self.site.files["/renpy/8.3.7/checksums.txt"] = \
-            signed(f"# sha256\n{hashlib.sha256(data).hexdigest()} {name}\n").encode()
-        result = self.run_tool_limited("renpy", "8.3.7")
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("larger than any SDK", result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
-        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
-        self.assertEqual(list(self.data.iterdir()), [])
+        for label, data in (("single pax", pax_archive()),
+                            ("many global pax", global_pax_archive())):
+            with self.subTest(label):
+                self.serve_renpy("8.3.7", data, sums=False)
+                self.site.files["/renpy/8.3.7/checksums.txt"] = \
+                    signed(f"# sha256\n{hashlib.sha256(data).hexdigest()} {name}\n").encode()
+                result = self.run_tool_limited("renpy", "8.3.7")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("larger than any SDK", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+                self.assertEqual(list(self.data.iterdir()), [])
 
     # ---- Ren'Py -------------------------------------------------------------
 

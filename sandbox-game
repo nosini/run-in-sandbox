@@ -3008,7 +3008,8 @@ proton_saves() {                      # $1 = below AppData/Roaming, $2 = below ~
     PROTON_SAVES_BOUND=0
     # Under a uid of its own the game may have closed them to us.
     if [ "$SEPARATE_UID$RECLAIMED" = 10 ] \
-       && ! { open_below "$CAP" "$SAVES_ROAMING_REL/$1" && open_below "$CAP/home" "$rel"; }; then
+       && ! { open_below "$CAP" "$SAVES_ROAMING_REL/$1" && open_below "$CAP/home" "$rel" \
+              && { [ -z "${4:-}" ] || open_below "$5" "$4"; }; }; then
         mine || return 0
     fi
     [ -d "$src" ] && [ "$(realpath -- "$src" 2>/dev/null || true)" = "$src" ] \
@@ -3022,6 +3023,12 @@ proton_saves() {                      # $1 = below AppData/Roaming, $2 = below ~
         # One that cannot be looked into counts as holding them.
         echo "sandbox-game: note: $3: the Proton run's saves in AppData/Roaming/$1 are not" \
              "shown at ~/$rel, which holds the native run's own" >&2
+    elif [ -n "${4:-}" ] && [ -e "$5/$4" ] \
+         && { [ ! -d "$5/$4" ] || [ ! -r "$5/$4" ] || [ ! -x "$5/$4" ] || dir_has_content "$5/$4"; }; then
+        # A file or populated folder inside the earlier bind's source cannot
+        # take a second directory bind over it cleanly.
+        echo "sandbox-game: note: $3: the Proton run's saves in AppData/Roaming/$1 are not" \
+             "shown at ~/$rel, which already holds files from the earlier bind" >&2
     else
         SAVES_ARGS+=( --bind "$src" "$HOME/$rel" )
         PROTON_SAVES_BOUND=1

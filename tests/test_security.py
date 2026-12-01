@@ -2871,6 +2871,27 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertNotIn(f"{share}/godot/evil", args)
         self.assertIn("not showing the Proton run's saves at ~/.local/share/godot/evil",
                       result.stderr)
+        # A regular file or populated folder at that spot inside the earlier
+        # bind's source cannot take a directory bind over it either; an empty
+        # mount-point folder left from an earlier run still can.
+        (roaming / "Godot/evil").unlink()
+        (roaming / "Godot/evil").write_text("file")
+        result = self.cli("--headless", "--godot", self.game, "/bin/true")
+        args = json.loads(result.stdout)
+        self.assertIn(godot, [args[i:i + 3] for i in range(len(args))])
+        self.assertNotIn(f"{share}/godot/evil", args)
+        self.assertIn("already holds files from the earlier bind", result.stderr)
+        (roaming / "Godot/evil").unlink()
+        (roaming / "Godot/evil").mkdir()
+        (roaming / "Godot/evil/existing.dat").write_text("x")
+        result = self.cli("--headless", "--godot", self.game, "/bin/true")
+        args = json.loads(result.stdout)
+        self.assertNotIn(f"{share}/godot/evil", args)
+        (roaming / "Godot/evil/existing.dat").unlink()
+        args = self.recorded_args("--godot", "--headless")
+        triples = [args[i:i + 3] for i in range(len(args))]
+        self.assertIn(godot, triples)
+        self.assertIn(nested, triples)
 
     def test_godot_saves_in_godots_folder_go_where_an_override_says(self):
         # Windows keeps them in Godot/MyGame, a feature override puts them in

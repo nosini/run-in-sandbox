@@ -87,9 +87,10 @@ MAX_VERSION_TXT = 4 << 10
 # zip's directory or a Godot runtime needs.
 MAX_RANGE = 16 << 20
 MAX_RANGE_READ = MAX_RUNTIME + (32 << 20)
-# One decompressed read from an SDK archive; a tar header is a few hundred
-# bytes, and a pax header far smaller than this.
+# One decompressed read from an SDK archive, and all pax / long-name headers
+# together; a tar header is a few hundred bytes, and real pax headers are small.
 MAX_TAR_READ = 1 << 20
+MAX_TAR_HEADERS = 16 << 20
 
 
 class Failure(Exception):
@@ -645,6 +646,7 @@ class LimitedReader(io.RawIOBase):
     def __init__(self, raw):
         self.raw = raw
         self.total = 0
+        self.header_bytes = 0
 
     def readable(self):
         return True
@@ -674,11 +676,11 @@ class LimitedReader(io.RawIOBase):
             self._check_header(data)
         return data
 
-    @staticmethod
-    def _check_header(block):
+    def _check_header(self, block):
         """tarfile reads each header as one block, and the long name or pax
         records after a pax or GNU header whole into memory, newer Pythons in
-        small reads joined together: a large one is refused here, first."""
+        small reads joined together: a large one, or many whose records add up,
+        is refused here, first."""
         if block[156:157] not in (b"x", b"g", b"L", b"K"):
             return
         try:
@@ -687,7 +689,8 @@ class LimitedReader(io.RawIOBase):
             size = tarfile.nti(block[124:136])
         except tarfile.HeaderError:
             return
-        if size > MAX_TAR_READ:
+        self.header_bytes += size
+        if size > MAX_TAR_READ or self.header_bytes > MAX_TAR_HEADERS:
             raise Failure("the SDK archive holds an entry larger than any SDK's")
 
 
