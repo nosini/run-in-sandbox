@@ -271,21 +271,43 @@ EOF
     read -r -d '' NW_FIX_PLUGINS <<'EOF' || true
 import json, os, re, sys
 app, SOURCE, ours = sys.argv[1], sys.argv[2], sys.argv[3:]
-folder = os.path.join(app, "js")
-path = os.path.join(folder, "plugins.js")
 wanted = [name for name in ours if os.path.isfile(os.path.join(SOURCE, name + ".js"))]
+
+
+def web_folders():
+    # The folder index.html is in: an MV game deployed for Windows has its
+    # package.json at the top, "main" pointing into www/, and the game there.
+    try:
+        with open(os.path.join(app, "package.json"), encoding="utf-8-sig") as f:
+            main = json.load(f).get("main")
+    except (OSError, ValueError, AttributeError):
+        main = None
+    if isinstance(main, str) and not main.startswith(("/", "\\")) and ":" not in main:
+        parts = [p for p in re.split(r"[/\\]", re.split(r"[?#]", main)[0]) if p not in ("", ".")]
+        if parts and ".." not in parts:
+            yield os.path.join(app, *parts[:-1])
+    yield app
+    yield os.path.join(app, "www")
+
+
+folder = next((os.path.join(web, "js") for web in web_folders()
+               if os.path.isfile(os.path.join(web, "js", "plugins.js"))), None)
+if folder is None:
+    sys.exit()
+path = os.path.join(folder, "plugins.js")
 try:
     with open(path, encoding="utf-8-sig") as f:
         text = f.read()
 except (OSError, ValueError):
     sys.exit()
-found = re.search(r"\$plugins\s*=\s*", text)
-start = found.end() if found else -1
-end = text.rfind("]")
+# The assignment RPG Maker writes, at the start of a line: not one in a
+# comment. The list ends where its JSON does, whatever follows it.
+found = re.search(r"(?m)^[ \t]*(?:(?:var|let|const)\s+)?\$plugins\s*=\s*", text)
 try:
-    if start < 0 or end < start or text[start] != "[":
+    if not found or text[found.end():found.end() + 1] != "[":
         raise ValueError
-    plugins = json.loads(text[start:end + 1])
+    start = found.end()
+    plugins, end = json.JSONDecoder().raw_decode(text, start)
     if not isinstance(plugins, list):
         raise ValueError
 except ValueError:
@@ -295,28 +317,45 @@ except ValueError:
 
 
 def replace(name, data):
-    # Replaced rather than rewritten: a read-only file is common.
-    with open(name + ".tmp", "w", encoding="utf-8") as f:
-        f.write(data)
-    os.replace(name + ".tmp", name)
+    # Replaced rather than rewritten: a read-only file is common. The
+    # temporary file is a new one, never one the game left in its place.
+    temporary = name + ".sandbox-game.tmp"
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+        os.replace(temporary, name)
+    except BaseException:
+        os.unlink(temporary)
+        raise
 
 
 kept = [p for p in plugins if not (isinstance(p, dict) and p.get("name") in ours)]
 for name in ours:
     target = os.path.join(folder, "plugins", name + ".js")
-    if name in wanted:
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        with open(os.path.join(SOURCE, name + ".js"), encoding="utf-8") as f:
-            replace(target, f.read())
-        kept.append({"name": name, "status": True, "description": "", "parameters": {}})
-    else:
-        try:
+    try:
+        if name in wanted:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(os.path.join(SOURCE, name + ".js"), encoding="utf-8") as f:
+                replace(target, f.read())
+            kept.append({"name": name, "status": True, "description": "", "parameters": {}})
+        else:
             os.unlink(target)
-        except FileNotFoundError:
-            pass
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        # Listed only when its file is there; taken off the list either way.
+        print(f"sandbox-game: {name}.js: {error.strerror}", file=sys.stderr)
 if kept != plugins:
     lines = ",\n".join(json.dumps(p, ensure_ascii=False, separators=(",", ":")) for p in kept)
-    replace(path, text[:start] + "[\n" + lines + "\n]" + text[end + 1:])
+    try:
+        replace(path, text[:start] + "[\n" + lines + "\n]" + text[end:])
+    except OSError as error:
+        print(f"sandbox-game: js/plugins.js: {error.strerror}", file=sys.stderr)
 EOF
     # Inside the sandbox: unpack a packed game, fix up package.json and the
     # plugin list, link the rest of the runtime in beside nw, then exec it
