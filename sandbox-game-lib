@@ -564,22 +564,45 @@ PY
 # An NW.js app in a zip with package.json at its top, as NW.js wants it: a
 # package.nw beside the Windows NW.js, or the same appended to its .exe, as
 # TyranoBuilder and Construct export a game. sandbox-evb-unpack takes it out
-# in the sandbox. The zip is found from the end of the file, and its
-# directory read only when it is of a size a game's would be.
+# in the sandbox. The zip is found from the end of the file. Its directory is
+# walked here record by record, never handed to zipfile: zipfile reads as
+# many records as the directory's size holds, whatever count the zip states,
+# and builds an object for each. Only as many as a game would have are read,
+# from the mapped file, stopping at package.json.
 is_zip_nwapp() {                               # $1 = package.nw or .exe
     [ -f "$1" ] && [ ! -L "$1" ] || return 1
     python3 -I - "$1" <<'PY' 2>/dev/null
-import os, stat, sys, zipfile
+import mmap, os, stat, struct, sys, zipfile
+
+MAX_DIRECTORY = 64 << 20
+MAX_ENTRIES = 200_000                  # as sandbox-evb-unpack allows
+RECORD = 46                            # a directory record before its name
 
 fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
 with os.fdopen(fd, "rb") as packed:
-    if not stat.S_ISREG(os.fstat(packed.fileno()).st_mode):
+    info = os.fstat(packed.fileno())
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
         sys.exit(1)
     end = zipfile._EndRecData(packed)
-    if not end or end[zipfile._ECD_SIZE] > 64 << 20 or end[zipfile._ECD_ENTRIES_TOTAL] > 1_000_000:
+    if not end or end[zipfile._ECD_SIZE] > MAX_DIRECTORY:
         sys.exit(1)
-    names = zipfile.ZipFile(packed).namelist()
-    sys.exit(0 if "package.json" in names else 1)
+    # Appended to an .exe, the zip's own offsets are off by the .exe: the
+    # directory is the bytes right before its end record.
+    stop = end[zipfile._ECD_LOCATION]
+    pos = stop - end[zipfile._ECD_SIZE]
+    if pos < 0:
+        sys.exit(1)
+    with mmap.mmap(packed.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if stop > len(data):
+            sys.exit(1)
+        for _ in range(MAX_ENTRIES):
+            if pos + RECORD > stop or data[pos:pos + 4] != b"PK\x01\x02":
+                break
+            name, extra, comment = struct.unpack_from("<HHH", data, pos + 28)
+            if data[pos + RECORD:pos + RECORD + name] == b"package.json":
+                sys.exit(0)
+            pos += RECORD + name + extra + comment
+sys.exit(1)
 PY
 }
 

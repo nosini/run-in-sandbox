@@ -210,6 +210,16 @@ def nw_zip(files, names=None):
     return out.getvalue()
 
 
+def lying_zip(records, last=b"package.json", prefix=b""):
+    """A zip directory of RECORDS bare records and one named LAST, whose end
+    record states it holds one: zipfile reads as many as the size has room for."""
+    def record(name):
+        return b"PK\x01\x02" + bytes(24) + struct.pack("<HHH", len(name), 0, 0) + bytes(12) + name
+    directory = record(b"a") * records + record(last)
+    end = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 1, 1, len(directory), len(prefix), 0)
+    return prefix + directory + end
+
+
 def nw_exe(files):
     """The Windows NW.js with its app appended as a zip, as TyranoBuilder and
     Construct export a game."""
@@ -410,6 +420,49 @@ class UnpackTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertFalse((self.dest / ".evb-unpacked").exists())
 
+    def test_a_zip_directory_with_more_records_than_it_states_is_refused(self):
+        # Counted before zipfile makes an object of each, in a process that
+        # could not hold them all.
+        exe = self.base / "Game.exe"
+        exe.write_bytes(lying_zip(evb.MAX_ZIP_ENTRIES, prefix=b"MZ" + bytes(1000)))
+
+        def cap():
+            resource.setrlimit(resource.RLIMIT_AS, (256 << 20, 256 << 20))
+
+        result = subprocess.run(["python3", "-I", str(UNPACK), "--list", str(exe)], capture_output=True,
+                                text=True, timeout=60, preexec_fn=cap)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("zip directory larger than any game needs", result.stderr)
+        # One fewer is a size a game may have.
+        exe.write_bytes(lying_zip(evb.MAX_ZIP_ENTRIES - 1, prefix=b"MZ" + bytes(1000)))
+        with open(exe, "rb") as packed:
+            data = packed.read()
+            self.assertEqual(evb.zip_entries(data, zipfile._EndRecData(packed)), evb.MAX_ZIP_ENTRIES)
+
+    def test_evb_bytes_in_a_zip_carrying_file_are_not_taken_for_a_table(self):
+        # "EVB\0" in the Windows NW.js or in a game file, followed by data
+        # that is no file table, or by nothing: the zip is what is unpacked.
+        for after in (b"\x01" * 200, bytes(200)):
+            with self.subTest(after=after[:1]):
+                exe = self.base / "Game.exe"
+                exe.write_bytes(b"MZ" + bytes(126) + b"PE\0\0" + bytes(100) + b"EVB\x00" + after
+                                + nw_zip({"package.json": b"{}", "index.html": b"<p>"}))
+                result = self.unpack(exe)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((self.dest / "index.html").is_file())
+                (self.dest / "index.html").unlink()
+                (self.dest / ".evb-unpacked").unlink()
+                package = self.base / "package.nw"
+                # Stored, so that the bytes are in the file as they are.
+                with zipfile.ZipFile(package, "w", zipfile.ZIP_STORED) as archive:
+                    archive.writestr("data.bin", b"EVB\x00" + after)
+                    archive.writestr("package.json", b"{}")
+                result = self.unpack(package)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.dest / "data.bin").read_bytes(), b"EVB\x00" + after)
+                for name in ("data.bin", "package.json", ".evb-unpacked"):
+                    (self.dest / name).unlink()
+
     def test_list(self):
         exe = self.pack(folder("%DEFAULT FOLDER%", stored("package.json", b"{}"),
                                folder("www", stored("index.html", b""))))
@@ -525,6 +578,28 @@ class DetectionTests(unittest.TestCase):
         (game / "start.sh").write_text("#!/bin/sh\n")
         self.assertEqual(self.engine(game), "native")
 
+
+    def test_zip_detection_does_not_read_a_directory_that_lies_about_its_size(self):
+        # Records of 47 bytes, with package.json last: zipfile would read
+        # them all, ten seconds here and a hundred and fifty times that at
+        # the largest directory allowed. A game has far fewer files.
+        game = self.base / "Lying"
+        game.mkdir()
+        package = game / "package.nw"
+        package.write_bytes(lying_zip(2 * evb.MAX_ZIP_ENTRIES))
+        started = time.monotonic()
+        result = self.lib_capped('is_zip_nwapp "$1"; echo "rc=$?"', str(package), timeout=20)
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.stdout, "rc=1\n", result.stderr)
+        self.assertLess(elapsed, 2)
+        # As many records as a game may have, package.json among them, all
+        # the same; and appended to an .exe.
+        package.write_bytes(lying_zip(evb.MAX_ZIP_ENTRIES - 1, prefix=b"MZ" + bytes(5000)))
+        result = self.lib_capped('is_zip_nwapp "$1"; echo "rc=$?"', str(package), limit=256 << 20,
+                                 timeout=10)
+        self.assertEqual(result.stdout, "rc=0\n", result.stderr)
+        package.write_bytes(lying_zip(10, last=b"www/package.json"))
+        self.assertEqual(self.lib('is_zip_nwapp "$1"; echo "rc=$?"', str(package)).stdout, "rc=1\n")
 
     def test_detection_reads_in_bounded_steps(self):
         # A sparse .exe of gigabytes, with no line break in it, used to be held

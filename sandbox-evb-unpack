@@ -50,6 +50,9 @@ MAX_NAME = 1024                      # characters; Windows allows 255 per name
 MAX_DEPTH = 64
 MAX_TOTAL = 64 * 1024 ** 3           # unpacked bytes, all files together
 MAX_DIRECTORY = 64 * 1024 ** 2       # bytes of a zip's central directory, read whole
+MAX_ZIP_ENTRIES = 200_000            # zipfile makes an object of each
+ZIP_RECORD = 46                      # a central directory record before its name
+EVB_SECTION = b".enigma1"            # in the section table EVB adds to the .exe
 COPY = 1024 * 1024
 
 # Windows NW.js's own files beside Game.exe. Only at the top: a game's data
@@ -349,16 +352,37 @@ class ZipNode:
         self.info = info
 
 
-def zip_archive(packed):
+def zip_entries(data, end):
+    """How many records the zip's central directory holds, counted as
+    zipfile will read them: as many as its size has room for, whatever count
+    the zip states. Only as many as a game would have are counted."""
+    stop = end[zipfile._ECD_LOCATION]
+    pos = stop - end[zipfile._ECD_SIZE]
+    if pos < 0 or stop > len(data):
+        raise NotEVB()
+    count = 0
+    while pos < stop:
+        if count == MAX_ZIP_ENTRIES:
+            raise Corrupt("zip directory larger than any game needs")
+        if pos + ZIP_RECORD > stop or data[pos:pos + 4] != b"PK\x01\x02":
+            raise NotEVB()
+        name, extra, comment = struct.unpack_from("<HHH", data, pos + 28)
+        pos += ZIP_RECORD + name + extra + comment
+        count += 1
+    return count
+
+
+def zip_archive(packed, data):
     """PACKED as a zip, or NotEVB. The central directory is read whole, so
-    its size is checked first; a zip appended to an .exe is found from the
-    end, as the Windows NW.js finds it."""
+    its size and records are checked first; a zip appended to an .exe is
+    found from the end, as the Windows NW.js finds it."""
     try:
         end = zipfile._EndRecData(packed)
         if not end:
             raise NotEVB()
-        if end[zipfile._ECD_SIZE] > MAX_DIRECTORY or end[zipfile._ECD_ENTRIES_TOTAL] > MAX_NODES:
+        if end[zipfile._ECD_SIZE] > MAX_DIRECTORY:
             raise Corrupt("zip directory larger than any game needs")
+        zip_entries(data, end)
         return zipfile.ZipFile(packed)
     except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, struct.error):
         raise NotEVB() from None
@@ -543,12 +567,16 @@ def packed_exe(path):
 
 
 def packed_tree(packed, data):
-    """What PACKED carries for its own folder: an EVB package's, else its zip's."""
-    try:
-        return contents(read_tree(data))
-    except NotEVB:
-        packed.seek(0)
-        return zip_tree(zip_archive(packed))
+    """What PACKED carries for its own folder: an EVB package's, else its zip's.
+    Only an .exe with EVB's section is read as one, as the launcher finds it:
+    "EVB\\0" may be anywhere in another's data, the Windows NW.js among it."""
+    if EVB_SECTION in data[:4096]:
+        try:
+            return contents(read_tree(data))
+        except NotEVB:
+            pass
+    packed.seek(0)
+    return zip_tree(zip_archive(packed, data))
 
 
 def main(arguments):
