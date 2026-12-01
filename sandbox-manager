@@ -1305,9 +1305,10 @@ def main():
                         toast = "Sandbox stopped"
                     elif operation == "remove-prefix":
                         toast = "Windows prefix removed"
-                        lines, kept = core.prefix_removal_report(value or "")
+                        lines, kept = core.prefix_removal_report(
+                            value or "", self.library.capture(name))
                         if kept:
-                            self.report_kept_files(lines, Path(kept))
+                            self.report_kept_files(lines, kept)
                             toast = None
                     else:
                         toast = "Install changes reset"

@@ -603,6 +603,7 @@ except FileNotFoundError:
     sys.exit(0)
 if not stat.S_ISDIR(info.st_mode):
     sys.exit(0)
+kept, moved = None, False
 try:
     for top in sorted(os.listdir(drive)):
         if top.casefold() in SYSTEM:
@@ -626,19 +627,27 @@ try:
     if not found and not registry:
         sys.exit(0)
     for number in range(1, 1000):
-        kept = "prefix-userdata" + ("" if number == 1 else f"-{number}")
+        name = "prefix-userdata" + ("" if number == 1 else f"-{number}")
         try:
-            os.mkdir(os.path.join(capture, kept), 0o700)
-            break
+            os.mkdir(os.path.join(capture, name), 0o700)
         except FileExistsError:
             continue
+        kept = name
+        break
     else:
         raise OSError("no free prefix-userdata folder name")
     for top in sorted(found):
         os.rename(os.path.join(drive, top), os.path.join(capture, kept, top))
+        moved = True
     if registry:
         os.rename(registry[0], os.path.join(capture, kept, "user.reg"))
 except OSError as error:
+    # A failed first move leaves the new folder empty; remove it again.
+    if kept is not None and not moved:
+        try:
+            os.rmdir(os.path.join(capture, kept))
+        except OSError:
+            pass
     print(f"sandbox-game: {error}; the prefix was left alone", file=sys.stderr)
     sys.exit(1)
 print(f"kept other files games left in the prefix, laid out as on C:, in {shown(os.path.join(capture, kept))}:")

@@ -134,7 +134,7 @@ def desktop_exec_argument(text):
     return desktop_string('"' + text + '"')
 
 
-def prefix_removal_report(output):
+def prefix_removal_report(output, capture):
     """What sandbox-game --remove-prefix said it moved and kept: (lines to
     show, the folder it kept files in or None)."""
     lines, kept = [], None
@@ -143,7 +143,10 @@ def prefix_removal_report(output):
             continue
         match = re.fullmatch(r"kept .* in (/.+):", line)
         if match:
-            kept = match.group(1)
+            # shown() may have changed the path, so trust only the folder name.
+            name = match.group(1).rsplit("/", 1)[-1]
+            if re.fullmatch(r"prefix-userdata(-[0-9]+)?", name):
+                kept = Path(capture) / name
         lines.append(line if line.startswith(" ") else line[:1].upper() + line[1:])
     return lines, kept
 
@@ -1853,15 +1856,30 @@ PY
             pass
         return total, last
 
-    def operate(self, name, operation):
+    def operate(self, name, operation, timeout=None):
         self.capture(name)
         if operation not in ("stop", "delete", "reset-install", "remove-prefix"):
             raise ValueError("Unknown sandbox operation")
         # Removing a large prefix, or a whole sandbox, can outlast a stop.
-        result = subprocess.run([str(self.backend), "--" + operation, name],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                errors="replace",
-                                timeout=600 if operation in ("delete", "remove-prefix") else 40)
+        if timeout is None:
+            timeout = 600 if operation in ("delete", "remove-prefix") else 40
+        process = subprocess.Popen([str(self.backend), "--" + operation, name],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, errors="replace",
+                                   start_new_session=True)
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # sandbox-game starts its own children; end the whole group too.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            for stream in (process.stdout, process.stderr):
+                stream.close()
+            raise
+        result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
         if result.returncode:
             raise ValueError(result.stderr.strip() or result.stdout.strip() or "Operation failed")
         if operation == "delete":

@@ -5463,6 +5463,28 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
                          .read_text(), "again\n")
         self.assertEqual((kept / "top.txt").read_text(), "top.txt\n")
 
+    def test_remove_prefix_removes_an_empty_kept_folder_when_no_move_succeeds(self):
+        capture = self.home / "game-sandboxes" / "failed-move"
+        drive = capture / "compat/pfx/drive_c"
+        (drive / "users/steamuser/Documents").mkdir(parents=True)
+        (drive / "users/steamuser/Documents/save.dat").write_text("save\n")
+        # A default ACL without write makes the newly made kept folder refuse
+        # the move, as an unwritable target would.
+        acl = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, 5, 0xFFFFFFFF)
+            for tag in (0x01, 0x04, 0x10, 0x20))    # user, group, mask, other: r-x
+        try:
+            os.setxattr(capture, "system.posix_acl_default", acl)
+        except OSError as error:
+            self.skipTest(f"default ACLs are not available: {error}")
+        self.addCleanup(os.removexattr, capture, "system.posix_acl_default")
+
+        result = self.cli("--remove-prefix", "failed-move", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the prefix was left alone", result.stderr)
+        self.assertEqual(list(capture.glob("prefix-userdata*")), [])
+        self.assertTrue((drive / "users/steamuser/Documents/save.dat").is_file())
+
     def test_remove_prefix_keeps_nothing_for_caches_and_links(self):
         outside = self.base / "outside-documents"
         outside.mkdir()

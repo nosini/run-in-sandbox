@@ -272,9 +272,10 @@ esac
     def alive(self, pid):
         try:
             os.kill(pid, 0)
-        except ProcessLookupError:
+            # A killed process can wait as a zombie for the container's init.
+            return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
+        except (ProcessLookupError, FileNotFoundError, IndexError):
             return False
-        return True
 
     def test_a_failed_download_read_ends_its_child(self):
         library = self.fake_runtime_tool()
@@ -485,28 +486,70 @@ esac
 
     def test_operate_runs_remove_prefix_in_the_backend(self):
         name = self.library.create("Game")["name"]
-        with patch.object(core.subprocess, "run",
-                          return_value=subprocess.CompletedProcess([], 0, "removed", "")) as run:
+        with patch.object(core.subprocess, "Popen") as popen:
+            process = popen.return_value
+            process.communicate.return_value = ("removed", "")
+            process.returncode = 0
             self.assertEqual(self.library.operate(name, "remove-prefix"), "removed")
-        self.assertEqual(run.call_args.args[0],
+        self.assertEqual(popen.call_args.args[0],
                          [str(self.library.backend), "--remove-prefix", name])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+    def test_operate_timeout_ends_the_backend_and_its_children(self):
+        script = self.home / "sandbox-game"
+        script.write_text(r"""#!/bin/bash
+sleep 60 &
+printf '%s\n' $! > "${0%/*}/child.pid"
+wait
+""")
+        script.chmod(0o755)
+        library = core.Library(script, ROOT, ROOT / "Sandbox game", home=self.home,
+                               config=self.home / "config", data=self.home / "data")
+        name = library.create("Game")["name"]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            library.operate(name, "stop", timeout=2)
+        pid = int((self.home / "child.pid").read_text())
+        for _ in range(100):
+            if not self.alive(pid):
+                break
+            time.sleep(0.05)
+        self.assertFalse(self.alive(pid))
 
     def test_prefix_removal_report_names_what_was_kept(self):
+        capture = Path("/home/user/game-sandboxes/game")
         output = ("moved Godot saves to home/.local/share/godot\n"
                   "kept other files games left in the prefix, laid out as on C:, in "
                   "/home/user/game-sandboxes/game/prefix-userdata:\n"
                   "  users/steamuser/AppData/Roaming/Studio\n"
                   "removed the Windows prefix of game; a later Proton launch makes a new one\n")
-        lines, kept = core.prefix_removal_report(output)
-        self.assertEqual(kept, "/home/user/game-sandboxes/game/prefix-userdata")
+        lines, kept = core.prefix_removal_report(output, capture)
+        self.assertEqual(kept, capture / "prefix-userdata")
         self.assertEqual(lines, [
             "Moved Godot saves to home/.local/share/godot",
             "Kept other files games left in the prefix, laid out as on C:, in "
             "/home/user/game-sandboxes/game/prefix-userdata:",
             "  users/steamuser/AppData/Roaming/Studio"])
         self.assertEqual(core.prefix_removal_report(
-            "removed the Windows prefix of game; a later Proton launch makes a new one\n"),
+            "removed the Windows prefix of game; a later Proton launch makes a new one\n", capture),
             ([], None))
+
+    def test_prefix_removal_report_trusts_only_the_kept_folder_name(self):
+        capture = Path("/home/us?r/game-sandboxes/game")
+        line = ("kept other files games left in the prefix, laid out as on C:, in "
+                "/home/us?r/game-sandboxes/game/prefix-userdata-2:\n"
+                "  users/steamuser/Documents\n")
+        lines, kept = core.prefix_removal_report(line, capture)
+        self.assertEqual(kept, capture / "prefix-userdata-2")
+        self.assertEqual(lines, [
+            "Kept other files games left in the prefix, laid out as on C:, in "
+            "/home/us?r/game-sandboxes/game/prefix-userdata-2:",
+            "  users/steamuser/Documents"])
+        for name in ("other", "prefix-userdata-x", "prefix-userdata-2/../other"):
+            with self.subTest(name=name):
+                _, kept = core.prefix_removal_report(
+                    "kept other files games left in the prefix, laid out as on C:, in "
+                    f"/home/user/game-sandboxes/game/{name}:\n", capture)
+                self.assertIsNone(kept)
 
     def test_kept_prefix_data_lists_real_folders_in_order(self):
         name = self.library.create("Game")["name"]
@@ -1673,6 +1716,9 @@ esac
         desktop = self.home / "Desktop"
         desktop.mkdir(exist_ok=True)
         backend = self.home / "odd $dir \\ 100%" / "sandbox-game"
+        backend.parent.mkdir()
+        backend.write_text("#!/bin/sh\nexit 0\n")
+        backend.chmod(0o755)
         return core.Library(backend, ROOT, ROOT / "Sandbox game", home=self.home,
                             config=self.home / "config", data=self.home / "data", desktop=desktop)
 
@@ -1709,9 +1755,7 @@ esac
         library.refresh_shortcuts(renamed, icon)
         self.assertTrue(library.hidden_entry(menu))
         self.assertEqual(library.shortcuts(name), {"menu": False, "desktop": True})
-        with patch.object(core.subprocess, "run",
-                          return_value=subprocess.CompletedProcess([], 0, "", "")):
-            library.operate(name, "delete")
+        library.operate(name, "delete")
         self.assertFalse(desktop.exists())
 
     def test_shortcut_refreshes_keep_what_was_added_by_hand(self):
@@ -1902,8 +1946,7 @@ esac
         library.refresh_shortcuts(renamed, newer)
         self.assertIn("Name=New title\n", path.read_text())
         self.assertIn(f"Icon={newer}\n", path.read_text())
-        with patch.object(core.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
-            library.operate("train", "delete")
+        library.operate("train", "delete")
         self.assertFalse(path.exists())
 
     def test_menu_shortcut_takes_precedence_over_hidden_taskbar_entry(self):
@@ -1958,8 +2001,7 @@ esac
         legacy.parent.mkdir(parents=True)
         (legacy.parent / "sandbox-game-other.desktop").write_text("other")
         legacy.write_text("old")
-        with patch.object(core.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
-            library.operate(name, "delete")
+        library.operate(name, "delete")
         self.assertFalse(legacy.exists())
         self.assertTrue((legacy.parent / "sandbox-game-other.desktop").exists())
         self.assertFalse(library.shortcut_path(name, "menu").exists())
