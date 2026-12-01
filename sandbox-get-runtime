@@ -362,10 +362,14 @@ def godot_runtime_name(major):
 
 def get_godot(text):
     release, status, version = godot_version(text)
-    status_found, found = lib('find_godot_runtime "$1"', version)
-    if status_found == 0 and found:
-        print(f"Godot {version} runtime already installed: {found}")
-        return
+    # Of this status: find_godot_runtime alone would take an installed
+    # 4.5-rc2 for 4.5-stable.
+    _, out = lib("godot_runtime_entries")
+    for line in out.splitlines():
+        fields = line.split("\t")
+        if len(fields) == 4 and fields[0] == version and fields[2].lower() == status.lower():
+            print(f"Godot {version} runtime already installed: {fields[3]}")
+            return
     name = f"Godot_v{release}-{status}_export_templates.tpz"
     base = os.environ.get("SANDBOX_GODOT_DOWNLOADS") or GODOT_DOWNLOADS
     url = f"{base.rstrip('/')}/{release}-{status}/{name}"

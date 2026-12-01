@@ -249,6 +249,20 @@ class GetRuntimeTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("not a Godot version", result.stderr)
 
+    def test_godot_status_of_an_installed_runtime_must_match_the_one_asked_for(self):
+        self.serve_godot("4.5-rc2", templates_zip("4.5.rc2"))
+        self.serve_godot("4.5-stable", templates_zip("4.5.stable"))
+        self.assertEqual(self.run_tool("godot", "4.5-rc2").returncode, 0)
+        result = self.run_tool("godot", "4.5-rc2")
+        self.assertIn("already installed", result.stdout)
+        # The release candidate is no stand-in for the release.
+        result = self.run_tool("godot", "4.5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("already installed", result.stdout)
+        self.assertTrue((self.data / "godot-4.5-stable-runtime" / "version.txt").is_file())
+        self.assertTrue((self.data / "godot-4.5-rc2-runtime" / "version.txt").is_file())
+        self.assertIn("already installed", self.run_tool("godot", "4.5").stdout)
+
     def test_godot_templates_that_do_not_fit_install_nothing(self):
         cases = [
             ("4.2.2", templates_zip("4.2.1.stable"), "holds Godot 4.2.1"),
