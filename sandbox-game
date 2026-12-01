@@ -460,20 +460,36 @@ real_dir_below() {                    # $1 = path, $2 = folder above it
     [ "$real" = "$expected/${1#"${2}/"}" ]
 }
 
-# Whether $1/$2 is reached without a symlink in any existing part below $1.
-no_symlink_below() {                  # $1 = base folder, $2 = relative path
+# Whether $1/$2 is reached without a symlink in any existing part below $1,
+# through folders that can be looked into, and with no empty, . or .. part.
+path_below_ok() {                     # $1 = base folder, $2 = relative path
     local p="$1" part
     local -a parts
-    [ ! -L "$p" ] || return 1
-    IFS=/ read -r -a parts <<<"$2"
+    [ -n "$2" ] && [[ "$2" != /* ]] || return 1
+    IFS=/ read -r -d '' -a parts < <(printf '%s' "$2") || true
     for part in "${parts[@]}"; do
-        [ -n "$part" ] || continue
+        case "$part" in ""|.|..) return 1 ;; esac
+    done
+    [ ! -L "$p" ] || return 1
+    [ -e "$p" ] || return 0
+    for part in "${parts[@]}"; do
+        [ -d "$p" ] && [ -x "$p" ] || return 1
         p="$p/$part"
         [ ! -L "$p" ] || return 1
+        [ -e "$p" ] || return 0
     done
 }
 
 dir_has_content() { [ -n "$(find "$1" -mindepth 1 -print -quit 2>/dev/null)" ]; }
+
+# The same, leaving out $2 and what is below it (a folder moved out first).
+dir_has_content_besides() {           # $1 = folder, $2 = path below it to leave out
+    local f
+    while IFS= read -r -d '' f; do
+        [ "$f" = "$2" ] || [[ "$f" == "$2/"* ]] || [[ "$2" == "$f/"* ]] || return 0
+    done < <(find "$1" -mindepth 1 -print0 2>/dev/null)
+    return 1
+}
 
 # The game folder a sandbox was last started with or found at, as the
 # manager or the last launch recorded it; nothing when neither did.
@@ -607,58 +623,98 @@ remove_prefix() {
     local paths=( "$d/compat" "$d/steam" "$d/registry-backup" "$d/tray-hidden" "$d/proton" )
     unlock_dirs "${paths[@]}"
     local roaming="$d/compat/pfx/drive_c/users/steamuser/AppData/Roaming"
-    local src dest rel label i gamedir conflicts=()
+    local src dest rel label i j e inner gamedir custom_w="" custom_l="" conflicts=()
     local -a sources=() destinations=() labels=() moves=()
-    # A Godot game with a user folder of its own (use_custom_user_dir) keeps
-    # it right in AppData/Roaming and ~/.local/share, under names its pack
-    # gives. It goes first: that folder may be inside Roaming/Godot.
+    # Where each kind of save goes, below AppData/Roaming and home/. A Godot
+    # game with a user folder of its own (use_custom_user_dir) keeps it right
+    # in AppData/Roaming and ~/.local/share, under names its pack gives.
     while IFS= read -r gamedir; do
         if godot_info "$gamedir"; then
             if godot_custom_user_dir "$R_GODOT_USER_WINDOWS" "$R_GODOT_USER_LINUX"; then
-                sources+=( "$roaming/$R_GODOT_USER_WINDOWS" )
-                destinations+=( "$d/home/.local/share/$R_GODOT_USER_LINUX" )
-                labels+=( "Godot saves from AppData/Roaming/$R_GODOT_USER_WINDOWS to home/.local/share/$R_GODOT_USER_LINUX" )
+                custom_w="$R_GODOT_USER_WINDOWS"; custom_l="$R_GODOT_USER_LINUX"
             fi
             break
         fi
     done < <(sandbox_game_dirs "$d")
-    sources+=( "$roaming/Godot" "$roaming/RenPy" )
-    destinations+=( "$d/home/.local/share/godot" "$d/home/.renpy" )
-    labels+=( "Godot saves to home/.local/share/godot" "Ren'Py saves to home/.renpy" )
-    # Every destination is looked at before any source is moved: a conflict
-    # in one must leave the others where they are too.
+    sources=( Godot RenPy )
+    destinations=( .local/share/godot .renpy )
+    labels=( "Godot saves to home/.local/share/godot" "Ren'Py saves to home/.renpy" )
+    if [ -n "$custom_w" ]; then
+        label="Godot saves from AppData/Roaming/$custom_w to home/.local/share/$custom_l"
+        case "$custom_w" in
+            # The very folder Godot or Ren'Py would use: it goes where the
+            # game now looks for it, once.
+            Godot) destinations[0]=".local/share/$custom_l"; labels[0]="$label" ;;
+            RenPy) destinations[1]=".local/share/$custom_l"; labels[1]="$label" ;;
+            *)  if [[ "$custom_l" == godot/* ]]; then
+                    # Its new place is inside Godot's: that one is moved first.
+                    sources=( Godot "$custom_w" RenPy )
+                    destinations=( .local/share/godot ".local/share/$custom_l" .renpy )
+                    labels=( "${labels[0]}" "$label" "${labels[1]}" )
+                else
+                    # It may be inside Roaming/Godot, and so goes first.
+                    sources=( "$custom_w" "${sources[@]}" )
+                    destinations=( ".local/share/$custom_l" "${destinations[@]}" )
+                    labels=( "$label" "${labels[@]}" )
+                fi ;;
+        esac
+    fi
+    # Every move is planned and looked at before any is made: a conflict in
+    # one must leave the others where they are too.
     for i in "${!sources[@]}"; do
-        src="${sources[i]}"; dest="${destinations[i]}"
-        if ! real_dir_below "$src" "$d" || ! dir_has_content "$src"; then
+        src="$roaming/${sources[i]}"; rel="${destinations[i]}"; dest="$d/home/$rel"
+        real_dir_below "$src" "$d" || continue
+        # What an earlier move takes out of this folder does not count.
+        inner=""
+        for j in ${moves[@]+"${moves[@]}"}; do
+            [[ "${sources[i]}/" != "${sources[j]}/"* ]] || continue 2   # moved with that one
+            [[ "${sources[j]}" != "${sources[i]}/"* ]] || inner="$roaming/${sources[j]}"
+        done
+        if [ -n "$inner" ]; then dir_has_content_besides "$src" "$inner" || continue
+        else dir_has_content "$src" || continue
+        fi
+        if ! path_below_ok "$d/home" "$rel"; then
+            conflicts+=( "$dest is reached through a symbolic link or a folder that cannot be read" )
             continue
         fi
         if [ -e "$dest" ] || [ -L "$dest" ]; then
-            if [ -L "$dest" ] || [ ! -d "$dest" ] || dir_has_content "$dest"; then
+            if [ -L "$dest" ] || [ ! -d "$dest" ] || [ ! -r "$dest" ] || [ ! -x "$dest" ] \
+               || dir_has_content "$dest"; then
                 conflicts+=( "$src and $dest both hold data" )
                 continue
             fi
         fi
+        # Nor may it land on, or in, what an earlier move brings along.
+        for j in ${moves[@]+"${moves[@]}"}; do
+            e="${destinations[j]}"
+            if [ "$rel" = "$e" ] || [[ "$e" == "$rel/"* ]]; then
+                conflicts+=( "$src and $roaming/${sources[j]} would both go to $d/home/$e" )
+                continue 2
+            fi
+            if [[ "$rel" == "$e/"* ]]; then
+                inner="$roaming/${sources[j]}/${rel#"$e/"}"
+                if [ -e "$inner" ] || [ -L "$inner" ]; then
+                    conflicts+=( "$src and $inner would both go to $dest" )
+                    continue 2
+                fi
+            fi
+        done
         moves+=( "$i" )
     done
     if [ "${#conflicts[@]}" -gt 0 ]; then
         for i in "${conflicts[@]}"; do
-            printf '%s: %s; nothing was removed\n' "$1" "$i" >&2
+            printf '%s: %s; nothing was moved or removed\n' "$1" "$i" >&2
         done
         return 1
     fi
     for i in ${moves[@]+"${moves[@]}"}; do
-        src="${sources[i]}"; dest="${destinations[i]}"; label="${labels[i]}"
-        rel="${dest#"$d/home"/}"
-        if ! no_symlink_below "$d/home" "$rel"; then
-            echo "$1: $dest is reached through a symbolic link; nothing was removed" >&2
-            return 1
-        fi
+        src="$roaming/${sources[i]}"; dest="$d/home/${destinations[i]}"; label="${labels[i]}"
         mkdir -p -- "${dest%/*}" || {
-            echo "sandbox-game: cannot create ${dest%/*}; nothing was removed" >&2
+            echo "sandbox-game: cannot create ${dest%/*}; the prefix was left alone" >&2
             return 1; }
         if [ -e "$dest" ] || [ -L "$dest" ]; then
             rmdir -- "$dest" || {
-                echo "sandbox-game: cannot remove the empty $dest; nothing was removed" >&2
+                echo "sandbox-game: cannot remove the empty $dest; the prefix was left alone" >&2
                 return 1; }
         fi
         if ! mv -T -- "$src" "$dest"; then

@@ -5027,7 +5027,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
 
         result = self.cli("--remove-prefix", "both-hold-data", check=False)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("nothing was removed", result.stderr)
+        self.assertIn("nothing was moved or removed", result.stderr)
         self.assertIn(str(roaming / "RenPy"), result.stderr)
         self.assertIn(str(renpy_dest), result.stderr)
         # The conflict was found before the other pair moved anything.
@@ -5110,6 +5110,75 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.assertFalse((capture / "compat").exists())
         # The empty Studio folder left behind holds nothing worth keeping.
         self.assertFalse((capture / "prefix-userdata").exists())
+
+    def prefix_with_custom_dir(self, name, folder, files):
+        """A sandbox NAME whose Godot game keeps user:// in FOLDER of its own,
+        with FILES ({path below AppData/Roaming or home/: text}) in place."""
+        game = self.base / f"game-{name}"
+        game.mkdir()
+        self.godot_windows_release("4.2.2", settings=custom_user_dir(folder), folder=game)
+        capture = self.home / "game-sandboxes" / name
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        roaming.mkdir(parents=True)
+        for path, text in files.items():
+            target = capture / path if path.startswith("home/") else roaming / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        (capture / "source.json").write_text(json.dumps({"directory": str(game)}))
+        return capture, roaming
+
+    def test_remove_prefix_custom_folders_overlapping_godots_and_renpys(self):
+        # The custom folder may be Godot's or Ren'Py's own, or inside them:
+        # each save still ends up where the native game looks, in one go.
+        share = ".local/share"
+        cases = {
+            # inside the folder Godot's saves go to: that one moves first
+            "godot/MyGame": ({"godot/MyGame/s": "custom", "Godot/app_userdata/X/c": "other"},
+                             {f"{share}/godot/MyGame/s": "custom",
+                              f"{share}/godot/app_userdata/X/c": "other"}),
+            # Godot's own folder: it moves where the game looks, once
+            "Godot": ({"Godot/s": "custom"}, {f"{share}/Godot/s": "custom"}),
+            "RenPy": ({"RenPy/s": "custom"}, {f"{share}/RenPy/s": "custom"}),
+            # inside Roaming/Godot, with native saves already in home: what
+            # is left of Roaming/Godot is nothing, and so no conflict
+            "Godot/MyGame": ({"Godot/MyGame/s": "custom", "home/.local/share/godot/n": "native"},
+                             {f"{share}/Godot/MyGame/s": "custom", f"{share}/godot/n": "native"}),
+        }
+        for index, (folder, (files, expected)) in enumerate(cases.items()):
+            with self.subTest(folder=folder):
+                capture, _ = self.prefix_with_custom_dir(f"overlap{index}", folder, files)
+                result = self.cli("--remove-prefix", f"overlap{index}", check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for path, text in expected.items():
+                    self.assertEqual((capture / "home" / path).read_text(), text)
+                self.assertFalse((capture / "compat").exists())
+                self.assertFalse((capture / "prefix-userdata").exists())
+
+    def test_remove_prefix_checks_every_destination_before_moving(self):
+        # A link, an unreadable folder, or two saves for one place, at any
+        # destination: refused before the first save moves.
+        files = {"Studio/Quest/s": "custom", "RenPy/r": "renpy", "Godot/g": "godot"}
+        capture, roaming = self.prefix_with_custom_dir("link", "Studio\\Quest", files)
+        (capture / "home").mkdir()
+        (capture / "home" / ".renpy").symlink_to(self.base)
+        result = self.cli("--remove-prefix", "link", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("symbolic link", result.stderr)
+        self.assertIn("nothing was moved or removed", result.stderr)
+        self.assertEqual((roaming / "Studio/Quest/s").read_text(), "custom")
+        self.assertFalse((capture / "home/.local/share/Studio").exists())
+
+        files = {"Studio/Quest/s": "custom", "Godot/g": "godot",
+                 "home/.local/share/godot/n": "native"}
+        capture, roaming = self.prefix_with_custom_dir("closed", "Studio\\Quest", files)
+        closed = capture / "home/.local/share/godot"
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o755)
+        result = self.cli("--remove-prefix", "closed", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual((roaming / "Studio/Quest/s").read_text(), "custom")
+        self.assertTrue((roaming / "Godot/g").exists())
+        closed.chmod(0o755)
 
     def test_remove_prefix_keeps_user_data_it_does_not_know(self):
         # No game folder recorded, so nothing says where this Godot game's
