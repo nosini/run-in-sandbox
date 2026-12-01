@@ -670,7 +670,25 @@ class LimitedReader(io.RawIOBase):
             raise Failure("the SDK archive holds an entry larger than any SDK's")
         data = self.raw.read(size)
         self._count()
+        if len(data) == tarfile.BLOCKSIZE:
+            self._check_header(data)
         return data
+
+    @staticmethod
+    def _check_header(block):
+        """tarfile reads each header as one block, and the long name or pax
+        records after a pax or GNU header whole into memory, newer Pythons in
+        small reads joined together: a large one is refused here, first."""
+        if block[156:157] not in (b"x", b"g", b"L", b"K"):
+            return
+        try:
+            if tarfile.nti(block[148:156]) not in tarfile.calc_chksums(block):
+                return                   # file data that only looks like one
+            size = tarfile.nti(block[124:136])
+        except tarfile.HeaderError:
+            return
+        if size > MAX_TAR_READ:
+            raise Failure("the SDK archive holds an entry larger than any SDK's")
 
 
 def safe_members(archive, dest, tops):
