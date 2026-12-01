@@ -465,7 +465,7 @@ real_dir_below() {                    # $1 = path, $2 = folder above it
 path_below_ok() {                     # $1 = base folder, $2 = relative path
     local p="$1" part
     local -a parts
-    [ -n "$2" ] && [[ "$2" != /* ]] || return 1
+    [ -n "$2" ] && [[ "$2" != /* && "$2" != */ && "$2" != *[[:cntrl:]]* ]] || return 1
     IFS=/ read -r -d '' -a parts < <(printf '%s' "$2") || true
     for part in "${parts[@]}"; do
         case "$part" in ""|.|..) return 1 ;; esac
@@ -478,6 +478,25 @@ path_below_ok() {                     # $1 = base folder, $2 = relative path
         [ ! -L "$p" ] || return 1
         [ -e "$p" ] || return 0
     done
+}
+
+# The deepest folder of $1/$2 that exists, leaving out $2's last part: where
+# making the rest, or moving something to $2, writes. Run after path_below_ok.
+deepest_parent() {                    # $1 = base folder, $2 = relative path -> folder
+    local p="$1" part
+    local -a parts
+    IFS=/ read -r -d '' -a parts < <(printf '%s' "$2") || true
+    unset 'parts[${#parts[@]}-1]'
+    if [ -e "$p" ]; then
+        for part in ${parts[@]+"${parts[@]}"}; do
+            [ -e "$p/$part" ] || break
+            p="$p/$part"
+        done
+    else
+        # Made too, then: in the folder the base would be in.
+        while [ ! -e "$p" ] && [ ! -L "$p" ]; do p="${p%/*}"; done
+    fi
+    printf '%s\n' "$p"
 }
 
 dir_has_content() { [ -n "$(find "$1" -mindepth 1 -print -quit 2>/dev/null)" ]; }
@@ -667,19 +686,23 @@ PY
 remove_prefix() {
     stopped_sandbox "$1" || return 1
     local d="$SANDBOXES/$1"
-    if [ -L "$d/compat" ] || [ ! -d "$d/compat" ] \
-       || [ -L "$d/compat/pfx" ] || [ ! -d "$d/compat/pfx" ]; then
+    if [ -L "$d/compat" ] || [ ! -d "$d/compat" ]; then
+        echo "$1 has no Windows prefix" >&2
+        return 1
+    fi
+    # Opened first: a folder the game closed must not hide the prefix.
+    reclaim "$d" || return 1
+    local paths=( "$d/compat" "$d/steam" "$d/registry-backup" "$d/tray-hidden" "$d/proton" )
+    unlock_dirs "${paths[@]}"
+    if [ -L "$d/compat/pfx" ] || [ ! -d "$d/compat/pfx" ]; then
         echo "$1 has no Windows prefix" >&2
         return 1
     fi
     confirm "Remove $1's Windows prefix ($(du -sh "$d/compat" 2>/dev/null | cut -f1 || true))? Godot and Ren'Py saves move to where the game now looks; other files games left in it, and the registry when games keep settings there, are kept in $d/prefix-userdata." || {
         echo "left alone"; return 1; }
-    reclaim "$d" || return 1
-    local paths=( "$d/compat" "$d/steam" "$d/registry-backup" "$d/tray-hidden" "$d/proton" )
-    unlock_dirs "${paths[@]}"
     local roaming="$d/compat/pfx/drive_c/users/steamuser/AppData/Roaming"
-    local src dest rel label i j e inner gamedir custom_w="" custom_l="" conflicts=()
-    local -a sources=() destinations=() labels=() moves=()
+    local src dest rel label i j e inner tail gamedir custom_w="" custom_l="" conflicts=()
+    local -a sources=() destinations=() labels=() moves=() from=()
     # Where each kind of save goes, below AppData/Roaming and home/. A Godot
     # game with a user folder of its own (use_custom_user_dir) keeps it right
     # in AppData/Roaming and ~/.local/share, under names its pack gives.
@@ -715,14 +738,26 @@ remove_prefix() {
         esac
     fi
     # Every move is planned and looked at before any is made: a conflict in
-    # one must leave the others where they are too.
+    # one must leave the others where they are too. from[i] is where move i
+    # finds its folder: below AppData/Roaming, or -- when an earlier move j
+    # takes it along -- below that move's destination in home/.
     for i in "${!sources[@]}"; do
         src="$roaming/${sources[i]}"; rel="${destinations[i]}"; dest="$d/home/$rel"
         real_dir_below "$src" "$d" || continue
         # What an earlier move takes out of this folder does not count.
-        inner=""
+        inner=""; from[i]="$src"
         for j in ${moves[@]+"${moves[@]}"}; do
-            [[ "${sources[i]}/" != "${sources[j]}/"* ]] || continue 2   # moved with that one
+            [ "${sources[i]}" != "${sources[j]}" ] || continue 2
+            if [[ "${sources[i]}" == "${sources[j]}/"* ]]; then
+                tail="${sources[i]#"${sources[j]}/"}"
+                # Already where it goes, once that one is moved.
+                [ "$rel" != "${destinations[j]}/$tail" ] || continue 2
+                from[i]="$d/home/${destinations[j]}/$tail"
+                if [[ "$rel/" == "${from[i]#"$d/home/"}/"* ]]; then
+                    conflicts+=( "$src cannot move into itself, to $dest" )
+                    continue 2
+                fi
+            fi
             [[ "${sources[j]}" != "${sources[i]}/"* ]] || inner="$roaming/${sources[j]}"
         done
         if [ -n "$inner" ]; then dir_has_content_besides "$src" "$inner" || continue
@@ -739,21 +774,35 @@ remove_prefix() {
                 continue
             fi
         fi
-        # Nor may it land on, or in, what an earlier move brings along.
+        # Where the moves write: home/ as it is now, unless an earlier move
+        # brings the folder this one lands in (below).
+        e="$(deepest_parent "$d/home" "$rel")"
+        # Nor may it land on, or in, what an earlier move brings along. In
+        # there, it is the game's files that lead the way: every part of the
+        # path must be a real folder in what that move takes.
         for j in ${moves[@]+"${moves[@]}"}; do
-            e="${destinations[j]}"
-            if [ "$rel" = "$e" ] || [[ "$e" == "$rel/"* ]]; then
-                conflicts+=( "$src and $roaming/${sources[j]} would both go to $d/home/$e" )
+            if [ "$rel" = "${destinations[j]}" ] || [[ "${destinations[j]}" == "$rel/"* ]]; then
+                conflicts+=( "$src and $roaming/${sources[j]} would both go to $d/home/${destinations[j]}" )
                 continue 2
             fi
-            if [[ "$rel" == "$e/"* ]]; then
-                inner="$roaming/${sources[j]}/${rel#"$e/"}"
+            if [[ "$rel" == "${destinations[j]}/"* ]]; then
+                tail="${rel#"${destinations[j]}/"}"
+                inner="$roaming/${sources[j]}/$tail"
+                if ! path_below_ok "$roaming/${sources[j]}" "$tail"; then
+                    conflicts+=( "$dest would be reached through a symbolic link, a file or a folder that cannot be read in $roaming/${sources[j]}" )
+                    continue 2
+                fi
                 if [ -e "$inner" ] || [ -L "$inner" ]; then
                     conflicts+=( "$src and $inner would both go to $dest" )
                     continue 2
                 fi
+                e="$(deepest_parent "$roaming/${sources[j]}" "$tail")"
             fi
         done
+        if [ ! -w "$e" ]; then
+            conflicts+=( "$dest cannot be made: $e cannot be written to" )
+            continue
+        fi
         moves+=( "$i" )
     done
     if [ "${#conflicts[@]}" -gt 0 ]; then
@@ -763,7 +812,11 @@ remove_prefix() {
         return 1
     fi
     for i in ${moves[@]+"${moves[@]}"}; do
-        src="$roaming/${sources[i]}"; dest="$d/home/${destinations[i]}"; label="${labels[i]}"
+        src="${from[i]}"; rel="${destinations[i]}"; dest="$d/home/$rel"; label="${labels[i]}"
+        # Looked at once more right before: nothing may have changed the way.
+        path_below_ok "$d/home" "$rel" && real_dir_below "$src" "$d" || {
+            echo "sandbox-game: $dest or $src is now reached through a symbolic link; stopped" >&2
+            return 1; }
         mkdir -p -- "${dest%/*}" || {
             echo "sandbox-game: cannot create ${dest%/*}; the prefix was left alone" >&2
             return 1; }

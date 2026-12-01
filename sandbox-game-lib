@@ -817,9 +817,16 @@ godot_user_path() {                            # $1 = path
 
 # Whether a game keeps user:// in a folder of its own (the project's
 # application/config/use_custom_user_dir) rather than below Godot/app_userdata,
-# which whatever handles the whole Godot folder covers already.
+# which whatever handles the whole Godot folder covers already. A folder in
+# Godot's is covered that way only when it has the same place in godot/ on
+# Linux; a feature override can name another there.
 godot_custom_user_dir() {                      # $1 = below %APPDATA%, $2 = below ~/.local/share
-    [ -n "$1" ] && [ -n "$2" ] && { [ "${1%%/*}" != Godot ] || [ "${2%%/*}" != godot ]; }
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    case "$1" in
+        Godot) [ "$2" != godot ] ;;
+        Godot/*) [ "$2" != "godot/${1#Godot/}" ] ;;
+        *) return 0 ;;
+    esac
 }
 
 # A Godot Windows export with nothing Linux to start instead: no .sh from
