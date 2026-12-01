@@ -717,7 +717,8 @@ def game_need(folder):
     installed (the runtime found, or "")}, or None for any other game."""
     if not os.path.isdir(folder):
         raise Failure(f"not a folder: {folder}")
-    status, out = lib(NEED_QUERY, os.path.abspath(folder), strip=False)
+    # Resolved as sandbox-game does: find does not descend into a link to a folder.
+    status, out = lib(NEED_QUERY, os.path.realpath(folder), strip=False)
     if status != 0:
         return None
     engine, version, reason, installed = (out.rstrip("\n").split("\t") + [""] * 4)[:4]

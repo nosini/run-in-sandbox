@@ -707,6 +707,22 @@ class GetRuntimeTests(unittest.TestCase):
         result = self.run_tool("--needs", str(other))
         self.assertEqual((result.returncode, result.stdout), (3, ""))
 
+    def test_needs_answers_alike_for_a_link_to_a_game_folder(self):
+        godot = self.godot_game()
+        renpy = self.base / "Novel"
+        for folder in ("renpy", "game"):
+            (renpy / folder).mkdir(parents=True)
+        (renpy / "Novel.py").write_text("")
+        (renpy / "Novel.exe").write_bytes(b"MZ")
+        (renpy / "renpy" / "vc_version.py").write_text("version = u'8.3.7.24061811'\n")
+        for game in (godot, renpy):
+            link = self.base / f"{game.name}-link"
+            link.symlink_to(game)
+            real = self.run_tool("--needs", str(game))
+            self.assertEqual(real.returncode, 0, real.stderr)
+            result = self.run_tool("--needs", str(link))
+            self.assertEqual((result.returncode, result.stdout), (0, real.stdout), result.stderr)
+
     def test_list_and_remove_only_touch_their_own_folders(self):
         self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
         self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
