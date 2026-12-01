@@ -201,12 +201,13 @@ def evb_exe(entries, magic=b"EVB\x00", sections=b".enigma1"):
     return header + magic + bytes(60) + main + bytes(table) + bytes(blobs)
 
 
-def nw_zip(files, names=None):
-    """A zip of FILES ({name: bytes}), as NW.js reads package.nw."""
+def nw_zip(files, method=zipfile.ZIP_DEFLATED):
+    """A zip of FILES ({name: bytes}, a name ending in a separator a folder),
+    as NW.js reads package.nw."""
     out = BytesIO()
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(out, "w", method) as archive:
         for name, data in files.items():
-            archive.writestr(name, data)
+            archive.writestr(zipfile.ZipInfo(name) if name.endswith(("/", "\\")) else name, data)
     return out.getvalue()
 
 
@@ -401,13 +402,65 @@ class UnpackTests(unittest.TestCase):
 
     def test_zip_names_that_leave_the_folder_are_refused(self):
         exe = self.base / "Game.exe"
-        for name in ("../up.txt", "a/../../up.txt", "C:x", ".evb-unpacked"):
+        for name in ("../up.txt", "a/../../up.txt", "C:x", ".evb-unpacked", "/up.txt", "\\up.txt",
+                     "Game.exe", "GAME.EXE/x"):
             with self.subTest(name=name):
                 exe.write_bytes(nw_exe({"package.json": b"{}", name: b"x"}))
                 result = self.unpack(exe)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(os.listdir(self.dest), [])
                 self.assertEqual(sorted(os.listdir(self.base)), ["Game.exe", "game"])
+
+    def test_a_package_nw_in_package_nw_is_refused(self):
+        # It would replace the zip in /game, which the next launch would then
+        # find changed and no zip.
+        package = self.base / "package.nw"
+        for name in ("package.nw", "Package.NW/index.html"):
+            with self.subTest(name=name):
+                content = nw_zip({"package.json": b"{}", name: b"x"})
+                package.write_bytes(content)
+                result = self.unpack(package)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("refusing the file name", result.stderr)
+                self.assertEqual(os.listdir(self.dest), [])
+                self.assertEqual(package.read_bytes(), content)
+
+    def test_folders_written_with_windows_separators_unpack(self):
+        package = self.base / "package.nw"
+        package.write_bytes(nw_zip({"package.json": b"{}", "data\\": b"", "data\\scenario\\": b"",
+                                    "data\\scenario\\first.ks": b"*start"}))
+        result = self.unpack(package)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.dest / "data/scenario/first.ks").read_bytes(), b"*start")
+
+    def test_an_apps_own_locales_folder_is_unpacked_from_a_zip(self):
+        # Beside an EVB package's .exe, locales/ is the Windows NW.js's; in a
+        # zip, which holds only the app, it is the game's.
+        package = self.base / "package.nw"
+        package.write_bytes(nw_zip({"package.json": b"{}", "locales/en.json": b"{}"}))
+        result = self.unpack(package)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.dest / "locales/en.json").is_file())
+
+    def test_damaged_or_unreadable_zips_fail_without_a_traceback(self):
+        package = self.base / "package.nw"
+        # Deflated data that does not inflate: its first block of a type
+        # that does not exist.
+        content = bytearray(nw_zip({"package.json": b"{}", "big.txt": b"text " * 1000}))
+        at = content.index(b"big.txt") + len(b"big.txt")
+        content[at] = 0xff
+        # A zip version zipfile does not know.
+        newer = bytearray(nw_zip({"package.json": b"{}"}))
+        newer[newer.index(b"PK\x01\x02") + 6] = 64
+        # LZMA, whose header may ask for any amount of memory.
+        lzma = nw_zip({"package.json": b"{}"}, zipfile.ZIP_LZMA)
+        for what, data, code in (("deflate", content, 1), ("version", newer, evb.NOT_EVB), ("lzma", lzma, 1)):
+            with self.subTest(what=what):
+                package.write_bytes(bytes(data))
+                result = self.unpack(package)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse((self.dest / ".evb-unpacked").exists())
 
     def test_a_zip_whose_data_lies_is_refused(self):
         data = bytearray(nw_exe({"package.json": b"{}", "big.bin": b"\0" * 100000}))

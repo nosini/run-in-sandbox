@@ -33,6 +33,7 @@ import stat
 import struct
 import sys
 import zipfile
+import zlib
 
 MAGIC = b"EVB\x00"
 NOT_EVB = 3
@@ -59,6 +60,9 @@ COPY = 1024 * 1024
 # never sits there under these names, and the Linux runtime brings its own.
 RUNTIME_SUFFIXES = (".exe", ".dll", ".pak")
 RUNTIME_FOLDERS = ("locales", "swiftshader")
+# What NW.js itself reads a zip with; zipfile would also take LZMA, whose
+# header may ask for any amount of memory.
+ZIP_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
 
 
 class NotEVB(Exception):
@@ -384,16 +388,20 @@ def zip_archive(packed, data):
             raise Corrupt("zip directory larger than any game needs")
         zip_entries(data, end)
         return zipfile.ZipFile(packed)
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, struct.error):
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, struct.error,
+            NotImplementedError, UnicodeDecodeError):
         raise NotEVB() from None
 
 
-def zip_tree(archive):
-    """The zip's files as read_tree's nested folders, checked whole."""
+def zip_tree(archive, own):
+    """The zip's files as read_tree's nested folders, checked whole. None may
+    take the place of OWN, the zip's own file name, beside which they go."""
     root = {}
     total = 0
     for info in archive.infolist():
-        # Windows tools may write either separator.
+        # Windows tools may write either separator, but never at the start.
+        if info.filename.startswith(("/", "\\")):
+            raise Corrupt(f"refusing the file name {info.filename!r}")
         parts = [part for part in info.filename.replace("\\", "/").split("/") if part]
         if not parts:
             continue
@@ -402,8 +410,9 @@ def zip_tree(archive):
         for part in parts:
             if not valid_name(part):
                 raise Corrupt(f"refusing the file name {info.filename!r}")
-        # As extract() would, but before anything is written.
-        if parts[0].casefold() == MARKER:
+        # As extract() would, but before anything is written. A package.nw
+        # in package.nw would replace it in /game and fail the next launch.
+        if parts[0].casefold() in (MARKER, own.casefold()):
             raise Corrupt(f"refusing the file name {info.filename!r}")
         folder = root
         for part in parts[:-1]:
@@ -411,12 +420,14 @@ def zip_tree(archive):
             if not isinstance(folder, dict):
                 raise Corrupt(f"{info.filename}: a file where a folder goes")
         name = parts[-1]
-        if info.is_dir():
+        if info.filename.endswith(("/", "\\")):
             if not isinstance(folder.setdefault(name, {}), dict):
                 raise Corrupt(f"{info.filename}: a file where a folder goes")
             continue
         if info.flag_bits & 0x1:
             raise Corrupt(f"{info.filename}: encrypted")
+        if info.compress_type not in ZIP_METHODS:
+            raise Corrupt(f"{info.filename}: compressed in a way NW.js does not read")
         if isinstance(folder.get(name), dict):
             raise Corrupt(f"{info.filename}: a file where a folder goes")
         total += info.file_size
@@ -442,7 +453,8 @@ def file_data(data, node, write):
             with node.archive.open(node.info) as source:
                 while block := source.read(COPY):
                     write(block)
-        except (zipfile.BadZipFile, EOFError, NotImplementedError, RuntimeError) as error:
+        except (zipfile.BadZipFile, EOFError, NotImplementedError, RuntimeError, zlib.error,
+                struct.error, UnicodeDecodeError) as error:
             raise Corrupt(f"{node.info.filename}: {error}") from None
         return
     name, _, _, offset, original, stored = node
@@ -500,12 +512,14 @@ def write_file(parent, name, data, node):
         os.close(fd)
 
 
-def runtime_file(name, is_folder):
+def runtime_file(name, is_folder, folders):
     lower = name.casefold()
-    return lower in RUNTIME_FOLDERS if is_folder else lower.endswith(RUNTIME_SUFFIXES)
+    return lower in folders if is_folder else lower.endswith(RUNTIME_SUFFIXES)
 
 
-def extract(data, children, folder, path="", top=True):
+def extract(data, children, folder, path="", top=True, folders=RUNTIME_FOLDERS):
+    """Write CHILDREN into FOLDER, all but the Windows NW.js's own files at the
+    top, and of its folders those named in FOLDERS."""
     for name, child in children:
         is_folder = isinstance(child, list)
         if not valid_name(name):
@@ -515,7 +529,7 @@ def extract(data, children, folder, path="", top=True):
         if top and name.casefold() == MARKER:
             raise Corrupt(f"refusing the file name {name!r}")
         where = f"{path}{name}"
-        if top and runtime_file(name, is_folder):
+        if top and runtime_file(name, is_folder, folders):
             continue
         if is_folder:
             inner = open_folder(folder, name)
@@ -566,17 +580,20 @@ def packed_exe(path):
         raise
 
 
-def packed_tree(packed, data):
-    """What PACKED carries for its own folder: an EVB package's, else its zip's.
+def packed_tree(packed, data, own):
+    """What PACKED, named OWN, carries for its own folder: an EVB package's,
+    else its zip's, and which folders at its top are the runtime's. A zip
+    holds only the app: the runtime is beside it, and a locales/ in it the
+    app's own.
     Only an .exe with EVB's section is read as one, as the launcher finds it:
     "EVB\\0" may be anywhere in another's data, the Windows NW.js among it."""
     if EVB_SECTION in data[:4096]:
         try:
-            return contents(read_tree(data))
+            return contents(read_tree(data)), RUNTIME_FOLDERS
         except NotEVB:
             pass
     packed.seek(0)
-    return zip_tree(zip_archive(packed, data))
+    return zip_tree(zip_archive(packed, data), own), ()
 
 
 def main(arguments):
@@ -590,7 +607,7 @@ def main(arguments):
     with packed:
         with mmap.mmap(packed.fileno(), 0, access=mmap.ACCESS_READ) as data:
             if show:
-                listing(packed_tree(packed, data))
+                listing(packed_tree(packed, data, os.path.basename(arguments[0]))[0])
                 return 0
             dest = os.open(arguments[1], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             try:
@@ -607,9 +624,9 @@ def main(arguments):
                             return 0
                 except (OSError, ValueError):
                     pass
-                children = packed_tree(packed, data)
+                children, folders = packed_tree(packed, data, marker["exe"])
                 print(f"sandbox-evb-unpack: unpacking {marker['exe']}", file=sys.stderr)
-                extract(data, children, dest)
+                extract(data, children, dest, folders=folders)
                 temporary = f".evb-{os.getpid()}.tmp"
                 try:
                     os.unlink(temporary, dir_fd=dest)
