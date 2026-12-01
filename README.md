@@ -936,8 +936,8 @@ come up as a notification a few seconds into a launch that is going well.
 MangoHud, HDR, network, gamescope resolution and fullscreen, and engine settings.
 When a Windows `.exe` is present, **Launch with** offers **Automatic** and
 **Proton (Windows .exe)**. Proton skips
-NW.js, mkxp-z, PGMMV, the Ren'Py SDK runtime and native `.sh` launchers and
-runs the Windows executable.
+NW.js, mkxp-z, PGMMV, the Ren'Py SDK runtime, the Godot Linux runtime and
+native `.sh` launchers and runs the Windows executable.
 This choice is saved per game or as the library-wide default; choose Automatic
 for an individual game to override a default that forces Proton. The Windows
 executable still gets a picker when several candidates remain.
@@ -947,8 +947,9 @@ one choice, each entry saying what happens: native Wayland; native Wayland in
 gamescope; X11 in gamescope (private Xwayland); or the host X server. Only
 what the game can do is offered — a Windows game does not get Wayland in
 gamescope, which Wine's Wayland driver cannot use, a Ren'Py build without
-SDL's Wayland driver gets only the X11 entries, and so does a Godot build
-before 4.3 — and a setting it cannot have
+SDL's Wayland driver gets only the X11 entries, and so does a Godot export for
+Windows built before 4.3 when it runs on the official Linux runtime — and a
+setting it cannot have
 opens as what it gets instead. The Proton version and mod loaders are asked for
 Windows games only; the NW.js version, whether file names ignore case, and what
 WebGL runs on, for RPG Maker MV/MZ only. Kawariki is asked for mkxp-z games.
@@ -1360,7 +1361,7 @@ settings and the selected display variables. Tokens, session-bus addresses and
 loader overrides are not inherited; pass necessary game-specific settings with
 `--env KEY=VALUE`. Variables read on the host still work: the runtime
 discovery ones (`PROTON_DIR`, `MKXP_DIR`, `KAWARIKI_DIR`, `NWJS_DIR`,
-`GODOT_RUNTIME`), `SANDBOX_TOOLS_DIR`,
+`RENPY_SDK_DIR`, `GODOT_RUNTIME`), `SANDBOX_TOOLS_DIR`,
 `SANDBOX_SECCOMP`, `SANDBOX_GPU_CARD` and `SANDBOX_X11_TIMEOUT`, and
 `MANGOHUD=1` still selects the overlay.
 

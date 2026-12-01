@@ -1430,7 +1430,7 @@ Examples
   sandbox-game --pgmmv ~/Games/SomePixelGameMakerGame
   sandbox-game --godot ~/Games/SomeWindowsOnlyGodotGame
 
-Read on the host: PROTON_DIR, MKXP_DIR, KAWARIKI_DIR, PGMMV_DIR, NWJS_DIR, DOTNET_ROOT, GODOT_RUNTIME, SANDBOX_TOOLS_DIR,
+Read on the host: PROTON_DIR, MKXP_DIR, KAWARIKI_DIR, PGMMV_DIR, NWJS_DIR, DOTNET_ROOT, RENPY_SDK_DIR, GODOT_RUNTIME, SANDBOX_TOOLS_DIR,
 SANDBOX_SECCOMP=log, SANDBOX_SECCOMP_POLICY=allowlist, SANDBOX_GPU_CARD=1,
 SANDBOX_SEPARATE_UID=1, SANDBOX_X11_TIMEOUT=SECONDS, MANGOHUD=1. Sound is playback only
 once `install.sh --restrict-audio` has set that up.

@@ -265,8 +265,12 @@ _sandbox_game()
                     ${versions[@]+"${versions[@]}"}
             fi
             return ;;
-        --mkxp | --pgmmv | --renpy | --godot | --dotnet)
+        --mkxp | --pgmmv | --renpy | --dotnet)
             ((split_here)) && { _sandbox_game_filedir -d; return; } ;;
+        --godot)
+            # =RUNTIME is a runtime file or a template folder; after a space
+            # the next word is GAMEDIR, so options and folders are offered below.
+            ((split_here)) && { _sandbox_game_filedir; return; } ;;
     esac
     # --ro's second argument is a path inside the sandbox: nothing to offer.
     if ((cword >= 3)) && [[ ${words[cword - 2]} == --ro ]]; then

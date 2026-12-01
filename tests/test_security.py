@@ -322,6 +322,7 @@ class HostPythonTests(unittest.TestCase):
                "get-satellite.sh", "completions/sandbox-game", "completions/sandbox-attach")
     PYTHON_SCRIPTS = ("sandbox-seccomp", "sandbox-landlock", "sandbox-uid", "sandbox-game-icon",
                       "sandbox-game-dialog", "sandbox-manager", "sandbox-get-runtime",
+                      "sandbox-evb-unpack", "sandbox-godot-pack",
                       "systemd-backend/install-systemd.py")
 
     def test_every_python3_run_is_isolated(self):
@@ -2550,6 +2551,51 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertEqual(args[-1], "/game/Game.exe")
         self.assertNotIn("SDK", note)
 
+    def test_godot_windows_export_launches_natively_once_its_runtime_is_there(self):
+        self.godot_windows_release("4.2.2")
+        bindir = self.home / ".local" / "bin"
+        bindir.mkdir(parents=True)
+        helpers = self.home / ".local" / "lib" / "sandbox-game"
+        helpers.mkdir(parents=True)
+        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        recorded = self.base / "launched"
+        notes = self.base / "notes"
+        stub = bindir / "sandbox-game"
+        stub.write_text('#!/bin/sh\n'
+                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'printf "%s\\n" "$@" > "{recorded}"\n')
+        stub.chmod(0o755)
+        notify = bindir / "notify-send"
+        notify.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{notes}"\n')
+        notify.chmod(0o755)
+        self.env["PATH"] = f"{bindir}:/usr/bin:/bin"
+        def launch(selection):
+            notes.unlink(missing_ok=True)
+            self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(selection)
+            result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return recorded.read_text().splitlines(), notes.read_text()
+        # Without the runtime: Proton, as before, and a note on how to do better.
+        for selection in (self.game, self.game / "Game.exe"):
+            with self.subTest(selection=selection, runtime=False):
+                args, note = launch(selection)
+                self.assertIn("--proton", args)
+                self.assertNotIn("--godot", args)
+                self.assertEqual(args[-1], "/game/Game.exe")
+                self.assertIn("Godot 4.2.2 runtime", note)
+        # With it: natively, the runtime being the program.
+        self.godot_runtime("4.2.2")
+        for selection in (self.game, self.game / "Game.exe"):
+            with self.subTest(selection=selection, runtime=True):
+                args, note = launch(selection)
+                self.assertIn("--godot", args)
+                self.assertNotIn("--proton", args)
+                self.assertEqual(args[-1], str(self.game))
+                self.assertNotIn("runtime", note)
+                combos, _ = self.preferences([], selection, gamedir=self.game)
+                self.assertNotIn("Proton version", combos)
+
     def test_renpy_windows_release_runs_on_its_sdks_runtime(self):
         self.renpy_windows_release()
         sdk = self.renpy_sdk()
@@ -2724,6 +2770,19 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertFalse([t for t in triples
                           if t[:2] == ["--ro-bind", str(self.game / "Game.pck")]])
         self.assertNotIn(pack_bind, triples)
+
+    def test_godot_windows_export_with_an_embedded_pack_runs_on_its_runtime(self):
+        # The pack lives at the end of the .exe, so that is what is bound at
+        # the name the runtime looks for: /game/Game.pck.
+        self.godot_windows_release("4.4.1", pack="embedded")
+        _, runtime = self.godot_runtime("4.4.1")
+        args = self.recorded_args("--godot", "--headless")
+        triples = [args[i:i + 3] for i in range(len(args))]
+        self.assertIn(["--ro-bind", str(runtime), "/game/Game.x86_64"], triples)
+        self.assertIn(["--ro-bind", str(self.game / "Game.exe"), "/game/Game.pck"],
+                      triples)
+        command = len(args) - 1 - args[::-1].index("/game/Game.x86_64")
+        self.assertEqual(args[command:], ["/game/Game.x86_64", "/bin/true"])
 
     def test_godot_saves_from_proton_are_bound_where_linux_looks(self):
         # Proton runs kept user:// in the prefix's AppData/Roaming: below

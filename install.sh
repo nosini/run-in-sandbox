@@ -6,7 +6,7 @@
 #   Install sandbox-game, sandbox-attach, sandbox-manager and
 #   sandbox-get-runtime into ~/.local/bin, their helpers
 #   (sandbox-seccomp, sandbox-landlock, sandbox-game-lib, nwjs-casefold.js,
-#   sandbox-evb-unpack) into
+#   sandbox-evb-unpack, sandbox-godot-pack) into
 #   ~/.local/lib/sandbox-game, and the Nautilus scripts, for the current user.
 #   No root needed; nothing outside ~/.local is touched.
 #   The separate --systemd-backend mode installs administrator services and

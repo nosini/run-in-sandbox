@@ -1274,6 +1274,17 @@ class CompletionTests(ScriptTestCase):
                                        "sandbox-game",
                                        f"--godot={self.base}/god"),
                          [str(godot_dir)])
+        # --godot=RUNTIME also takes a runtime file, not only a folder.
+        runtime = self.base / "Godot_v4.3-stable_linux.x86_64"
+        runtime.write_text("", encoding="utf-8")
+        self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
+                                       "sandbox-game",
+                                       f"--godot={self.base}/Godot_v4"),
+                         [str(runtime)])
+        # After a space the next word is the game folder, or another option.
+        self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
+                                       "sandbox-game", "--godot", "--headl"),
+                         ["--headless"])
         # A path value that names nothing completes no runner either.
         self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
                                        "sandbox-game", "--proton=/path"),

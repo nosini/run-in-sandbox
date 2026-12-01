@@ -588,6 +588,10 @@ class GetRuntimeTests(unittest.TestCase):
             ("link then through it", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
                 dict(name="renpy-8.3.7-sdk/up", kind=tarfile.SYMTYPE, link="../../../.."),
             ]), "link out of the SDK folder"),
+            ("hard link outside", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
+                dict(name="renpy-8.3.7-sdk/out", kind=tarfile.LNKTYPE,
+                     link="../../outside"),
+            ]), "link out of the SDK folder"),
             # Without tarfile's data filter, a link replaced by a second
             # one under the same name was checked from where the first led.
             ("link replaced", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
@@ -636,6 +640,20 @@ class GetRuntimeTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertEqual(list(self.data.iterdir()), [])
                 self.assertFalse(outside.exists())
+
+    def test_renpy_hard_links_inside_the_sdk_are_unpacked(self):
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
+            dict(name="renpy-8.3.7-sdk/shared", data=b"shared contents"),
+            dict(name="renpy-8.3.7-sdk/copied", kind=tarfile.LNKTYPE,
+                 link="renpy-8.3.7-sdk/shared"),
+        ]))
+        result = self.run_tool("renpy", "8.3.7")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sdk = self.data / "renpy-8.3.7-sdk"
+        self.assertEqual((sdk / "shared").read_bytes(), b"shared contents")
+        self.assertEqual((sdk / "copied").read_bytes(), b"shared contents")
+        self.assertEqual((sdk / "shared").stat().st_ino,
+                         (sdk / "copied").stat().st_ino)
 
     def test_renpy_top_folders_that_remove_and_list_could_not_handle_get_another_name(self):
         for top in ("renpy", "renpy-8.3.7\tbad", "renpy-8.3.7\nbad", "renpy-"):
