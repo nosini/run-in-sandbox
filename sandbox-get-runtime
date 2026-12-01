@@ -17,9 +17,11 @@ next start; Refresh library updates its label in the manager.
   download, not a forged one: that rests on HTTPS to GitHub alone. The
   release's SHA512-SUMS.txt covers the whole zip only, and comes from the
   same GitHub release over the same HTTPS, so it would add no assurance.
-- Ren'Py: the SDK archive is downloaded, checked against the SHA-256 the
-  release's checksums.txt gives (old releases without one get a note; one
-  that lists sums but not this archive's stops it), and
+- Ren'Py: the release's checksums.txt must carry a valid signature from
+  Ren'Py's release key (renpy-release-key.asc; every release since 6.99.12
+  has one; checked with gpgv). The SDK archive is then downloaded, checked
+  against the SHA-256 that signed text gives (releases before 6.99.12 were
+  never signed: one without sums gets a note), and
   unpacked into ~/.local/share/renpy-VERSION-sdk/, every entry checked to
   stay inside that folder.
 
@@ -38,8 +40,10 @@ For Sandbox Manager, and anything else that wants to ask:
 
 Nothing is run from what is downloaded. SANDBOX_GODOT_DOWNLOADS and
 SANDBOX_RENPY_DOWNLOADS replace the download sites (godot-builds' release
-download URL and renpy.org/dl), for a mirror.
+download URL and renpy.org/dl), for a mirror. SANDBOX_RENPY_KEY names another
+key file to check Ren'Py's checksums.txt against, whichever key it holds.
 """
+import base64
 import hashlib
 import io
 import os
@@ -56,6 +60,10 @@ import zipfile
 from pathlib import Path
 
 GODOT_DOWNLOADS = "https://github.com/godotengine/godot-builds/releases/download"
+# Ren'Py's release key (renpy-release-key.asc beside this or with the other
+# helpers): it signs each release's checksums.txt since 6.99.12.
+RENPY_KEY_FINGERPRINT = "FAFD149844CD47EA464BA5C810B3CD3B7EB31D66"
+RENPY_SIGNED_SINCE = (6, 99, 12)
 RENPY_DOWNLOADS = "https://www.renpy.org/dl"
 USER_AGENT = "sandbox-get-runtime"
 CHUNK = 4 << 20
@@ -269,6 +277,14 @@ def find_lib():
     raise Failure("sandbox-game-lib not found; run install.sh")
 
 
+def find_helper_file(name):
+    for folder in (Path(os.path.realpath(__file__)).parent,
+                   Path.home() / ".local/lib/sandbox-game"):
+        if (folder / name).is_file():
+            return folder / name
+    raise Failure(f"{name} not found; run install.sh")
+
+
 def lib(script, *args, strip=True):
     """Run SCRIPT in bash with sandbox-game-lib sourced; ARGS are $2 on.
     Returns (exit status, stdout)."""
@@ -425,6 +441,78 @@ def sha256_of(checksums, name):
     return "" if listed else None
 
 
+def dearmor(text):
+    """The key block of an ASCII-armored key file, as binary (gpgv before
+    2.3 reads no armored keyring)."""
+    lines = text.splitlines()
+    try:
+        start = lines.index("-----BEGIN PGP PUBLIC KEY BLOCK-----")
+        end = lines.index("-----END PGP PUBLIC KEY BLOCK-----", start)
+    except ValueError:
+        raise Failure("the Ren'Py release key file holds no key") from None
+    body = lines[start + 1:end]
+    while body and ":" in body[0]:
+        body = body[1:]                          # armor headers
+    return base64.b64decode("".join(line for line in body
+                                    if line.strip() and not line.startswith("=")))
+
+
+def renpy_signed(folder):
+    """Whether Ren'Py signed FOLDER's checksums.txt: every release since
+    6.99.12."""
+    return tuple(int(part) for part in folder.split(".")) >= RENPY_SIGNED_SINCE
+
+
+def vouched_checksums(checksums, folder, stage):
+    """The part of a release's checksums.txt its signature covers. From
+    6.99.12 on every release's is signed with Ren'Py's release key: anything
+    else -- none at all, unsigned, another key, text outside what is signed
+    -- is refused, and None means this folder has no checksums to trust.
+    Releases before that were never signed: their file is taken as it is."""
+    if not renpy_signed(folder):
+        return checksums
+    if checksums is None:
+        return None
+    if "-----BEGIN PGP SIGNED MESSAGE-----" not in checksums:
+        raise Failure(f"Ren'Py {folder}'s checksums.txt is not signed, as every release's "
+                      "since 6.99.12 is; not installing it")
+    gpgv = shutil.which("gpgv") or shutil.which("gpgv2")
+    if gpgv is None:
+        raise Failure("checking the Ren'Py SDK's signature needs gpgv "
+                      "(openSUSE: gpg2, Debian and Ubuntu: gpgv, Fedora: gnupg2)")
+    key_file = Path(os.environ.get("SANDBOX_RENPY_KEY") or find_helper_file("renpy-release-key.asc"))
+    check = Path(tempfile.mkdtemp(prefix="signature-", dir=stage))
+    (check / "key.gpg").write_bytes(dearmor(key_file.read_text(encoding="ascii", errors="replace")))
+    (check / "checksums.txt").write_bytes(checksums.encode("utf-8"))
+    # The signed text comes on stdout: gpgv 2.5 leaves --output FILE as
+    # FILE.part. Its status lines, a few hundred bytes, come on a pipe of
+    # their own, read once it has exited.
+    status_read, status_write = os.pipe()
+    try:
+        result = subprocess.run([gpgv, "--keyring", str(check / "key.gpg"),
+                                 "--status-fd", str(status_write), "--output", "-",
+                                 str(check / "checksums.txt")],
+                                env={**os.environ, "GNUPGHOME": str(check)},
+                                stdin=subprocess.DEVNULL, capture_output=True,
+                                pass_fds=(status_write,), timeout=60)
+        os.close(status_write)
+        status_write = None
+        with os.fdopen(status_read, "rb") as status_file:
+            status_read = None
+            status = status_file.read(1 << 20).decode("utf-8", "replace")
+    finally:
+        for fd in (status_read, status_write):
+            if fd is not None:
+                os.close(fd)
+    signers = [line.split()[-1] for line in status.splitlines()
+               if line.startswith("[GNUPG:] VALIDSIG ")]
+    want = None if os.environ.get("SANDBOX_RENPY_KEY") else RENPY_KEY_FINGERPRINT
+    if result.returncode != 0 or not signers or (want and any(s != want for s in signers)):
+        raise Failure(f"Ren'Py {folder}'s checksums.txt is not signed with Ren'Py's release "
+                      "key; not installing it")
+    return result.stdout.decode("utf-8", "replace")
+
+
 def inside(path, root):
     return path == root or path.startswith(root + os.sep)
 
@@ -503,7 +591,12 @@ def get_renpy(text):
     try:
         archive_path = stage / "sdk.tar.bz2"
         for folder in renpy_folders(text, base):
-            checksums = fetch_text(f"{base}/{folder}/checksums.txt")
+            # Checked before the archive is fetched: a folder without signed
+            # sums where there must be some is no download to make.
+            checksums = vouched_checksums(fetch_text(f"{base}/{folder}/checksums.txt"),
+                                          folder, stage)
+            if checksums is None and renpy_signed(folder):
+                continue
             for flavour in flavours:
                 name = f"renpy-{folder}-{flavour}.tar.bz2"
                 url = f"{base}/{folder}/{name}"
@@ -514,7 +607,8 @@ def get_renpy(text):
                 continue
             break
         else:
-            raise Failure(f"no Ren'Py {release} SDK found under {base}/; check the version")
+            raise Failure(f"no Ren'Py {release} SDK with its checksums.txt found under {base}/; "
+                          "check the version")
 
         want = sha256_of(checksums or "", name)
         if want == "":

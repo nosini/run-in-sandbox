@@ -24,6 +24,38 @@ from test_scripts_and_completions import godot_pack  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCH = os.uname().machine
+# Made-up signing keys standing in for Ren'Py's release key ("renpy") and
+# someone else's ("other"): uid -> armored public key file. setUpModule.
+KEYS = {}
+GNUPG = None
+
+
+def gpg(*args, **kwargs):
+    return subprocess.run(["gpg", "--batch", "--quiet", "--homedir", GNUPG, *args],
+                          check=True, capture_output=True, **kwargs).stdout
+
+
+def setUpModule():
+    global GNUPG
+    if not shutil.which("gpg") or not (shutil.which("gpgv") or shutil.which("gpgv2")):
+        raise unittest.SkipTest("needs gpg and gpgv")
+    GNUPG = tempfile.mkdtemp(prefix="sgr-gpg-")
+    for uid in ("renpy", "other"):
+        gpg("--passphrase", "", "--quick-gen-key", f"{uid}@test.invalid", "ed25519", "sign", "never")
+        KEYS[uid] = Path(GNUPG) / f"{uid}.asc"
+        KEYS[uid].write_bytes(gpg("--armor", "--export", f"{uid}@test.invalid"))
+
+
+def tearDownModule():
+    if GNUPG:
+        subprocess.run(["gpgconf", "--homedir", GNUPG, "--kill", "all"], capture_output=True)
+        shutil.rmtree(GNUPG, ignore_errors=True)
+
+
+def signed(text, key="renpy"):
+    """TEXT clearsigned as renpy.org signs its checksums.txt."""
+    return gpg("--local-user", f"{key}@test.invalid", "--clearsign",
+               input=text.encode()).decode()
 
 
 class Site(http.server.ThreadingHTTPServer):
@@ -117,10 +149,10 @@ def sdk_tar(top, version, extra=()):
     return out.getvalue()
 
 
-def checksums(name, data):
-    return (f"-----BEGIN PGP SIGNED MESSAGE-----\n\n# md5\n"
-            f"{hashlib.md5(data).hexdigest()} {name}\n\n# sha256\n"
-            f"{hashlib.sha256(data).hexdigest()} {name}\n")
+def checksums(name, data, key="renpy"):
+    text = (f"# md5\n{hashlib.md5(data).hexdigest()} {name}\n\n"
+            f"# sha256\n{hashlib.sha256(data).hexdigest()} {name}\n")
+    return signed(text, key) if key else text
 
 
 class GetRuntimeTests(unittest.TestCase):
@@ -139,6 +171,7 @@ class GetRuntimeTests(unittest.TestCase):
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home),
                     "SANDBOX_GODOT_DOWNLOADS": f"{url}/godot",
                     "SANDBOX_RENPY_DOWNLOADS": f"{url}/renpy",
+                    "SANDBOX_RENPY_KEY": str(KEYS["renpy"]),
                     "SANDBOX_GODOT_PACK": str(ROOT / "sandbox-godot-pack")}
 
     def run_tool(self, *args):
@@ -154,11 +187,12 @@ class GetRuntimeTests(unittest.TestCase):
         name = f"Godot_v{tag}_export_templates.tpz"
         self.site.files[f"/godot/{tag}/{name}"] = data
 
-    def serve_renpy(self, folder, data, sums=True, flavour="sdk"):
+    def serve_renpy(self, folder, data, sums=True, flavour="sdk", key="renpy"):
         name = f"renpy-{folder}-{flavour}.tar.bz2"
         self.site.files[f"/renpy/{folder}/{name}"] = data
         if sums:
-            self.site.files[f"/renpy/{folder}/checksums.txt"] = checksums(name, data).encode()
+            self.site.files[f"/renpy/{folder}/checksums.txt"] = \
+                checksums(name, data, key).encode()
 
     # ---- Godot --------------------------------------------------------------
 
@@ -293,27 +327,93 @@ class GetRuntimeTests(unittest.TestCase):
         # sha256sum's binary-mode *NAME, and the digest in capitals.
         self.serve_renpy("8.3.7", data, sums=False)
         self.site.files["/renpy/8.3.7/checksums.txt"] = \
-            f"# sha256\n{digest.upper()} *{name}\n".encode()
+            signed(f"# sha256\n{digest.upper()} *{name}\n").encode()
         result = self.run_tool("renpy", "8.3.7")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("HTTPS alone", result.stderr)
         shutil.rmtree(self.data / "renpy-8.3.7-sdk")
         # Sums listed, none for this archive: not installed.
         self.site.files["/renpy/8.3.7/checksums.txt"] = \
-            f"# sha256\n{digest} renpy-8.3.7-sdkarm.tar.bz2\n".encode()
+            signed(f"# sha256\n{digest} renpy-8.3.7-sdkarm.tar.bz2\n").encode()
         result = self.run_tool("renpy", "8.3.7")
         self.assertEqual(result.returncode, 1)
         self.assertIn("none for renpy-8.3.7-sdk.tar.bz2", result.stderr)
         self.assertEqual(list(self.data.iterdir()), [])
 
     def test_renpy_build_folders_are_found_from_the_index(self):
-        # 6.99.14.3 is its own download folder; a game says 6.99.14.
+        # 6.99.14.3 is its own download folder; a game says 6.99.14. One
+        # without signed sums is passed over: every release since 6.99.12
+        # has them.
         self.serve_renpy("6.99.14.1", sdk_tar("renpy-6.99.14.1-sdk", "6.99.14.1"))
         self.serve_renpy("6.99.14.3", sdk_tar("renpy-6.99.14.3-sdk", "6.99.14.3"), sums=False)
         result = self.run_tool("renpy", "6.99.14")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.data / "renpy-6.99.14.1-sdk" / "renpy.sh").is_file())
+        self.assertFalse((self.data / "renpy-6.99.14.3-sdk").exists())
+
+    def test_renpy_releases_before_signing_take_unsigned_or_no_sums(self):
+        self.serve_renpy("6.99.11", sdk_tar("renpy-6.99.11-sdk", "6.99.11.1"), key=None)
+        result = self.run_tool("renpy", "6.99.11")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("HTTPS alone", result.stderr)
+        self.serve_renpy("6.18.3", sdk_tar("renpy-6.18.3-sdk", "6.18.3.1"), sums=False)
+        result = self.run_tool("renpy", "6.18.3")
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("publishes no SHA-256", result.stderr)
-        self.assertTrue((self.data / "renpy-6.99.14.3-sdk" / "renpy.sh").is_file())
+
+    def test_renpy_checksums_need_the_release_key_signature(self):
+        data = sdk_tar("renpy-8.3.7-sdk", "8.3.7.1")
+        name = "renpy-8.3.7-sdk.tar.bz2"
+        honest = f"# sha256\n{hashlib.sha256(data).hexdigest()} {name}\n"
+        stale = signed(f"# sha256\n{hashlib.sha256(b'old').hexdigest()} {name}\n")
+        cases = [
+            ("unsigned", honest, "is not signed, as every release's"),
+            ("another key", signed(honest, "other"), "not signed with Ren'Py's release key"),
+            ("altered", signed(honest).replace(name, name.replace("8.3.7", "8.3.8"), 1),
+             "not signed with Ren'Py's release key"),
+            # Only the signed text counts, not what is added around it.
+            ("added after", stale + honest, "does not match the SHA-256"),
+            ("missing", None, "no Ren'Py 8.3.7 SDK with its checksums.txt"),
+        ]
+        for label, sums, message in cases:
+            with self.subTest(label):
+                self.serve_renpy("8.3.7", data, sums=False)
+                if sums is None:
+                    self.site.files.pop("/renpy/8.3.7/checksums.txt", None)
+                else:
+                    self.site.files["/renpy/8.3.7/checksums.txt"] = sums.encode()
+                result = self.run_tool("renpy", "8.3.7")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_renpy_without_gpgv_downloads_nothing(self):
+        bin_dir = self.base / "bin"
+        bin_dir.mkdir()
+        for folder in ("/bin", "/usr/bin"):
+            for entry in os.listdir(folder):
+                if not entry.startswith("gpgv") and not (bin_dir / entry).exists():
+                    (bin_dir / entry).symlink_to(Path(folder) / entry)
+        self.env["PATH"] = str(bin_dir)
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        result = self.run_tool("renpy", "8.3.7")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("needs gpgv", result.stderr)
+        self.assertFalse([path for path, _ in self.site.requests if path.endswith(".tar.bz2")])
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_renpy_release_key_is_shipped_and_used(self):
+        # The key file beside the tool is Ren'Py's own; without
+        # SANDBOX_RENPY_KEY it is the one checked against.
+        tool = (ROOT / "sandbox-get-runtime").read_text()
+        fingerprint = re.search(r'RENPY_KEY_FINGERPRINT = "([0-9A-F]{40})"', tool)[1]
+        listed = gpg("--with-colons", "--show-keys", str(ROOT / "renpy-release-key.asc")).decode()
+        self.assertEqual(re.findall(r"^fpr:+([0-9A-F]{40}):", listed, re.M)[0], fingerprint)
+        del self.env["SANDBOX_RENPY_KEY"]
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        result = self.run_tool("renpy", "8.3.7")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("not signed with Ren'Py's release key", result.stderr)
 
     def test_renpy_archives_that_do_not_fit_install_nothing(self):
         good = sdk_tar("renpy-8.3.7-sdk", "8.3.7.1")

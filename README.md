@@ -330,6 +330,7 @@ working directory.
 | Tab completion in bash | `bash-completion` | installed by default on most distributions; the completions are loaded through it |
 | `SANDBOX_SEPARATE_UID=1` | `newuidmap`, `newgidmap`, `nsenter`, `setfacl`, `fuse-overlayfs` | `uidmap` on Debian and Ubuntu; see [A uid of its own](#a-uid-of-its-own) |
 | `--net` | `pasta` and `ip` | `passt` and `iproute2`; `pasta` is often already there as podman's network backend |
+| Ren'Py SDK downloads (`sandbox-get-runtime`) | `gpgv` | `gpgv` on Debian and Ubuntu, `gnupg2` on Fedora, `gpg2` on openSUSE; checks the release's signature, and without it nothing is downloaded |
 | `--dotnet` | a .NET runtime | the distribution's package, or Microsoft's install script into `~/.dotnet` |
 | playback-only sound (`install.sh --restrict-audio`) | PipeWire 1.6.6 or later with `pipewire-pulse`, WirePlumber 0.5 with permission managers, a systemd user session | checked with PipeWire 1.6.9 and WirePlumber 0.5.17; the tests use `pactl`, `pacat` and `parec` (`pulseaudio-utils`) |
 
@@ -712,10 +713,13 @@ platform. The Ren'Py SDK of the same version holds both missing parts.
 In Sandbox Manager, the game's page and **Engines…** in the menu download it
 with one click. From the shell, `sandbox-get-runtime` downloads the SDK the
 game needs, checks it against the SHA-256 in the release's `checksums.txt`, and
-unpacks it into `~/.local/share/renpy-VERSION-sdk/`. That checksum comes from
-renpy.org over HTTPS like the archive, so it catches a damaged download; that
-the SDK is Ren'Py's own rests on HTTPS to renpy.org (the file's PGP signature
-is not checked):
+unpacks it into `~/.local/share/renpy-VERSION-sdk/`. Every release since
+6.99.12 signs that file with Ren'Py's release key (Tom Rothamel's, fingerprint
+`FAFD 1498 44CD 47EA 464B A5C8 10B3 CD3B 7EB3 1D66`), which the project ships
+as `renpy-release-key.asc`. The signature is checked with `gpgv` before
+anything else is downloaded, and an SDK without a valid one is not installed.
+Older releases were never signed; for those, that the SDK is Ren'Py's own
+rests on HTTPS to renpy.org:
 
 ```sh
 sandbox-get-runtime ~/Games/SomeRenpyGame     # reads the version from the game
