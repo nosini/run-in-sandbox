@@ -2829,6 +2829,51 @@ if [ -n "$PGMMV_SPEC" ]; then
     set -- /pgmmv/bin/pgmmv-player --game-dir=/game "$@"
 fi
 
+# ---- Saves from a Proton run -----------------------------------------------
+# A Windows run under Proton kept a game's user data in the prefix's
+# AppData\Roaming\X, a native one keeps it in ~/Y. proton_saves X Y binds
+# the first at the second (in SAVES_ARGS), so a game that changes from Proton
+# to native finds what it saved -- but only when the prefix's folder is real
+# all the way down (a symlink there could point anywhere on the host) and
+# holds something, and ~/Y holds nothing: a native run's own saves are never
+# hidden. The capture's own path is resolved first, so a home folder reached
+# through a symlink (/home -> /var/home) still compares equal.
+SAVES_ARGS=()
+SAVES_ROAMING_REL="compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+SAVES_ROAMING="$(realpath -- "$CAP" 2>/dev/null || true)/$SAVES_ROAMING_REL"
+
+# Whether every existing folder from $1 down to $1/$2 can be looked into.
+open_below() {                        # $1 = folder, $2 = relative path
+    local p="$1" part
+    local -a parts
+    IFS=/ read -r -d '' -a parts < <(printf '%s' "$2") || true
+    for part in "" "${parts[@]}"; do
+        p="${p%/}${part:+/$part}"
+        [ -e "$p" ] || return 0
+        [ -L "$p" ] || [ ! -d "$p" ] || { [ -r "$p" ] && [ -x "$p" ]; } || return 1
+    done
+}
+
+proton_saves() {                      # $1 = below AppData/Roaming, $2 = below ~, $3 = option
+    local src="$SAVES_ROAMING/$1" rel="$2"
+    # Under a uid of its own the game may have closed them to us.
+    if [ "$SEPARATE_UID$RECLAIMED" = 10 ] \
+       && ! { open_below "$CAP" "$SAVES_ROAMING_REL/$1" && open_below "$CAP/home" "$rel"; }; then
+        mine || return 0
+    fi
+    [ -d "$src" ] && [ "$(realpath -- "$src" 2>/dev/null || true)" = "$src" ] \
+        && dir_has_content "$src" || return 0
+    if ! bind_target_safe "$rel" "$CAP/home"; then
+        echo "sandbox-game: note: $3: not showing the Proton run's saves at ~/$rel:" \
+             "a symbolic link is on the way there" >&2
+    elif [ -e "$CAP/home/$rel" ] && { [ ! -d "$CAP/home/$rel" ] || dir_has_content "$CAP/home/$rel"; }; then
+        echo "sandbox-game: note: $3: the Proton run's saves in AppData/Roaming/$1 are not" \
+             "shown at ~/$rel, which holds the native run's own" >&2
+    else
+        SAVES_ARGS+=( --bind "$src" "$HOME/$rel" )
+    fi
+}
+
 # ---- Ren'Py SDK runtime ----------------------------------------------------
 # What a Linux release has and the Windows one left out, bound in over the
 # overlay (after it, in the bwrap command) from the SDK found above: each
@@ -2853,6 +2898,9 @@ if [ -n "$RENPY_SPEC" ]; then
             echo "game folder or in what the game wrote ($CAP/overlay/rw); not starting it" >&2
             exit 1; }
     done
+    # Ren'Py keeps persistent data and save copies in %APPDATA%\RenPy on
+    # Windows, in ~/.renpy on Linux.
+    proton_saves RenPy .renpy --renpy
     set -- /bin/sh "/game/$RENPY_NAME.sh" "$@"
 fi
 
@@ -2876,29 +2924,16 @@ if [ -n "$GODOT_SPEC" ]; then
             echo "game folder or in what the game wrote ($CAP/overlay/rw); not starting it" >&2
             exit 1; }
     done
-    # A Windows run under Proton kept the game's user data in the prefix's
-    # AppData\Roaming\Godot, Linux keeps it in ~/.local/share/godot -- or both
-    # in a folder named by the project (application/config/use_custom_user_dir)
-    # right in those, as the pack says. Bind each one at the other, but only
-    # when the prefix's folder is real all the way down: a symlink there could
-    # point anywhere on the host.
-    # The capture's own path is resolved first, so a home folder reached
-    # through a symlink (/home -> /var/home) still compares equal.
-    godot_roaming="$(realpath -- "$CAP" 2>/dev/null || true)/compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+    # Godot keeps user data in AppData\Roaming\Godot on Windows and in
+    # ~/.local/share/godot on Linux -- or both in a folder named by the
+    # project (application/config/use_custom_user_dir) right in those, as the
+    # pack says.
     godot_user=( Godot godot )
     if godot_custom_user_dir "$GODOT_USER_WINDOWS" "$GODOT_USER_LINUX"; then
         godot_user+=( "$GODOT_USER_WINDOWS" "$GODOT_USER_LINUX" )
     fi
     for ((godot_i = 0; godot_i < ${#godot_user[@]}; godot_i += 2)); do
-        godot_saves="$godot_roaming/${godot_user[godot_i]}"
-        if [ -d "$godot_saves" ] && [ "$(realpath -- "$godot_saves" 2>/dev/null || true)" = "$godot_saves" ]; then
-            if bind_target_safe ".local/share/${godot_user[godot_i + 1]}" "$CAP/home"; then
-                GODOT_ARGS+=( --bind "$godot_saves" "$HOME/.local/share/${godot_user[godot_i + 1]}" )
-            else
-                echo "sandbox-game: note: not showing the Proton run's saves at" \
-                     "~/.local/share/${godot_user[godot_i + 1]}: a symbolic link is on the way there" >&2
-            fi
-        fi
+        proton_saves "${godot_user[godot_i]}" ".local/share/${godot_user[godot_i + 1]}" --godot
     done
     GODOT_CMD=( "/game/$GODOT_NAME.x86_64" )
     case "$GODOT_VERSION" in
@@ -4267,6 +4302,7 @@ BWRAP=( "${SCOPE[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwra
     "${PGMMV_ARGS[@]}"
     "${RENPY_ARGS[@]}"
     "${GODOT_ARGS[@]}"
+    "${SAVES_ARGS[@]}"
     "${DOTNET_ARGS[@]}"
     "${WITH_PROTON_ARGS[@]}"
     "${WINE_ENV_ARGS[@]}"

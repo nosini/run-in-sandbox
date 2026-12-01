@@ -760,6 +760,12 @@ exactly as a Linux release does. The empty mount points those mounts need are
 all that lands in the game's overlay. Saves go to `game/saves` in the overlay
 and to `~/.renpy` in the sandbox's home, as for any Ren'Py game.
 
+Saves made under Proton carry over: when the sandbox's Wine prefix has
+`AppData\Roaming\RenPy` with something in it, that folder is bound at
+`~/.renpy` for the native game, which then reads and saves there. When
+`~/.renpy` already holds saves of a native run, those are what the game sees,
+and the launch notes that the Proton run's were left out.
+
 This covers all three runtime layouts named above. It does not help a game
 that ships Windows-only Python modules (`.pyd` files) or DLLs of its own;
 such a game needs Proton.
@@ -850,8 +856,10 @@ elsewhere. Under Proton it fails to load as well and the game goes on
 without it, so such a game runs natively like any other.
 
 Saves made under Proton carry over: when the sandbox's Wine prefix has
-`AppData\Roaming\Godot`, that folder is bound at `~/.local/share/godot` for
-the native game. A project with a user folder of its own
+`AppData\Roaming\Godot` with something in it, that folder is bound at
+`~/.local/share/godot` for the native game. When `~/.local/share/godot`
+already holds saves of a native run, those are what the game sees, and the
+launch notes that the Proton run's were left out. A project with a user folder of its own
 (`application/config/use_custom_user_dir`) keeps its saves in
 `AppData\Roaming\<folder>` on Windows and `~/.local/share/<folder>` on Linux;
 the folder's name comes from the game's pack, as the engine of its version
