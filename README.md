@@ -649,13 +649,14 @@ directly beside the rest:
 That layout is not optional: mkxp-z resolves `stdlib/`, `scripts/` and
 `mkxp.json` relative to *its own binary*, never the working directory, so a
 binary moved out on its own will not start. Also searched under
-`~/.local/lib/mkxp*`, `~/mkxp*`, `~/Games/mkxp*` and `/opt/mkxp*`;
-`MKXP_DIR=/path` overrides.
+`~/.local/lib/mkxp*`, `~/mkxp*` and `/opt/mkxp*`;
+`MKXP_DIR=/path` overrides. Not under `~/Games`: downloaded games usually go there, and a game
+folder made to look like a runtime would then run other games.
 
 [Kawariki](https://github.com/Orochimarufan/Kawariki) (GPL-3.0) is a preload
 that patches Windows-only RGSS scripts and plugins. It is not bundled: it is
 searched for under `~/.local/share/kawariki*`, `~/.local/lib/kawariki*`,
-`~/kawariki*`, `~/Games/kawariki*` and `/opt/kawariki*`, and
+`~/kawariki*` and `/opt/kawariki*`, and
 `KAWARIKI_DIR=/path` overrides. Its preload entry point is added last in the
 captured `mkxp.json`, after `win32_wrap`, as Kawariki's own launcher does.
 When a game's scripts call `Win32API.new`, Kawariki replaces the stock
@@ -728,8 +729,9 @@ names the version to get. It has to be that version: Ren'Py's compiled modules
 are in the runtime and must match the game's `renpy/`. Another build of the
 same release (8.3.7 for a game made with 8.3.7.24061811) will do, with a note
 in the log. Several SDKs can be unpacked side by side. They are also searched
-under `~/.local/opt/renpy*`, `~/renpy*`, `~/Games/renpy*` and `/opt/renpy*`;
-`RENPY_SDK_DIR=/path/to/sdk` overrides.
+under `~/.local/opt/renpy*`, `~/renpy*` and `/opt/renpy*`;
+`RENPY_SDK_DIR=/path/to/sdk` overrides. Not under `~/Games`: downloaded games usually go there, and a game
+folder made to look like a runtime would then run other games.
 
 Right-click the game folder or its `.exe` and choose **Sandbox game**. A
 Ren'Py game is recognised by `renpy/` and `game/` beside `NAME.py` and
@@ -793,8 +795,8 @@ Godot 3.x uses `~/.local/share/godot/templates/3.6.stable/` and
 `templates/linux_x11_64_release`. On aarch64 the files are
 `linux_release.arm64` and `linux_x11_arm64_release`. Runtimes are found under
 `$XDG_DATA_HOME/godot/export_templates` (4.x) and `$XDG_DATA_HOME/godot/templates`
-(3.x), then under `godot*` in `~/.local/share`, `~/.local/opt`, `~`, `~/Games`
-and `/opt`, as a template folder itself or its `templates/` subfolder, and as
+(3.x), then under `godot*` in `~/.local/share`, `~/.local/opt`, `~`
+and `/opt` (not `~/Games`, where a downloaded game could pass for one), as a template folder itself or its `templates/` subfolder, and as
 editor binaries named `Godot_vX.Y.Z-stable_linux.x86_64` (3.x:
 `Godot_vX.Y.Z-stable_x11.64`). `GODOT_RUNTIME=/path/to/runtime` or
 `--godot=RUNTIME` picks one outright, a runtime file or a template folder;

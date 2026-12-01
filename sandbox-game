@@ -2495,7 +2495,7 @@ find_mkxp() {                         # $1 = auto | path -> install dir
         return 0
     fi
     for d in "$HOME/.local/share"/mkxp*/ "$HOME/.local/lib"/mkxp*/ \
-             "$HOME"/mkxp*/ "$HOME/Games"/mkxp*/ /opt/mkxp*/; do
+             "$HOME"/mkxp*/ /opt/mkxp*/; do
         d="${d%/}"
         if [ -d "$d" ] && mkxp_bin "$d" >/dev/null; then printf '%s\n' "$d"; return 0; fi
     done
@@ -2517,7 +2517,7 @@ find_kawariki() {                     # $1 = auto | root -> install dir
         return 0
     fi
     for d in "$HOME/.local/share"/kawariki*/ "$HOME/.local/lib"/kawariki*/ \
-             "$HOME"/kawariki*/ "$HOME/Games"/kawariki*/ /opt/kawariki*/; do
+             "$HOME"/kawariki*/ /opt/kawariki*/; do
         d="${d%/}"
         if [ -d "$d" ] && [ -f "$d/mkxp/preload.rb" ]; then printf '%s\n' "$d"; return 0; fi
     done
@@ -2532,7 +2532,7 @@ if [ -n "$MKXP_SPEC" ]; then
         [ "$MKXP_SPEC" = auto ] && echo "no mkxp-z runtime found" >&2 \
                                 || echo "no mkxp-z runtime at '$MKXP_SPEC'" >&2
         echo "looked for a dir with an executable mkxp* binary under:" >&2
-        echo "  ~/.local/share/mkxp*  ~/.local/lib/mkxp*  ~/mkxp*  ~/Games/mkxp*  /opt/mkxp*" >&2
+        echo "  ~/.local/share/mkxp*  ~/.local/lib/mkxp*  ~/mkxp*  /opt/mkxp*" >&2
         echo "override with MKXP_DIR=/path/to/mkxp-z-install" >&2; exit 1; }
     # Kawariki is optional and only matters when installed: without it the
     # launch goes on exactly as before. It goes last, after win32_wrap, as its

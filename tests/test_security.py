@@ -2002,6 +2002,41 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.assertIn("9.9.9 not found", result.stderr)
         self.assertIn("0.50.0 0.40.0", result.stderr)
 
+    def test_runtimes_are_not_taken_from_where_downloaded_games_go(self):
+        # A game unpacked into ~/Games/mkxp-x, kawariki-x, godot-x or renpy-x
+        # could look like a runtime and then run other games' sandboxes.
+        games = self.home / "Games"
+        (games / "mkxp-z").mkdir(parents=True)
+        (games / "mkxp-z" / "mkxp-z").write_text("#!/bin/sh\n")
+        (games / "mkxp-z" / "mkxp-z").chmod(0o755)
+        (games / "kawariki" / "mkxp").mkdir(parents=True)
+        (games / "kawariki" / "mkxp" / "preload.rb").write_text("")
+        self.env.pop("MKXP_DIR", None)
+        self.env.pop("KAWARIKI_DIR", None)
+        result = self.cli("--headless", "--mkxp", self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no mkxp-z runtime found", result.stderr)
+        # The same folders where runtimes do belong are found.
+        share = self.home / ".local" / "share"
+        share.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(games / "mkxp-z", share / "mkxp-z")
+        args = self.recorded_args("--mkxp")
+        self.assertNotIn(str(games / "kawariki"), args)
+        self.assertIn(["--ro-bind", str(share / "mkxp-z"), "/mkxp"],
+                      [args[i:i + 3] for i in range(len(args))])
+        self.godot_windows_release("4.2.2")
+        self.godot_runtime("4.2.2", folder=games / "godot-demo")
+        result = self.cli("--headless", "--godot", self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(str(games), result.stdout)
+        self.renpy_windows_release()
+        self.renpy_sdk(folder=games / "renpy-novel")
+        env = {**self.env}
+        result = subprocess.run(["bash", "-c", '. "$1"; renpy_sdks; godot_runtimes', "x",
+                                 str(ROOT / "sandbox-game-lib")],
+                                env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.stdout, "", result.stderr)
+
     def test_mkxp_kawariki_follows_the_preference_without_rewriting_the_config(self):
         mkxp = self.base / "mkxp-z"
         mkxp.mkdir()

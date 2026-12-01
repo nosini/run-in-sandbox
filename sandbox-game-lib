@@ -668,7 +668,7 @@ is_renpy_sdk() {                               # $1 = dir
 renpy_sdks() {                                 # -> one folder per line
     local d
     for d in "${XDG_DATA_HOME:-$HOME/.local/share}"/renpy*/ "$HOME/.local/opt"/renpy*/ \
-             "$HOME"/renpy*/ "$HOME/Games"/renpy*/ /opt/renpy*/; do
+             "$HOME"/renpy*/ /opt/renpy*/; do
         d="${d%/}"
         if [ -d "$d" ] && is_renpy_sdk "$d"; then printf '%s\n' "$d"; fi
     done
@@ -908,8 +908,7 @@ godot_runtime_entries() {
             printf '%s\ttemplate\t%s\t%s\n' "$version" "$status" "$path"
         done
     done
-    for base in "$data"/godot*/ "$HOME/.local/opt"/godot*/ "$HOME"/godot*/ \
-                "$HOME/Games"/godot*/ /opt/godot*/; do
+    for base in "$data"/godot*/ "$HOME/.local/opt"/godot*/ "$HOME"/godot*/ /opt/godot*/; do
         dir="${base%/}"
         [ -d "$dir" ] || continue
         for folder in "$dir" "$dir/templates"; do
