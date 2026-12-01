@@ -44,6 +44,7 @@ download URL and renpy.org/dl), for a mirror. SANDBOX_RENPY_KEY names another
 key file to check Ren'Py's checksums.txt against, whichever key it holds.
 """
 import base64
+import bz2
 import errno
 import hashlib
 import http.client
@@ -82,6 +83,13 @@ MAX_UNPACKED = 4 << 30
 MAX_ENTRIES = 200_000
 MAX_RUNTIME = 512 << 20
 MAX_VERSION_TXT = 4 << 10
+# One range request, one read and one RangeFile session, far above what a
+# zip's directory or a Godot runtime needs.
+MAX_RANGE = 16 << 20
+MAX_RANGE_READ = MAX_RUNTIME + (32 << 20)
+# One decompressed read from an SDK archive; a tar header is a few hundred
+# bytes, and a pax header far smaller than this.
+MAX_TAR_READ = 1 << 20
 
 
 class Failure(Exception):
@@ -205,6 +213,7 @@ class RangeFile(io.RawIOBase):
         self.size = int(match.group(1))
         self.pos = 0
         self.buf_start, self.buf = 0, b""
+        self.read_total = 0
         self.progress = Progress(label, None)
 
     def readable(self):
@@ -224,6 +233,7 @@ class RangeFile(io.RawIOBase):
     def _fill(self, want):
         # Read ahead a chunk only where reading goes on from the last one: the
         # zip's directory and headers are small reads far apart.
+        want = min(want, MAX_RANGE)
         ahead = CHUNK if self.buf and self.pos == self.buf_start + len(self.buf) else 1 << 16
         end = min(self.size, self.pos + max(want, ahead)) - 1
         with request(self.url, {"Range": f"bytes={self.pos}-{end}"}) as response:
@@ -241,6 +251,10 @@ class RangeFile(io.RawIOBase):
             if len(data) != length:
                 raise Failure(f"{self.url}: the server sent {len(data)} bytes for a range "
                               f"of {length}")
+        self.read_total += len(data)
+        if self.read_total > MAX_RANGE_READ:
+            raise Failure(f"{self.url}: reading it takes more than any Godot runtime and "
+                          "its zip directory")
         self.progress.add(len(data))
         self.buf_start, self.buf = self.pos, data
 
@@ -248,6 +262,12 @@ class RangeFile(io.RawIOBase):
         if size is None or size < 0:
             size = self.size - self.pos
         size = min(size, self.size - self.pos)
+        if size > MAX_RANGE:
+            raise Failure(f"{self.url}: a single read of {size >> 20} MB is more than any "
+                          "zip directory's")
+        if self.read_total + size > MAX_RANGE_READ:
+            raise Failure(f"{self.url}: reading it takes more than any Godot runtime and "
+                          "its zip directory")
         parts = []
         while size > 0:
             offset = self.pos - self.buf_start
@@ -511,8 +531,11 @@ def dearmor(text):
     body = lines[start + 1:end]
     while body and ":" in body[0]:
         body = body[1:]                          # armor headers
-    return base64.b64decode("".join(line for line in body
-                                    if line.strip() and not line.startswith("=")))
+    try:
+        return base64.b64decode("".join(line for line in body
+                                        if line.strip() and not line.startswith("=")))
+    except ValueError:
+        raise Failure("the Ren'Py release key file holds no valid key") from None
 
 
 def renpy_signed(folder):
@@ -575,6 +598,81 @@ def inside(path, root):
     return path == root or path.startswith(root + os.sep)
 
 
+def link_target(parts, linkname, root):
+    """LINKNAME seen from the folder PARTS without following a link, or
+    None where it leaves the top folder or climbs through something that is
+    not already a real folder: a forward path then ".." must not cancel
+    folders the archive has not made."""
+    if len(linkname) > 2048 or os.path.isabs(linkname):
+        return None
+    current = list(parts[:-1])
+    for piece in linkname.split("/"):
+        if piece in ("", "."):
+            continue
+        if piece == "..":
+            if len(current) <= 1:
+                return None
+            folder = os.path.join(root, *current)
+            if os.path.islink(folder) or not os.path.isdir(folder):
+                return None
+            current.pop()
+        else:
+            current.append(piece)
+    return current if current and current[0] == parts[0] else None
+
+
+def check_extracted(root):
+    """Refuse an unpacked SDK with a link out of itself. The archive checks
+    see each member as it goes; this walk sees the finished tree, where a
+    link may have gained a target that only later became a link."""
+    real = os.path.realpath(root)
+    for folder, subfolders, files in os.walk(root, followlinks=False):
+        for name in subfolders + files:
+            path = os.path.join(folder, name)
+            if not os.path.islink(path):
+                continue
+            target = os.readlink(path)
+            if os.path.isabs(target) or os.lstat(path).st_nlink > 1 \
+                    or not inside(os.path.realpath(path), real):
+                raise Failure(f"link out of the SDK folder: "
+                              f"{os.path.relpath(path, root)!r} -> {target!r}")
+
+
+class LimitedReader(io.RawIOBase):
+    """A decompressed archive stream that refuses an unbounded read or more
+    than any SDK unpacks to, before tarfile buffers it in memory."""
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.total = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.raw.tell()
+
+    def _count(self):
+        self.total = max(self.total, self.raw.tell())
+        if self.total > MAX_UNPACKED:
+            raise Failure("the SDK archive unpacks to far more than any SDK")
+
+    def seek(self, offset, whence=0):
+        position = self.raw.seek(offset, whence)
+        self._count()
+        return position
+
+    def read(self, size=-1):
+        if size is None or size < 0 or size > MAX_TAR_READ:
+            raise Failure("the SDK archive holds an entry larger than any SDK's")
+        data = self.raw.read(size)
+        self._count()
+        return data
+
+
 def safe_members(archive, dest, tops):
     """The archive's members, streamed, all under one top-level folder. Each
     is checked against what is on disk by then, as tarfile's data filter
@@ -587,6 +685,7 @@ def safe_members(archive, dest, tops):
     folders would then change modes and times wherever the new one points."""
     root = os.path.realpath(dest)
     seen = set()
+    regular_files = set()
     total = 0
     for member in archive:
         parts = [part for part in member.name.split("/") if part not in ("", ".")]
@@ -617,16 +716,21 @@ def safe_members(archive, dest, tops):
                 member.isdir() and os.path.isdir(target) and not os.path.islink(target)):
             raise Failure(f"entry in the place of another in the SDK archive: {member.name!r}")
         top = os.path.join(root, parts[0])
+        if (member.issym() or member.islnk()) and len(member.linkname) > 2048:
+            raise Failure(f"link name too long in the SDK archive: {member.name!r}")
         if member.issym():
             link = os.path.realpath(os.path.join(parent, member.linkname))
-            if os.path.isabs(member.linkname) or not inside(link, top):
+            if link_target(parts, member.linkname, root) is None or not inside(link, top):
                 raise Failure(f"link out of the SDK folder: {member.name!r} -> {member.linkname!r}")
         if member.islnk():
             linked = "/".join(part for part in member.linkname.split("/") if part not in ("", "."))
             link = os.path.realpath(os.path.join(root, linked))
-            if os.path.isabs(member.linkname) or linked not in seen or not inside(link, top):
+            if os.path.isabs(member.linkname) or linked not in regular_files \
+                    or not inside(link, top):
                 raise Failure(f"link out of the SDK folder: {member.name!r} -> {member.linkname!r}")
         member.name = name
+        if member.isfile():
+            regular_files.add(name)
         if member.islnk():
             member.linkname = linked
         # Never a folder or file its owner cannot clear away again.
@@ -673,6 +777,9 @@ def get_renpy(text):
             raise Failure(f"{base}/{folder}/checksums.txt lists SHA-256 sums but none for "
                           f"{name}; not installing it")
         if want is None:
+            if renpy_signed(folder):
+                raise Failure(f"{base}/{folder}/checksums.txt lists no SHA-256 sums for "
+                              f"{name}; not installing it")
             print(f"note: {base}/{folder}/ publishes no SHA-256 for {name}; "
                   "relying on HTTPS alone", file=sys.stderr)
         elif digest != want:
@@ -684,13 +791,15 @@ def get_renpy(text):
         unpacked.mkdir()
         tops = set()
         extra = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
-        with tarfile.open(archive_path, "r|bz2") as archive:
+        with bz2.BZ2File(archive_path, "rb") as compressed, \
+                tarfile.open(fileobj=LimitedReader(compressed), mode="r:") as archive:
             archive.extractall(unpacked, members=safe_members(archive, unpacked, tops), **extra)
         if not tops:
             raise Failure(f"{name} is empty")
         sdk = unpacked / tops.pop()
         if sdk.is_symlink() or not sdk.is_dir():
             raise Failure(f"{name} holds no SDK folder")
+        check_extracted(sdk)
         archive_path.unlink()
 
         status_sdk, sdk_version = lib('is_renpy_sdk "$1" && renpy_version "$1"', str(sdk))
@@ -842,7 +951,8 @@ USAGE = """usage: sandbox-get-runtime [--progress] GAME_FOLDER
 
 def interrupted(signum, frame):
     """SIGTERM: unwind through the staging folder's cleanup instead of
-    leaving it behind."""
+    leaving it behind. A later one must not cut that cleanup short."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise SystemExit(1)
 
 

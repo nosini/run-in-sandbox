@@ -4,6 +4,7 @@ export templates and Ren'Py SDKs, honest and otherwise.
 
 Run: python3 -m unittest tests.test_get_runtime -v
 """
+import bz2
 import contextlib
 import hashlib
 import http.server
@@ -12,12 +13,15 @@ import importlib.util
 import io
 import os
 import re
+import resource
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -73,6 +77,9 @@ class Site(http.server.ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
         self.files, self.ranges, self.requests, self.redirects = {}, True, [], {}
+        # Paths answered as a file of zeros with TAIL at its end, without
+        # making the bytes in memory: (size, tail).
+        self.generated = {}
         # How ranges are answered: None as asked; "short" with at most 100
         # bytes (allowed); "extra" with bytes past the range sent too;
         # "longer" claiming a longer range than was asked.
@@ -108,6 +115,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", site.redirects[self.path])
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+        if self.path in site.generated:
+            size, tail = site.generated[self.path]
+            match = re.fullmatch(r"bytes=(\d+)-(\d+)", rng or "")
+            if not match or not site.ranges:
+                self.send_error(416)
+                return
+            start, end = int(match.group(1)), min(int(match.group(2)), size - 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            tail_start = size - len(tail)
+            while start <= end:
+                if start >= tail_start:
+                    piece = tail[start - tail_start:end - tail_start + 1]
+                else:
+                    piece = bytes(min(end, tail_start - 1) - start + 1)
+                    if len(piece) > 1 << 20:
+                        piece = bytes(1 << 20)
+                self.wfile.write(piece)
+                start += len(piece)
             return
         if self.path.endswith("/") and self.path not in site.files:
             names = sorted({p[len(self.path):].split("/", 1)[0] + "/"
@@ -179,6 +208,31 @@ def sdk_tar(top, version, extra=()):
     return out.getvalue()
 
 
+def pax_archive(value_size=200 << 20):
+    """A tiny .tar.bz2 whose pax header decompresses to VALUE_SIZE bytes."""
+    body_size = len(b"comment=") + value_size + 1
+    length = body_size + 2
+    while True:
+        longer = body_size + len(str(length)) + 1
+        if longer == length:
+            break
+        length = longer
+    info = tarfile.TarInfo("././@PaxHeader")
+    info.type, info.size, info.mode = tarfile.XHDTYPE, length, 0o644
+    header = info.tobuf(format=tarfile.USTAR_FORMAT)
+    compressor = bz2.BZ2Compressor(1)
+    out = bytearray(compressor.compress(header + f"{length} ".encode() + b"comment="))
+    block = b"a" * (1 << 20)
+    remaining = value_size
+    while remaining:
+        piece = block[:min(remaining, len(block))]
+        out += compressor.compress(piece)
+        remaining -= len(piece)
+    out += compressor.compress(b"\n" + b"\0" * 1024)
+    out += compressor.flush()
+    return bytes(out)
+
+
 def patched(data, signature, offset, new):
     """DATA with the bytes NEW written OFFSET bytes after every SIGNATURE."""
     out = bytearray(data)
@@ -216,6 +270,23 @@ class GetRuntimeTests(unittest.TestCase):
     def run_tool(self, *args):
         return subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), *args],
                               env=self.env, capture_output=True, text=True, timeout=60)
+
+    def run_tool_without_data_filter(self, *args):
+        script = ("import runpy, sys, tarfile\n"
+                  "if hasattr(tarfile, 'data_filter'):\n"
+                  "    del tarfile.data_filter\n"
+                  "sys.argv = [sys.argv[1]] + sys.argv[2:]\n"
+                  "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        return subprocess.run([sys.executable, "-I", "-c", script,
+                               str(ROOT / "sandbox-get-runtime"), *args],
+                              env=self.env, capture_output=True, text=True, timeout=60)
+
+    def run_tool_limited(self, *args, memory=256 << 20, timeout=60):
+        def limit():
+            resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
+        return subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), *args],
+                              env=self.env, capture_output=True, text=True, timeout=timeout,
+                              preexec_fn=limit)
 
     def lib(self, script, *args):
         return subprocess.run(["bash", "-c", f'. "$1"; shift; {script}', "bash",
@@ -409,6 +480,31 @@ class GetRuntimeTests(unittest.TestCase):
                 process.wait()
         self.assertEqual(list(self.data.glob(".sandbox-get-runtime-*")), [])
 
+    def test_a_second_sigterm_does_not_cut_the_staging_cleanup_short(self):
+        self.site.files["/renpy/8.3.7/checksums.txt"] = b"not a checksums file"
+        self.site.stall.add("/renpy/8.3.7/checksums.txt")
+        process = subprocess.Popen(
+            [sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), "renpy", "8.3.7"],
+            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.assertTrue(self.site.stalled.wait(30))
+            stage = next(self.data.glob(".sandbox-get-runtime-*"))
+            many = stage / "many"
+            many.mkdir()
+            for number in range(10_000):
+                (many / str(number)).touch()
+            process.terminate()
+            time.sleep(0.01)
+            self.assertIsNone(process.poll(), "the cleanup finished before the second signal")
+            process.terminate()
+            self.assertNotEqual(process.wait(timeout=30), 0)
+        finally:
+            self.site.release.set()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        self.assertEqual(list(self.data.glob(".sandbox-get-runtime-*")), [])
+
     def test_relative_xdg_data_home_is_used_as_sandbox_game_lib_does(self):
         self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
         env = dict(self.env, XDG_DATA_HOME="relative-data")
@@ -459,6 +555,32 @@ class GetRuntimeTests(unittest.TestCase):
         self.assertIn("more than", result.stderr)
         self.assertEqual(list(self.data.iterdir()), [])
 
+    def test_an_oversized_zip_directory_is_refused_before_it_is_buffered(self):
+        size = 300 << 20
+        eocd = struct.pack(zipfile.structEndArchive, b"PK\x05\x06",
+                           0, 0, 0, 0, size, 0, 0)
+        name = "Godot_v4.2.2-stable_export_templates.tpz"
+        self.site.generated[f"/godot/4.2.2-stable/{name}"] = (size + 100, eocd)
+        result = self.run_tool_limited("godot", "4.2.2")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("single read", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_an_oversized_pax_header_is_refused_before_it_is_buffered(self):
+        data = pax_archive()
+        name = "renpy-8.3.7-sdk.tar.bz2"
+        self.serve_renpy("8.3.7", data, sums=False)
+        self.site.files["/renpy/8.3.7/checksums.txt"] = \
+            signed(f"# sha256\n{hashlib.sha256(data).hexdigest()} {name}\n").encode()
+        result = self.run_tool_limited("renpy", "8.3.7")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("larger than any SDK", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+
     # ---- Ren'Py -------------------------------------------------------------
 
     def test_renpy_sdk_is_checked_and_unpacked(self):
@@ -494,6 +616,13 @@ class GetRuntimeTests(unittest.TestCase):
         result = self.run_tool("renpy", "8.3.7")
         self.assertEqual(result.returncode, 1)
         self.assertIn("none for renpy-8.3.7-sdk.tar.bz2", result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+        # A signed file with no SHA-256 section is not a file to fall back on.
+        self.site.files["/renpy/8.3.7/checksums.txt"] = \
+            signed(f"# md5\n{hashlib.md5(data).hexdigest()} {name}\n").encode()
+        result = self.run_tool("renpy", "8.3.7")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("lists no SHA-256 sums", result.stderr)
         self.assertEqual(list(self.data.iterdir()), [])
 
     def test_renpy_build_folders_are_found_from_the_index(self):
@@ -655,6 +784,41 @@ class GetRuntimeTests(unittest.TestCase):
         self.assertEqual((sdk / "shared").stat().st_ino,
                          (sdk / "copied").stat().st_ino)
 
+    def test_renpy_archives_with_escaping_links_install_nothing(self):
+        top = "renpy-8.3.7-sdk"
+        runtime = f"{top}/lib/py3-linux-{ARCH}"
+        deep = "a/b/c/d/e/f/g/h"
+        # The first link resolves inside the SDK until the second makes its
+        # first part a link, and the hard link points at a link rather than
+        # a regular file.
+        forward = sdk_tar(top, "8.3.7.1", [
+            dict(name=f"{runtime}/leak", kind=tarfile.SYMTYPE,
+                 link=f"{deep}/{'../' * 10}etc/passwd"),
+            dict(name=f"{runtime}/a", kind=tarfile.SYMTYPE, link="."),
+        ])
+        folders = []
+        for depth in range(1, 11):
+            folders.append(dict(name=f"{top}/" + "/".join(f"d{i}" for i in range(1, depth + 1)),
+                                kind=tarfile.DIRTYPE, mode=0o755))
+        hard = sdk_tar(top, "8.3.7.1", folders + [
+            dict(name=f"{top}/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/deep_sym",
+                 kind=tarfile.SYMTYPE, link=f"{'../' * 10}etc/passwd"),
+            dict(name=f"{runtime}/leak", kind=tarfile.LNKTYPE,
+                 link=f"{top}/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/deep_sym"),
+        ])
+        for label, data in (("forward", forward), ("hard link", hard)):
+            for hidden in (False, True):
+                with self.subTest(label, hidden=hidden):
+                    self.serve_renpy("8.3.7", data)
+                    if hidden:
+                        result = self.run_tool_without_data_filter("renpy", "8.3.7")
+                    else:
+                        result = self.run_tool("renpy", "8.3.7")
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("link out of the SDK folder", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(list(self.data.iterdir()), [])
+
     def test_renpy_top_folders_that_remove_and_list_could_not_handle_get_another_name(self):
         for top in ("renpy", "renpy-8.3.7\tbad", "renpy-8.3.7\nbad", "renpy-"):
             with self.subTest(repr(top)):
@@ -708,6 +872,15 @@ class GetRuntimeTests(unittest.TestCase):
         refused("godot", "\u0664.\u0663", message="not a Godot version")
         refused("renpy", "8." + "9" * 4400, message="not a Ren'Py version")
         refused("godot", "4." + "9" * 4400, message="not a Godot version")
+        # An armored key file whose block is not valid base64.
+        key_file = self.base / "damaged-key.asc"
+        key_file.write_text("-----BEGIN PGP PUBLIC KEY BLOCK-----\nA\n"
+                            "-----END PGP PUBLIC KEY BLOCK-----\n")
+        good_env = dict(self.env)
+        self.env["SANDBOX_RENPY_KEY"] = str(key_file)
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        refused("renpy", "8.3.7", message="holds no valid key")
+        self.env = good_env
         # A mirror address that is none.
         urls = dict(self.env)
         for var, tool_args in (("SANDBOX_GODOT_DOWNLOADS", ("godot", "4.2.2")),
