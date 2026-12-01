@@ -2842,6 +2842,113 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertIn(["--bind", str(roaming / "Godot"), f"{self.home}/.local/share/godot"],
                       [args[i:i + 3] for i in range(len(args))])
 
+    def test_godot_saves_inside_godots_are_not_bound_through_a_link_there(self):
+        # A custom folder below godot/ is bound inside the folder bound at
+        # ~/.local/share/godot just before it: AppData/Roaming/Godot, which
+        # the game wrote under Proton. A link it left there would carry the
+        # second bind anywhere in the sandbox -- over /run, say.
+        self.godot_windows_release("4.2.2", settings=custom_user_dir("godot/evil"))
+        self.godot_runtime("4.2.2")
+        capture = Path(os.path.realpath(self.home / "game-sandboxes" / "game"))
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        share = f"{self.home}/.local/share"
+        (roaming / "Godot").mkdir(parents=True)
+        (roaming / "Godot/save.dat").write_text("x")
+        (roaming / "godot/evil").mkdir(parents=True)
+        (roaming / "godot/evil/save.dat").write_text("x")
+        godot = ["--bind", str(roaming / "Godot"), f"{share}/godot"]
+        nested = ["--bind", str(roaming / "godot/evil"), f"{share}/godot/evil"]
+        args = self.recorded_args("--godot", "--headless")
+        triples = [args[i:i + 3] for i in range(len(args))]
+        self.assertIn(godot, triples)
+        self.assertIn(nested, triples)
+        self.assertLess(triples.index(godot), triples.index(nested))
+        (roaming / "Godot/evil").symlink_to("../../../../run")
+        result = self.cli("--headless", "--godot", self.game, "/bin/true")
+        args = json.loads(result.stdout)
+        triples = [args[i:i + 3] for i in range(len(args))]
+        self.assertIn(godot, triples)
+        self.assertNotIn(f"{share}/godot/evil", args)
+        self.assertIn("not showing the Proton run's saves at ~/.local/share/godot/evil",
+                      result.stderr)
+
+    def test_godot_saves_in_godots_folder_go_where_an_override_says(self):
+        # Windows keeps them in Godot/MyGame, a feature override puts them in
+        # godot/Other on Linux: that is where the native run must see them.
+        settings = custom_user_dir("godot/Other") + [
+            ("application/config/custom_user_dir_name.windows", "Godot/MyGame")]
+        self.godot_windows_release("4.2.2", settings=settings)
+        self.godot_runtime("4.2.2")
+        capture = Path(os.path.realpath(self.home / "game-sandboxes" / "game"))
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        (roaming / "Godot/MyGame").mkdir(parents=True)
+        (roaming / "Godot/MyGame/save.dat").write_text("x")
+        args = self.recorded_args("--godot", "--headless")
+        triples = [args[i:i + 3] for i in range(len(args))]
+        share = f"{self.home}/.local/share"
+        self.assertIn(["--bind", str(roaming / "Godot"), f"{share}/godot"], triples)
+        self.assertIn(["--bind", str(roaming / "Godot/MyGame"), f"{share}/godot/Other"], triples)
+
+    def test_godot_saves_are_bound_once_at_godots_own_folder(self):
+        # A custom folder named godot is where Godot's own saves go on Linux:
+        # one bind there, not two over each other.
+        self.godot_windows_release("4.2.2", settings=custom_user_dir("godot"))
+        self.godot_runtime("4.2.2")
+        capture = Path(os.path.realpath(self.home / "game-sandboxes" / "game"))
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        for folder in ("Godot", "godot"):
+            (roaming / folder).mkdir(parents=True)
+            (roaming / folder / "save.dat").write_text("x")
+        args = self.recorded_args("--godot", "--headless")
+        binds = [args[i:i + 3] for i in range(len(args)) if args[i] == "--bind"]
+        self.assertEqual([b for b in binds if b[2] == f"{self.home}/.local/share/godot"],
+                         [["--bind", str(roaming / "Godot"), f"{self.home}/.local/share/godot"]])
+
+    def test_proton_saves_need_folders_on_the_way_and_an_open_native_folder(self):
+        # A file where a folder belongs on the way to ~/.local/share/godot,
+        # even an executable one, is no way there.
+        self.godot_windows_release("4.2.2")
+        self.godot_runtime("4.2.2")
+        capture = Path(os.path.realpath(self.home / "game-sandboxes" / "game"))
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        (roaming / "Godot").mkdir(parents=True)
+        (roaming / "Godot/proton.save").write_text("x")
+        self.recorded_args("--headless")             # makes the recorder
+        (capture / "home").mkdir(parents=True, exist_ok=True)
+        (capture / "home/.local").write_text("#!/bin/sh\n")
+        (capture / "home/.local").chmod(0o755)
+        result = self.cli("--headless", "--godot", self.game, "/bin/true")
+        self.assertNotIn(str(roaming / "Godot"), json.loads(result.stdout))
+        self.assertIn("not showing the Proton run's saves", result.stderr)
+        (capture / "home/.local").unlink()
+        # Native saves in a folder that cannot be looked into are still
+        # saves: never hidden behind the Proton run's.
+        native = capture / "home/.local/share/godot"
+        native.mkdir(parents=True)
+        (native / "native.save").write_text("x")
+        native.chmod(0)
+        self.addCleanup(native.chmod, 0o755)
+        result = self.cli("--headless", "--godot", self.game, "/bin/true")
+        self.assertNotIn(str(roaming / "Godot"), json.loads(result.stdout))
+        self.assertIn("which holds the native run's own", result.stderr)
+
+    def test_renpy_saves_never_hide_a_native_folder_that_cannot_be_read(self):
+        self.renpy_windows_release()
+        self.renpy_sdk()
+        capture = Path(os.path.realpath(self.home / "game-sandboxes" / "game"))
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        (roaming / "RenPy/Game-123").mkdir(parents=True)
+        (roaming / "RenPy/Game-123/persistent").write_text("x")
+        self.recorded_args("--headless")             # makes the recorder
+        native = capture / "home/.renpy"
+        (native / "Game-123").mkdir(parents=True)
+        (native / "Game-123/persistent").write_text("y")
+        native.chmod(0)
+        self.addCleanup(native.chmod, 0o755)
+        result = self.cli("--headless", "--renpy", self.game, "/bin/true")
+        self.assertNotIn(str(roaming / "RenPy"), json.loads(result.stdout))
+        self.assertIn("not shown at ~/.renpy", result.stderr)
+
     def test_renpy_saves_from_proton_are_bound_where_linux_looks(self):
         # Ren'Py keeps persistent data and save copies in %APPDATA%/RenPy on
         # Windows, ~/.renpy on Linux.
