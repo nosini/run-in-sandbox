@@ -464,8 +464,13 @@ class Library:
         for index, entry in enumerate(entries):
             if states.get(entry["name"]) == "present" and entry.get("directory") and not entry.get("volume"):
                 try:
-                    entries[index] = self.update_entry(entry["name"],
-                                                       volume=str(mount_point(entry["directory"])))
+                    # Read again: it may have been relocated during the walk, and
+                    # the drive it is on now is not the one the snapshot saw.
+                    latest = self.entry(entry["name"])
+                    if latest.get("directory") == entry.get("directory") and not latest.get("volume"):
+                        latest = self.update_entry(entry["name"],
+                                                   volume=str(mount_point(entry["directory"])))
+                    entries[index] = latest
                 except (OSError, ValueError):
                     pass
         return sorted(entries, key=lambda entry: entry["title"].casefold())
@@ -859,7 +864,7 @@ PY
         # may find the sandbox deleted meanwhile.
         with self.lock:
             capture.mkdir(parents=True, exist_ok=True)
-        self.save_entry(entry)
+            self.save_entry(entry)
         return entry
 
     def settings(self, name):

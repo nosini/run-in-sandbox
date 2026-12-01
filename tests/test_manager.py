@@ -702,6 +702,23 @@ esac
         self.assertEqual(entries["foo"]["directory"], "")
         self.assertEqual(self.library.entry("bar")["directory"], str(game))
 
+    def test_a_game_relocated_during_search_keeps_its_new_volume(self):
+        old, new = self.home / "old-drive/Games/Foo", self.home / "new-drive/Games/Foo"
+        old_game, new_game = self.native_game(old), self.native_game(new)
+        self.library.capture("foo").mkdir(parents=True)
+        entry = dict(name="foo", title="Foo", kind="existing", directory=str(old),
+                     selection=str(old_game), program="", arguments="", engine="native")
+        self.library.save_entry(entry)
+        def search(entries):
+            self.library.reconnect(self.library.entry("foo"), new_game)
+            return {}
+        with patch.object(self.library, "search_game_folders", side_effect=search), \
+                patch.object(core, "mount_point", side_effect=lambda path: Path(path).parents[1]):
+            updated, = self.library.refresh()
+        self.assertEqual(updated["directory"], str(new_game))
+        self.assertEqual(updated["volume"], str(self.home / "new-drive"))
+        self.assertEqual(self.library.entry("foo")["volume"], str(self.home / "new-drive"))
+
     def test_game_on_an_unplugged_drive_keeps_its_location(self):
         drive = self.home / "drive"
         entry = self.library.add_existing(self.native_game(drive / "Games/Foo"))
