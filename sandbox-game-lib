@@ -588,6 +588,8 @@ renpy_name() {                                 # $1 = game dir -> NAME
     done < <(find "$(find_root "$1")" -maxdepth 1 -type f -iname '*.exe' -print0 2>/dev/null || true)
     while IFS= read -r -d '' py; do
         name="${py##*/}"; name="${name%.py}"
+        # It names files sandbox-game puts in the game folder: one name, then.
+        plain_name "$name" || continue
         for exe in "${exes[@]}"; do
             [ "$exe" != "${name,,}.exe" ] || { printf '%s\n' "$name"; return 0; }
         done
@@ -732,11 +734,11 @@ godot_info() {                                 # $1 = dir
         esac
     done <<<"$out"
     if [[ "$R_GODOT_VERSION" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] \
-       && godot_file_name "$R_GODOT_NAME" && godot_file_name "$R_GODOT_EXE" \
+       && plain_name "$R_GODOT_NAME" && plain_name "$R_GODOT_EXE" \
        && [ "${R_GODOT_EXE,,}" = "${R_GODOT_NAME,,}.exe" ] \
        && [ "${R_GODOT_EXE:0:${#R_GODOT_NAME}}" = "$R_GODOT_NAME" ] \
        && { [ "$R_GODOT_PACK" = "$R_GODOT_EXE" ] \
-            || { godot_file_name "$R_GODOT_PACK" \
+            || { plain_name "$R_GODOT_PACK" \
                  && [ "${R_GODOT_PACK,,}" = "${R_GODOT_NAME,,}.pck" ]; }; } \
        && [[ "$R_GODOT_UNSUPPORTED" != *[[:cntrl:]]* ]] \
        && { [ -z "$R_GODOT_USER_WINDOWS$R_GODOT_USER_LINUX" ] \
@@ -754,8 +756,8 @@ godot_info_reset() {
     R_GODOT_USER_WINDOWS=""; R_GODOT_USER_LINUX=""
 }
 
-# A file name at the top of the game folder: one name, no control character.
-godot_file_name() {                            # $1 = name
+# A file name at the top of a game folder: one name, no control character.
+plain_name() {                                  # $1 = name
     [ -n "$1" ] && [ "$1" != . ] && [ "$1" != .. ] \
         && [[ "$1" != */* && "$1" != *[[:cntrl:]]* ]]
 }

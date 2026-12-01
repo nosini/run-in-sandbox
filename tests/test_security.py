@@ -2824,6 +2824,69 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertNotIn(str(outside), result.stdout)
         self.assertNotIn(str(self.game / "leak"), result.stdout)
 
+    def test_binds_into_the_game_home_and_folder_follow_no_link(self):
+        # bwrap follows links in a destination: one the game left in its home
+        # or in /game would put the mount anywhere in the sandbox -- over
+        # /run, where sandbox-attach's socket goes, or over /etc.
+        self.godot_windows_release("4.3.0", pack="upper")   # bound at /game/Game.pck
+        self.godot_runtime("4.3.0")
+        capture = self.home / "game-sandboxes" / "game"
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        (roaming / "Godot").mkdir(parents=True)
+        share = capture / "home" / ".local" / "share"
+        share.mkdir(parents=True)
+        (share / "godot").symlink_to("../../../../run")
+        args = self.recorded_args("--godot", "--headless")
+        triples = [args[i:i + 3] for i in range(len(args))]
+        self.assertFalse([t for t in triples if t[0] == "--bind" and t[1] == str(roaming / "Godot")])
+        (share / "godot").unlink()
+        (capture / "home" / ".local").rename(capture / "home" / "elsewhere")
+        (capture / "home" / ".local").symlink_to("elsewhere")
+        args = self.recorded_args("--godot", "--headless")
+        self.assertFalse([t for t in (args[i:i + 3] for i in range(len(args)))
+                          if t[0] == "--bind" and t[1] == str(roaming / "Godot")])
+        (capture / "home" / ".local").unlink()
+        (capture / "home" / "elsewhere").rename(capture / "home" / ".local")
+        args = self.recorded_args("--godot", "--headless")
+        self.assertIn(["--bind", str(roaming / "Godot"), f"{self.home}/.local/share/godot"],
+                      [args[i:i + 3] for i in range(len(args))])
+        # The runtime and the pack go to /game: a link there, in what the game
+        # wrote or in the game folder itself, stops the launch.
+        for where in (capture / "overlay" / "rw", self.game):
+            for name in ("Game.x86_64", "Game.pck"):
+                with self.subTest(where=where.name, name=name):
+                    (where / name).unlink(missing_ok=True)
+                    (where / name).symlink_to("../tmp/pwn")
+                    result = self.cli("--headless", "--godot", self.game, "/bin/true", check=False)
+                    self.assertNotEqual(result.returncode, 0, result.stdout[:200])
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("symbolic link", result.stderr)
+                    (where / name).unlink()
+
+    def test_renpy_binds_follow_no_link_and_names_stay_names(self):
+        self.renpy_windows_release()
+        self.renpy_sdk()
+        self.recorded_args("--renpy", "--headless")
+        capture = self.home / "game-sandboxes" / "game"
+        rw = capture / "overlay" / "rw"
+        for target in (rw / "Game.sh", rw / "lib", self.game / "Game.sh"):
+            with self.subTest(target=str(target.relative_to(self.base))):
+                target.symlink_to("../tmp")
+                result = self.cli("--headless", "--renpy", self.game, "/bin/true", check=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout[:200])
+                self.assertEqual(result.stdout, "")
+                self.assertIn("symbolic link", result.stderr)
+                target.unlink()
+        # NAME.py beside NAME.exe names the files bound in: never .. or nothing.
+        for name in ("Game.py", "Game.exe", "Game-32.exe"):
+            (self.game / name).unlink()
+        for name in ("..", ""):
+            (self.game / f"{name}.py").write_text("")
+            (self.game / f"{name}.exe").write_bytes(b"MZ")
+        result = self.cli("--headless", "--renpy", self.game, "/bin/true", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+
     def test_godot_refusals(self):
         self.godot_windows_release("4.2.2")
         (self.game / "extra.dll").write_bytes(b"MZ")

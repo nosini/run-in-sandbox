@@ -1848,6 +1848,42 @@ mine() {
     [ "$SEPARATE_UID" = 1 ] && [ "$RECLAIMED" = 0 ] || return 0
     reclaim "$CAP" && RECLAIMED=1
 }
+
+# Whether a bind destination inside what the game could write to last time
+# -- its home, or /game, the overlay over the game folder -- is reached
+# without a link. bwrap follows links in a destination inside the sandbox's
+# root, so one the game left there (home/.local/share/godot -> ../../../../run)
+# would put the mount anywhere in the sandbox: over /run, say, where
+# sandbox-attach's socket goes. Every host folder that makes up that place is
+# looked at: home/, or overlay/rw/ and the game folder below it. A part the
+# host user cannot look at counts as a link, once the capture is taken back
+# (mine) under a uid of its own. $1 = path below those folders.
+bind_target_safe() {                  # $1 = relative path, $2... = host folders
+    local rel="$1" base p part retry
+    local -a parts
+    shift
+    [ -n "$rel" ] && [[ "$rel" != /* ]] || return 1
+    IFS=/ read -r -d '' -a parts < <(printf '%s' "$rel") || true   # a newline is just another character
+    for retry in 0 1; do
+        for base in "$@"; do
+            p="$base"
+            [ ! -L "$p" ] || return 1
+            [ -e "$p" ] || continue
+            for part in "${parts[@]}"; do
+                case "$part" in ""|.|..) return 1 ;; esac
+                if [ ! -x "$p" ]; then
+                    [ "$retry" = 0 ] && [ "$SEPARATE_UID$RECLAIMED" = 10 ] && mine && continue 3
+                    return 1
+                fi
+                p="$p/$part"
+                [ ! -L "$p" ] || return 1
+                [ -e "$p" ] || break
+            done
+        done
+        return 0
+    done
+    return 1
+}
 # Before anything reads the layers: an old capture's rw/ and work/ move under
 # overlay/. Taking them back first is what lets the rename write inside them.
 if [ -e "$CAP/rw" ] || [ -L "$CAP/rw" ] || [ -e "$CAP/work" ] || [ -L "$CAP/work" ]; then
@@ -2755,6 +2791,12 @@ if [ -n "$RENPY_SPEC" ]; then
     done
     RENPY_ARGS+=( --ro-bind "$RENPY_LIB/renpy" "$plat/$RENPY_NAME"
                   --ro-bind "$RENPY_SDK/renpy.sh" "/game/$RENPY_NAME.sh" )
+    for ((i = 2; i < ${#RENPY_ARGS[@]}; i += 3)); do
+        bind_target_safe "${RENPY_ARGS[i]#/game/}" "$CAP/overlay/rw" "$GAMEDIR" || {
+            echo "--renpy: ${RENPY_ARGS[i]} is reached through a symbolic link in the" >&2
+            echo "game folder or in what the game wrote ($CAP/overlay/rw); not starting it" >&2
+            exit 1; }
+    done
     set -- /bin/sh "/game/$RENPY_NAME.sh" "$@"
 fi
 
@@ -2772,6 +2814,12 @@ if [ -n "$GODOT_SPEC" ]; then
     if [ "$GODOT_PACK" != "$GODOT_NAME.pck" ]; then
         GODOT_ARGS+=( --ro-bind "$GAMEDIR/$GODOT_PACK" "/game/$GODOT_NAME.pck" )
     fi
+    for ((i = 2; i < ${#GODOT_ARGS[@]}; i += 3)); do
+        bind_target_safe "${GODOT_ARGS[i]#/game/}" "$CAP/overlay/rw" "$GAMEDIR" || {
+            echo "--godot: ${GODOT_ARGS[i]} is reached through a symbolic link in the" >&2
+            echo "game folder or in what the game wrote ($CAP/overlay/rw); not starting it" >&2
+            exit 1; }
+    done
     # A Windows run under Proton kept the game's user data in the prefix's
     # AppData\Roaming\Godot, Linux keeps it in ~/.local/share/godot -- or both
     # in a folder named by the project (application/config/use_custom_user_dir)
@@ -2788,7 +2836,12 @@ if [ -n "$GODOT_SPEC" ]; then
     for ((godot_i = 0; godot_i < ${#godot_user[@]}; godot_i += 2)); do
         godot_saves="$godot_roaming/${godot_user[godot_i]}"
         if [ -d "$godot_saves" ] && [ "$(realpath -- "$godot_saves" 2>/dev/null || true)" = "$godot_saves" ]; then
-            GODOT_ARGS+=( --bind "$godot_saves" "$HOME/.local/share/${godot_user[godot_i + 1]}" )
+            if bind_target_safe ".local/share/${godot_user[godot_i + 1]}" "$CAP/home"; then
+                GODOT_ARGS+=( --bind "$godot_saves" "$HOME/.local/share/${godot_user[godot_i + 1]}" )
+            else
+                echo "sandbox-game: note: not showing the Proton run's saves at" \
+                     "~/.local/share/${godot_user[godot_i + 1]}: a symbolic link is on the way there" >&2
+            fi
         fi
     done
     GODOT_CMD=( "/game/$GODOT_NAME.x86_64" )
@@ -3053,7 +3106,12 @@ if [ "$MHUD" = 1 ]; then
         echo "mangohud not found (openSUSE: zypper in mangohud)" >&2; exit 1; }
     CFG="${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud"
     if [ -d "$CFG" ]; then
-        MANGOHUD_ARGS=( --ro-bind "$CFG" "$HOME/.config/MangoHud" )
+        if bind_target_safe .config/MangoHud "$CAP/home"; then
+            MANGOHUD_ARGS=( --ro-bind "$CFG" "$HOME/.config/MangoHud" )
+        else
+            echo "sandbox-game: note: MangoHud's settings left out: a symbolic link" \
+                 "is on the way to ~/.config/MangoHud in the sandbox" >&2
+        fi
     fi
     if [ "$WAYLAND_X11" = 1 ] && [ "$GS" = 1 ]; then
         # MangoHud checks X11 shortcuts even for a Wayland surface, keeping
@@ -3445,7 +3503,8 @@ fi
 GSET_ARGS=()
 if [ "$HEADLESS" = 0 ] && command -v gsettings >/dev/null \
    && LAYOUT="$(gsettings get org.gnome.desktop.wm.preferences button-layout 2>/dev/null)" \
-   && [[ "$LAYOUT" =~ ^\'[a-z:,_-]*\'$ ]]; then
+   && [[ "$LAYOUT" =~ ^\'[a-z:,_-]*\'$ ]] \
+   && bind_target_safe .config/glib-2.0/settings/keyfile "$CAP/home"; then
     printf '[org/gnome/desktop/wm/preferences]\nbutton-layout=%s\n' "$LAYOUT" > "$CAP/gsettings"
     GSET_ARGS=( --ro-bind "$CAP/gsettings" "$HOME/.config/glib-2.0/settings/keyfile"
                 --setenv GSETTINGS_BACKEND keyfile )
