@@ -274,8 +274,17 @@ esac
             runtime = runtime_dir / runtime_name
             runtime.write_text("#!/bin/sh\n")
             runtime.chmod(0o755)
-            runtime_label = self.library.runtime(self.library.entry("spark"))
+            # The entry the manager holds still says Proton, from before the
+            # runtime came: Remove Windows prefix is offered all the same,
+            # and the entry follows (Overview, shortcuts and Programs read it).
+            (self.library.capture("spark") / "compat/pfx").mkdir(parents=True)
+            held = self.library.entry("spark")
+            self.assertTrue(self.library.prefix_obsolete(dict(held)))
+            runtime_label = self.library.runtime(held)
             self.assertEqual(runtime_label, "Godot · Linux runtime")
+            self.assertEqual(held["engine"], "native")
+            self.assertFalse(self.library.uses_proton(held))
+            self.assertTrue(self.library.prefix_obsolete(held, runtime_label))
             self.assertTrue(self.library.matches(entry, "godot", runtime=runtime_label))
             shutil.rmtree(runtime_dir)
             self.assertEqual(self.library.runtime(self.library.entry("spark")),
@@ -305,7 +314,9 @@ esac
         with patch.object(self.library, "describe", side_effect=AssertionError("Already detected")):
             self.assertEqual(self.library.runtime(saved), "RPG Maker MV/MZ · NW.js")
         # A missing game folder shows nothing rather than failing the library.
-        gone = dict(entry, name="gone", selection=str(self.home / "Games/Gone"))
+        # (runtime() updated ENTRY in place: the missing game has no engine yet.)
+        gone = {key: value for key, value in entry.items() if key != "engine"}
+        gone.update(name="gone", selection=str(self.home / "Games/Gone"))
         self.library.capture("gone").mkdir(parents=True)
         self.library.save_entry(gone)
         self.assertEqual(self.library.runtime(gone), "")

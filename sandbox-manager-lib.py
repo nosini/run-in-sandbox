@@ -1215,6 +1215,9 @@ PY
                         engine = detected
                         with self.lock:
                             self.update_entry(entry["name"], engine=engine)
+                        # And in the entry the caller holds: Overview, shortcuts
+                        # and uses_proton read it next, not the saved file.
+                        entry["engine"] = engine
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 pass  # an unavailable game shows no runtime, as before
         if windows_renpy and engine in ("native", "proton"):
@@ -1271,9 +1274,11 @@ PY
                     or prefix.is_symlink() or not prefix.is_dir():
                 return False
             if entry.get("kind") == "windows" \
-                    or str(entry.get("program") or "").startswith("/compat") \
-                    or self.uses_proton(entry):
+                    or str(entry.get("program") or "").startswith("/compat"):
                 return False
+            # What runs it now, detected again where that can change -- not
+            # the engine saved before, which a runtime installed since has
+            # made stale. A launch_with=proton setting comes out as Proton.
             if runtime is None:
                 runtime = self.runtime(entry)
             return bool(runtime) and runtime not in (

@@ -168,7 +168,9 @@ def main():
                             raise ValueError(f"Leave out the env= in front: {word[4:]}")
                     result["env"] = " ".join(words)
                 self.manager.library.save_preferences(self.name, result)
-                self.manager.refresh_runtimes()  # launch_with may now choose Proton
+                # launch_with may now choose Proton, and with it whether
+                # Overview offers to remove the Windows prefix.
+                self.manager.refresh_runtimes(self.manager.settings_saved)
                 self.state.mark_saved(result)
                 if result["scope"] == "clear":
                     # The game's file is gone, so its own list of variables
@@ -1408,6 +1410,12 @@ def main():
             box.connect("map", mapped)
             return box
 
+        def settings_saved(self):
+            """Overview follows what runs the game now, unless it holds edits."""
+            if self.selected and not self.overview_edited():
+                self.build_overview(self.selected)
+                self.update_state()
+
         def runtimes_changed(self):
             """After a runtime came or went: the Engines window, every game's
             label and the selected game's page show it."""
@@ -1415,9 +1423,20 @@ def main():
                 # What the games need is read from their labels: refreshed first.
                 if self.engines_window is not None:
                     self.fill_engines()
-                if self.selected and not self.overview_edited():
-                    self.build_overview(self.selected)
-                    self.update_state()
+                # Detected engines may have changed with the runtime: Settings
+                # reads them again when next built (it is not rebuilt here,
+                # which would drop edits not saved yet), and Programs shows
+                # the Windows tools only while the game runs under Proton.
+                self.descriptions = {}
+                if self.selected:
+                    proton = self.selected["kind"] == "windows" \
+                        or self.selected.get("engine") == "proton"
+                    self.tools.set_visible(proton)
+                    if self.selected["kind"] != "windows":
+                        self.install_row.set_visible(self.selected.get("engine") == "proton")
+                    if not self.overview_edited():
+                        self.build_overview(self.selected)
+                        self.update_state()
             self.refresh_runtimes(relabelled)
 
         def native_runtime_row(self, rows, entry):
