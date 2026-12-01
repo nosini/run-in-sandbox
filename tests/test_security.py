@@ -2957,7 +2957,20 @@ main().catch((error) => { console.error(error); process.exit(1); });
         prefix.symlink_to(outside)
         args = self.recorded_args("--godot", "--headless")
         self.assertFalse([t for t in (args[i:i + 3] for i in range(len(args)))
-                          if t[:2] == ["--bind", target]])
+                          if len(t) == 3 and t[0] == "--bind" and t[2] == target])
+        self.assertNotIn(str(prefix), args)
+        self.assertNotIn(str(outside), args)
+        # So could one higher up, which the folder's own look does not see.
+        prefix.unlink()
+        roaming = prefix.parent
+        elsewhere = self.base / "elsewhere-roaming"
+        roaming.rename(elsewhere)
+        roaming.symlink_to(elsewhere)
+        (elsewhere / "Godot").mkdir()
+        (elsewhere / "Godot" / "save.dat").write_text("x")
+        args = self.recorded_args("--godot", "--headless")
+        self.assertFalse([t for t in (args[i:i + 3] for i in range(len(args)))
+                          if len(t) == 3 and t[0] == "--bind" and t[2] == target])
 
     def test_godot_file_names_cannot_name_a_pack_outside_the_game(self):
         # A file name with newlines in it once added its own lines to what
