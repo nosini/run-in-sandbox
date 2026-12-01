@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -205,7 +206,9 @@ case "$1" in
          */Broken) echo 'sandbox-get-runtime: sandbox-game-lib not found' >&2; exit 1 ;;
          *) exit 3 ;;
          esac ;;
---progress) echo 'Downloading x'; echo 'progress 10 100'; echo 'progress 100 100'
+--progress) [ "$3" = hang ] && echo $$ > "$HOME/pid"
+            echo 'Downloading x'; echo 'progress 10 100'; echo 'progress 100 100'
+            if [ "$3" = hang ]; then exec sleep 60; fi
             if [ "$3" = 9.9 ]; then echo 'sandbox-get-runtime: no Godot 9.9 here' >&2; exit 1; fi
             echo 'Installed it' ;;
 --remove) [ "$3" = /x/ok ] || { echo "sandbox-get-runtime: not a runtime this can remove: $3" >&2; exit 1; } ;;
@@ -265,6 +268,48 @@ esac
             library.remove_runtime("/x/other")
         # Arguments are never options to the tool.
         self.assertIn("--remove -- /x/ok", (self.home / "calls").read_text())
+
+    def alive(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def test_a_failed_download_read_ends_its_child(self):
+        library = self.fake_runtime_tool()
+        def broken(*_):
+            raise KeyError("progress")
+        started = time.monotonic()
+        with self.assertRaises(KeyError):
+            library.download_runtime("godot", "hang", broken)
+        # Waiting for the child instead of ending it takes its full minute.
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertFalse(self.alive(int((self.home / "pid").read_text())))
+        self.assertEqual(library.download_processes, set())
+
+    def test_stopping_downloads_ends_the_running_ones_and_refuses_new_ones(self):
+        library = self.fake_runtime_tool()
+        failure = []
+        def download():
+            try:
+                library.download_runtime("godot", "hang")
+            except RuntimeError as error:
+                failure.append(str(error))
+        thread = threading.Thread(target=download)
+        thread.start()
+        for _ in range(100):
+            if (self.home / "pid").is_file() and library.download_processes:
+                break
+            time.sleep(0.05)
+        pid = int((self.home / "pid").read_text())
+        library.stop_downloads()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(self.alive(pid))
+        self.assertEqual(len(failure), 1)
+        with self.assertRaisesRegex(RuntimeError, "closing"):
+            library.download_runtime("godot", "4.3")
 
     def test_runtime_tool_missing_is_said_plainly(self):
         library = core.Library(self.home / "nowhere/sandbox-game", ROOT, ROOT / "Sandbox game",

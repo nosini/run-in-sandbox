@@ -167,6 +167,9 @@ class Library:
         # One folder search at a time. It walks the folders without the lock
         # above: a game started meanwhile must not wait for the walk.
         self.search_lock = threading.Lock()
+        # Running sandbox-get-runtime children, so that quitting can end them.
+        self.download_processes, self.downloads_stopped = set(), False
+        self.download_lock = threading.Lock()
 
     def capture(self, name):
         if not valid_name(name):
@@ -1031,24 +1034,60 @@ PY
         if engine not in ("godot", "renpy"):
             raise ValueError(f"unknown engine: {engine}")
         env = dict(os.environ, HOME=str(self.home), XDG_DATA_HOME=str(self.data))
-        with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as errors, \
-                subprocess.Popen([str(self.runtime_tool()), "--progress", engine, version],
-                                 stdout=subprocess.PIPE, stderr=errors, text=True,
-                                 errors="replace", env=env) as process:
-            for line in process.stdout:
-                line = line.strip()
-                words = line.split()
-                if len(words) == 3 and words[0] == "progress" \
-                        and words[1].isdigit() and words[2].isdigit():
-                    if progress:
-                        progress(int(words[1]), int(words[2]), None)
-                elif line and progress:
-                    progress(None, None, line)
-            code = process.wait()
-            if code:
-                errors.seek(0)
-                raise RuntimeError(self.runtime_tool_error(
-                    subprocess.CompletedProcess([], code, "", errors.read())))
+        with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as errors:
+            with self.download_lock:
+                if self.downloads_stopped:
+                    raise RuntimeError("the manager is closing")
+                process = subprocess.Popen([str(self.runtime_tool()), "--progress", engine, version],
+                                           stdout=subprocess.PIPE, stderr=errors, text=True,
+                                           errors="replace", env=env)
+                self.download_processes.add(process)
+            try:
+                with process:
+                    try:
+                        for line in process.stdout:
+                            line = line.strip()
+                            words = line.split()
+                            if len(words) == 3 and words[0] == "progress" \
+                                    and words[1].isdigit() and words[2].isdigit():
+                                if progress:
+                                    progress(int(words[1]), int(words[2]), None)
+                            elif line and progress:
+                                progress(None, None, line)
+                    except BaseException:
+                        # Leaving the block only waits for the child, which would
+                        # keep downloading after the failure.
+                        self.end_download(process)
+                        raise
+                    code = process.wait()
+                    if code:
+                        errors.seek(0)
+                        raise RuntimeError(self.runtime_tool_error(
+                            subprocess.CompletedProcess([], code, "", errors.read())))
+            finally:
+                with self.download_lock:
+                    self.download_processes.discard(process)
+
+    @staticmethod
+    def end_download(process, patience=3):
+        """SIGTERM a download's child, and SIGKILL it if it is still there after PATIENCE seconds."""
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(patience)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+    def stop_downloads(self):
+        """End every running download and refuse new ones: for quitting."""
+        with self.download_lock:
+            self.downloads_stopped = True
+            processes = list(self.download_processes)
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+        for process in processes:
+            self.end_download(process, 2)
 
     def remove_runtime(self, folder):
         result = self.runtime_tool_run("--remove", "--", str(folder))

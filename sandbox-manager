@@ -213,6 +213,9 @@ def main():
             # Runtime downloads by (engine, version): {"fraction", "text"},
             # written by the download's thread, read by every control showing it.
             self.downloads = {}
+            # What shows them: one timer, running only while a download does.
+            self.download_views, self.download_timer = set(), False
+            self.runtimes_request = None
             self.engines_window = self.engines_body = self.engines_request = self.engines_data = None
             self.locate_button = None
             self.refreshing = False
@@ -353,6 +356,8 @@ def main():
 
         def close(self, *_):
             self.closed = True
+            # Downloads are children of this process: they would go on without it.
+            self.library.stop_downloads()
             with self.icon_wakeup:
                 self.icon_wakeup.notify()
             self.appearance.preview(self.appearance.saved_theme)
@@ -530,9 +535,11 @@ def main():
             page being edited: saved settings can choose Proton for one game, or
             the defaults for all of them. THEN runs once they are shown."""
             entries = {name: row.entry for name, row in self.rows.items()}
+            request = object()
+            self.runtimes_request = request
             def done(runtimes, error):
-                if error:
-                    return
+                if error or self.runtimes_request is not request:
+                    return  # a newer call shows its own answer
                 for name, runtime in runtimes.items():
                     row = self.rows.get(name)
                     if row is not None and row.entry is entries[name]:
@@ -1376,6 +1383,7 @@ def main():
                     self.toast(f"Installed the {name}")
                 self.runtimes_changed()
             self.work(download, finished)
+            self.watch_downloads()
             self.render_engines()
 
         def download_control(self, engine, version, label="Download"):
@@ -1388,11 +1396,7 @@ def main():
             button.connect("clicked", lambda *_: self.download_runtime(engine, version))
             box.append(bar)
             box.append(button)
-            ticking = [False]
             def tick():
-                if not box.get_mapped():
-                    ticking[0] = False
-                    return False
                 state = self.downloads.get(key)
                 bar.set_visible(state is not None)
                 button.set_sensitive(state is None)
@@ -1402,14 +1406,26 @@ def main():
                     bar.pulse()
                 elif state:
                     bar.set_fraction(state["fraction"])
-                return True
             def mapped(*_):
-                if not ticking[0]:
-                    ticking[0] = True
-                    tick()
-                    GLib.timeout_add(200, tick)
+                self.download_views.add(tick)
+                tick()
+                self.watch_downloads()
             box.connect("map", mapped)
+            box.connect("unmap", lambda *_: self.download_views.discard(tick))
             return box
+
+        def watch_downloads(self):
+            """Redraw the download controls every 200 ms while a download runs, and
+            once more when the last one is gone."""
+            if self.download_timer or not self.downloads:
+                return
+            self.download_timer = True
+            def redraw():
+                for tick in list(self.download_views):
+                    tick()
+                self.download_timer = bool(self.downloads)
+                return self.download_timer
+            GLib.timeout_add(200, redraw)
 
         def settings_saved(self):
             """Overview follows what runs the game now, unless it holds edits."""
