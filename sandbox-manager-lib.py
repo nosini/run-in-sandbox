@@ -473,6 +473,10 @@ class Library:
         try:
             with os.scandir(folder) as entries:
                 for item in entries:
+                    # A package.nw folder runs on NW.js as it is.
+                    if item.name.casefold() == "package.nw" \
+                            and item.is_dir(follow_symlinks=False):
+                        return True
                     if not item.is_file(follow_symlinks=False):
                         continue
                     if item.name.casefold() in ("package.nw", "nw.pak", "nw.dll"):

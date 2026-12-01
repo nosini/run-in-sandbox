@@ -604,6 +604,11 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(self.lib('packed_nwapp "$1"', str(game)).stdout, "package.nw\n")
         self.assertEqual(self.engine(game), "nwjs")
         self.assertEqual(self.engine(package), "nwjs")
+        # In any case, as Windows finds it.
+        package = package.rename(game / "Package.NW")
+        self.assertEqual(self.lib('packed_nwapp "$1"', str(game)).stdout, "Package.NW\n")
+        self.assertEqual(self.engine(game), "nwjs")
+        package = package.rename(game / "package.nw")
         # A package.nw folder is an unpacked app, its game the folder above.
         package.unlink()
         package.mkdir()
@@ -760,9 +765,12 @@ printf '%s\\0' "$@" > {shlex.quote(str(self.record))}
         args = [arg.decode() for arg in self.launch(self.game)]
         self.assertIn("/sandbox-evb-unpack", args)
         self.assertEqual(args[args.index(str(self.game)) + 9], "Game.exe")
-        (self.game / "package.nw").write_bytes(nw_zip({"package.json": b"{}"}))
+        (self.game / "Package.nw").write_bytes(nw_zip({"package.json": b"{}"}))
         args = [arg.decode() for arg in self.launch(self.game)]
-        self.assertEqual(args[args.index(str(self.game)) + 9], "package.nw")
+        self.assertEqual(args[args.index(str(self.game)) + 9], "Package.nw")
+        # Selected itself, as when the folder is.
+        args = [arg.decode() for arg in self.launch(self.game / "Package.nw")]
+        self.assertEqual(args[args.index(str(self.game)) + 9], "Package.nw")
 
     def test_launch_with_proton_runs_the_exe_itself(self):
         config = self.home / ".config/sandbox-game/games"

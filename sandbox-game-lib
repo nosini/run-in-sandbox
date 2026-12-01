@@ -614,14 +614,18 @@ has_windows_nwjs() {                           # $1 = game dir
 }
 
 # The packed NW.js game at the top of a game folder, by name, if any: a
-# package.nw zip, else an .exe packed by Enigma Virtual Box or carrying a zip.
-# It unpacks into the folder it runs from, so only one there will do.
+# package.nw zip, in any case as Windows finds it, else an .exe packed by
+# Enigma Virtual Box or carrying a zip. It unpacks into the folder it runs
+# from, so only one there will do.
 packed_nwapp() {                               # $1 = game dir -> stdout
     local exe nwjs=""
-    if is_zip_nwapp "$(find_root "$1")/package.nw"; then
-        echo package.nw
-        return 0
-    fi
+    while IFS= read -r -d '' exe; do
+        if is_zip_nwapp "$exe"; then
+            printf '%s\n' "${exe##*/}"
+            return 0
+        fi
+    done < <(find "$(find_root "$1")" -maxdepth 1 -type f -iname package.nw -print0 2>/dev/null \
+             | sort -z || true)
     ! has_windows_nwjs "$1" || nwjs=1
     while IFS= read -r -d '' exe; do
         if is_evb_nwapp "$exe" || { [ -n "$nwjs" ] && is_zip_nwapp "$exe"; }; then
@@ -648,10 +652,11 @@ is_rgss() {
 # (native too), an NW.js app packed into its .exe or a package.nw, a Windows
 # .exe under Proton.
 # For the preferences, which offer only what that engine can do.
-# Sets R_ENGINE to nwjs, native, pgmmv, mkxp, proton, or empty when nothing is found.
-# shellcheck disable=SC2034  # an output, read by whoever sourced this
+# Sets R_ENGINE to nwjs, native, pgmmv, mkxp, proton, or empty when nothing is found,
+# and R_PACKED to the packed NW.js game's file name for nwjs when there is one.
+# shellcheck disable=SC2034  # outputs, read by whoever sourced this
 game_engine() {                                # $1 = selection, $2 = optional launch_with override
-    R_ENGINE=""
+    R_ENGINE="" R_PACKED=""
     if [ "${2:-$(cfg_get launch_with auto)}" = proton ]; then
         R_ENGINE=proton
         return
@@ -673,7 +678,7 @@ game_engine() {                                # $1 = selection, $2 = optional l
             R_ENGINE=native
         elif godot_native "$R_GAMEDIR"; then
             R_ENGINE=native
-        elif packed_nwapp "$R_GAMEDIR" >/dev/null; then
+        elif R_PACKED="$(packed_nwapp "$R_GAMEDIR")"; then
             R_ENGINE=nwjs
         elif has_windows_exe "$R_GAMEDIR"; then
             R_ENGINE=proton
@@ -684,10 +689,11 @@ game_engine() {                                # $1 = selection, $2 = optional l
                    elif is_rgss "$R_GAMEDIR"; then R_ENGINE=mkxp
                    elif renpy_native "$R_GAMEDIR"; then R_ENGINE=native
                    elif godot_native "$R_GAMEDIR"; then R_ENGINE=native
-                   elif is_evb_nwapp "$1"; then R_ENGINE=nwjs
-                   elif has_windows_nwjs "$R_GAMEDIR" && is_zip_nwapp "$1"; then R_ENGINE=nwjs
+                   elif is_evb_nwapp "$1"; then R_ENGINE=nwjs R_PACKED="${1##*/}"
+                   elif has_windows_nwjs "$R_GAMEDIR" && is_zip_nwapp "$1"; then
+                       R_ENGINE=nwjs R_PACKED="${1##*/}"
                    else R_ENGINE=proton; fi ;;
-            *.nw)  if is_zip_nwapp "$1"; then R_ENGINE=nwjs; else R_ENGINE=native; fi ;;
+            *.nw)  if is_zip_nwapp "$1"; then R_ENGINE=nwjs R_PACKED="${1##*/}"; else R_ENGINE=native; fi ;;
             *.json) if is_pgmmv "$R_GAMEDIR"; then R_ENGINE=pgmmv; else R_ENGINE=native; fi ;;
             *)     R_ENGINE=native ;;
         esac

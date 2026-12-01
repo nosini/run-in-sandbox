@@ -132,7 +132,7 @@ EVB_EXE=""
 if [ -z "$APPDIR" ] && [ "$(cfg_get launch_with auto)" != proton ]; then
     game_engine "$SEL"
     if [ "$R_ENGINE" = nwjs ]; then
-        if [ -d "$SEL" ]; then EVB_EXE="$(packed_nwapp "$GAMEDIR")"; else EVB_EXE="${SEL##*/}"; fi
+        EVB_EXE="$R_PACKED"
         APPDIR="$GAMEDIR"
     fi
 fi

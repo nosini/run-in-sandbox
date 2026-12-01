@@ -943,6 +943,19 @@ wait
         self.assertEqual(self.library.entry("foo")["engine"], "nwjs")
         self.assertEqual(self.library.runtime(updated), "RPG Maker MV/MZ · NW.js")
 
+    def test_a_package_nw_folder_saved_as_proton_is_detected(self):
+        # The app unpacked in a package.nw folder beside the Windows NW.js's
+        # .exe, without the runtime's own files there.
+        game = self.home / "Games/Foo"
+        (game / "package.nw").mkdir(parents=True)
+        (game / "package.nw/package.json").write_text("{}")
+        (game / "Game.exe").write_bytes(b"MZ" + bytes(100))
+        self.library.capture("foo").mkdir(parents=True)
+        entry = dict(name="foo", title="Foo", kind="existing", directory=str(game),
+                     selection=str(game), program="", arguments="", engine="proton", volume="/")
+        self.library.save_entry(entry)
+        self.assertEqual(self.library.refresh()[0]["engine"], "nwjs")
+
     def test_a_game_still_under_proton_is_not_detected_again_without_a_prefix(self):
         game = self.native_game(self.home / "Games/Foo")
         self.library.capture("foo").mkdir(parents=True)
