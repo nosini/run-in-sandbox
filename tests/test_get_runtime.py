@@ -75,6 +75,8 @@ class Site(http.server.ThreadingHTTPServer):
         # bytes (allowed); "extra" with bytes past the range sent too;
         # "longer" claiming a longer range than was asked.
         self.range_mode = None
+        # True: every answer is chunked and ends in the middle of a chunk.
+        self.cut_off = False
 
     def handle_error(self, request, client_address):
         # A client that read what it needed and hung up is no error.
@@ -105,6 +107,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = site.files.get(self.path)
         if body is None:
             self.send_error(404)
+            return
+        if self.server.cut_off:
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"1000\r\n" + body[:10])
             return
         match = re.fullmatch(r"bytes=(\d+)-(\d+)", rng or "")
         if match and site.ranges:
@@ -158,6 +166,14 @@ def sdk_tar(top, version, extra=()):
         for args in extra:
             add(**args)
     return out.getvalue()
+
+
+def patched(data, signature, offset, new):
+    """DATA with the bytes NEW written OFFSET bytes after every SIGNATURE."""
+    out = bytearray(data)
+    for found in re.finditer(re.escape(signature), data):
+        out[found.start() + offset:found.start() + offset + len(new)] = new
+    return bytes(out)
 
 
 def checksums(name, data, key="renpy"):
@@ -551,6 +567,60 @@ class GetRuntimeTests(unittest.TestCase):
                 result = self.run_tool("--remove", str(self.data / "renpy-8.3.7-sdk"))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_failures_of_every_other_kind_are_one_line_errors(self):
+        loader = importlib.machinery.SourceFileLoader("sandbox_get_runtime",
+                                                      str(ROOT / "sandbox-get-runtime"))
+        tool = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(tool)
+        # Output that is not UTF-8 is read, not a crash.
+        self.assertEqual(tool.lib("printf 'a\\377b'")[1], "a\ufffdb")
+
+        def refused(*args, message):
+            result = self.run_tool(*args)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertTrue(result.stderr.startswith("sandbox-get-runtime: "), result.stderr)
+            self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+            self.assertIn(message, result.stderr)
+            self.assertEqual(list(self.data.iterdir()), [])
+
+        # Digits of other scripts, and numbers too long for int().
+        refused("renpy", "\u0668.\u0663.\u0667", message="not a Ren'Py version")
+        refused("godot", "\u0664.\u0663", message="not a Godot version")
+        refused("renpy", "8." + "9" * 4400, message="not a Ren'Py version")
+        refused("godot", "4." + "9" * 4400, message="not a Godot version")
+        # A mirror address that is none.
+        urls = dict(self.env)
+        for var, tool_args in (("SANDBOX_GODOT_DOWNLOADS", ("godot", "4.2.2")),
+                               ("SANDBOX_RENPY_DOWNLOADS", ("renpy", "8.3.7"))):
+            for bad in ("not-a-url", "http://[::1/x", "http://a b/x"):
+                with self.subTest(f"{var}={bad}"):
+                    self.env[var] = bad
+                    refused(*tool_args, message=bad)
+        self.env = urls
+        # An answer that ends in the middle of a chunk.
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        self.site.cut_off = True
+        refused("renpy", "8.3.7", message="cut short")
+        self.site.cut_off = False
+        # Templates that are encrypted, damaged inside or compressed in a way
+        # zipfile cannot read.
+        plain = templates_zip("4.2.2.stable", padding=1000)
+        runtime = zipfile.ZipFile(io.BytesIO(plain)).getinfo("templates/linux_release.x86_64")
+        inside = runtime.header_offset + 30 + len(runtime.filename)
+        damaged = bytearray(plain)
+        damaged[inside:inside + 8] = b"\xff" * 8
+        for label, data, message in (
+                ("encrypted", patched(patched(plain, b"PK\x03\x04", 6, b"\x01"),
+                                      b"PK\x01\x02", 8, b"\x01"), "password"),
+                ("damaged", bytes(damaged), "cannot be unpacked"),
+                ("compression", patched(patched(plain, b"PK\x03\x04", 8, b"\x09"),
+                                        b"PK\x01\x02", 10, b"\x09"), "not supported")):
+            with self.subTest(label):
+                self.serve_godot("4.2.2-stable", data)
+                refused("godot", "4.2.2", message=message)
 
     def test_renpy_folders_the_archive_closes_are_still_removable(self):
         self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
