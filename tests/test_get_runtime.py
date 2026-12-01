@@ -9,6 +9,7 @@ import http.server
 import io
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -33,6 +34,10 @@ class Site(http.server.ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
         self.files, self.ranges, self.requests = {}, True, []
+        # How ranges are answered: None as asked; "short" with at most 100
+        # bytes (allowed); "extra" with bytes past the range sent too;
+        # "longer" claiming a longer range than was asked.
+        self.range_mode = None
 
     def handle_error(self, request, client_address):
         # A client that read what it needed and hung up is no error.
@@ -61,9 +66,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         match = re.fullmatch(r"bytes=(\d+)-(\d+)", rng or "")
         if match and site.ranges:
             start, end = int(match.group(1)), min(int(match.group(2)), len(body) - 1)
+            if site.range_mode == "short":
+                end = min(end, start + 99)
+            elif site.range_mode == "longer":
+                end = len(body) - 1
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(body)}")
-            body = body[start:end + 1]
+            body = body[start:end + 1] + (bytes(1 << 20) if site.range_mode == "extra" else b"")
         else:
             self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -217,6 +226,47 @@ class GetRuntimeTests(unittest.TestCase):
         result = self.run_tool("godot", "4.2.2")
         self.assertEqual(result.returncode, 1)
         self.assertIn("not served in byte ranges", result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_godot_ranges_are_read_as_asked_and_no_further(self):
+        # A server may answer a range with less than asked: the rest is
+        # asked for next. More than asked, or past the range it names, is
+        # not what was asked for.
+        data = templates_zip("4.2.2.stable", padding=64 << 10)
+        self.serve_godot("4.2.2-stable", data)
+        self.site.range_mode = "short"
+        result = self.run_tool("godot", "4.2.2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.data / "godot-4.2.2-stable-runtime" / "version.txt").is_file())
+        for mode in ("extra", "longer"):
+            with self.subTest(mode):
+                shutil.rmtree(self.data / "godot-4.2.2-stable-runtime", ignore_errors=True)
+                self.site.range_mode = mode
+                result = self.run_tool("godot", "4.2.2")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("range", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_godot_members_larger_than_a_runtime_are_refused(self):
+        # The size the zip's directory gives is what extraction stops at.
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("templates/linux_release.x86_64", b"\x7fELF")
+            z.writestr("templates/linux_release.arm64", b"\x7fELF")
+            z.writestr("templates/version.txt", b"4.2.2.stable\n" + b" " * (8 << 10))
+        self.serve_godot("4.2.2-stable", out.getvalue())
+        result = self.run_tool("godot", "4.2.2")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("larger than any Godot runtime", result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_text_from_the_server_is_bounded(self):
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        self.site.files["/renpy/8.3.7/checksums.txt"] = b"#" * (5 << 20)
+        result = self.run_tool("renpy", "8.3.7")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("more than", result.stderr)
         self.assertEqual(list(self.data.iterdir()), [])
 
     # ---- Ren'Py -------------------------------------------------------------

@@ -58,6 +58,15 @@ RENPY_DOWNLOADS = "https://www.renpy.org/dl"
 USER_AGENT = "sandbox-get-runtime"
 CHUNK = 4 << 20
 TIMEOUT = 60
+# Upper bounds on what a server or an archive may hand over, far above the
+# real thing: a checksums.txt or index page is kilobytes, a Ren'Py SDK a few
+# hundred megabytes unpacked, a Godot runtime about 100 MB.
+MAX_TEXT = 4 << 20
+MAX_ARCHIVE = 2 << 30
+MAX_UNPACKED = 4 << 30
+MAX_ENTRIES = 200_000
+MAX_RUNTIME = 512 << 20
+MAX_VERSION_TXT = 4 << 10
 
 
 class Failure(Exception):
@@ -84,11 +93,19 @@ def request(url, headers=None):
     return OPENER.open(req, timeout=TIMEOUT)
 
 
+def read_capped(response, limit, url):
+    """The whole body, refusing one longer than LIMIT."""
+    data = response.read(limit + 1)
+    if len(data) > limit:
+        raise Failure(f"{url}: the server sent more than the {limit >> 20} MB expected")
+    return data
+
+
 def fetch_text(url):
     """The body of URL as text, or None when the server says 404."""
     try:
         with request(url) as response:
-            return response.read().decode("utf-8", "replace")
+            return read_capped(response, MAX_TEXT, url).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None
@@ -170,11 +187,20 @@ class RangeFile(io.RawIOBase):
         ahead = CHUNK if self.buf and self.pos == self.buf_start + len(self.buf) else 1 << 16
         end = min(self.size, self.pos + max(want, ahead)) - 1
         with request(self.url, {"Range": f"bytes={self.pos}-{end}"}) as response:
-            got = response.headers.get("Content-Range", "")
-            if response.status != 206 or not got.startswith(f"bytes {self.pos}-"):
+            got = response.headers.get("Content-Range", "").strip()
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", got)
+            # The part asked for, of the same file; a server may send less
+            # than asked (the rest is asked for next), never more.
+            if response.status != 206 or not match or int(match.group(1)) != self.pos \
+                    or int(match.group(3)) != self.size \
+                    or not self.pos <= int(match.group(2)) <= end:
                 raise Failure(f"{self.url}: the server answered a range request "
                               f"with something else ({response.status} {got!r})")
-            data = response.read()
+            length = int(match.group(2)) - self.pos + 1
+            data = response.read(length + 1)
+            if len(data) != length:
+                raise Failure(f"{self.url}: the server sent {len(data)} bytes for a range "
+                              f"of {length}")
         self.progress.add(len(data))
         self.buf_start, self.buf = self.pos, data
 
@@ -182,20 +208,18 @@ class RangeFile(io.RawIOBase):
         if size is None or size < 0:
             size = self.size - self.pos
         size = min(size, self.size - self.pos)
-        if size <= 0:
-            return b""
-        data = b""
-        offset = self.pos - self.buf_start
-        if 0 <= offset < len(self.buf):
+        parts = []
+        while size > 0:
+            offset = self.pos - self.buf_start
+            if not 0 <= offset < len(self.buf):
+                self._fill(size)
+                offset = 0
             # What the buffer holds of it, then the rest from where it ends.
-            data = self.buf[offset:offset + size]
-            self.pos += len(data)
-            size -= len(data)
-        if size:
-            self._fill(size)
-            data += self.buf[:size]
-            self.pos += min(size, len(self.buf))
-        return data
+            part = self.buf[offset:offset + size]
+            parts.append(part)
+            self.pos += len(part)
+            size -= len(part)
+        return b"".join(parts)
 
     def readinto(self, b):
         data = self.read(len(b))
@@ -216,10 +240,14 @@ def download(url, dest, label):
     with response, open(dest, "wb") as out:
         length = response.headers.get("Content-Length")
         progress = Progress(label, int(length) if length and length.isdigit() else None)
+        if progress.total and progress.total > MAX_ARCHIVE:
+            raise Failure(f"{url} is larger than any SDK ({progress.total >> 20} MB); not downloading it")
         while True:
             data = response.read(1 << 20)
             if not data:
                 break
+            if progress.done + len(data) > MAX_ARCHIVE:
+                raise Failure(f"{url}: the server sent more than the {MAX_ARCHIVE >> 20} MB expected")
             out.write(data)
             digest.update(data)
             progress.add(len(data))
@@ -326,9 +354,14 @@ def get_godot(text):
         folder.mkdir()
         with zipfile.ZipFile(remote) as archive:
             members = set(archive.namelist())
-            for member in ("templates/version.txt", f"templates/{runtime}"):
+            for member, limit in (("templates/version.txt", MAX_VERSION_TXT),
+                                  (f"templates/{runtime}", MAX_RUNTIME)):
                 if member not in members:
                     raise Failure(f"{name} has no {member}")
+                # ZipExtFile stops at the size the directory gives (and checks
+                # the CRC-32 there): that size is what is bounded.
+                if archive.getinfo(member).file_size > limit:
+                    raise Failure(f"{name}'s {member} is larger than any Godot runtime's")
             # What is left to fetch: the runtime, compressed.
             remote.progress.total = (remote.progress.done
                                      + archive.getinfo(f"templates/{runtime}").compress_size)
@@ -402,6 +435,7 @@ def safe_members(archive, dest, tops):
     folders would then change modes and times wherever the new one points."""
     root = os.path.realpath(dest)
     seen = set()
+    total = 0
     for member in archive:
         parts = [part for part in member.name.split("/") if part not in ("", ".")]
         if not parts:
@@ -412,6 +446,9 @@ def safe_members(archive, dest, tops):
         if name in seen:
             raise Failure(f"entry twice in the SDK archive: {member.name!r}")
         seen.add(name)
+        total += max(member.size, 0)
+        if len(seen) > MAX_ENTRIES or total > MAX_UNPACKED:
+            raise Failure("the SDK archive unpacks to far more than any SDK")
         tops.add(parts[0])
         if len(tops) > 1:
             raise Failure(f"the SDK archive has more than one top folder: {sorted(tops)}")
