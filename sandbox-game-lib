@@ -351,18 +351,23 @@ native_binaries() {                            # $1 = dir
     mapfile -d '' files < <(find "$(find_root "$dir")" -maxdepth 1 -type f ! -name '*.sh' \
         ! -iname '*.exe' ! -iname '*.dll' ! -name '*.so' ! -name '*.so.*' -print0 2>/dev/null || true)
     [ "${#files[@]}" -gt 0 ] || return 0
-    for compat in "" --compat; do
-        list="$(elf_programs ${compat:+"$compat"} "${files[@]}" | grep -Eiv "/[^/]*(${NATIVE_JUNK})[^/]*$" || true)"
-        [ -z "$list" ] || break
-    done
-    [ -n "$list" ] || return 0
+    stems=""
     if [ -n "$(find "$(find_root "$dir")" -maxdepth 1 -type f -iname '*.exe' -print -quit 2>/dev/null || true)" ]; then
         stems="$(find "$(find_root "$dir")" -maxdepth 1 -type f \( -iname '*.exe' -o -name '*.runtimeconfig.json' \) \
             -printf '%f\n' 2>/dev/null | sed -E 's/(\.runtimeconfig\.json|\.[eE][xX][eE])$//' || true)"
-        list="$(awk -F'\t' 'NR == FNR { s[tolower($0)]; next }
-            { n = $2; sub(/.*\//, "", n); n = tolower(n); m = n; sub(/\.[^.]*$/, "", m)
-              if ((n in s) || (m in s)) print }' <(printf '%s\n' "$stems") - <<<"$list")"
     fi
+    # Filtered inside the loop: an unrelated 64-bit helper must not hide a
+    # matching 32-bit build from the compat pass.
+    for compat in "" --compat; do
+        list="$(elf_programs ${compat:+"$compat"} "${files[@]}" | grep -Eiv "/[^/]*(${NATIVE_JUNK})[^/]*$" || true)"
+        if [ -n "$stems" ]; then
+            list="$(awk -F'\t' 'NR == FNR { s[tolower($0)]; next }
+                { n = $2; sub(/.*\//, "", n); n = tolower(n); m = n; sub(/\.[^.]*$/, "", m)
+                  if ((n in s) || (m in s)) print }' <(printf '%s\n' "$stems") - <<<"$list")"
+        fi
+        [ -z "$list" ] || break
+    done
+    [ -n "$list" ] || return 0
     rank_launchers "$dir" "$NATIVE_JUNK" strict <<<"$list"
 }
 

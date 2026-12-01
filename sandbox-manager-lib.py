@@ -437,18 +437,20 @@ class Library:
                 return self.apply_search(entries, states, found)
 
     def redetect_proton(self, entries):
-        """ENTRIES, with those saved as Proton that still hold a Windows prefix
+        """ENTRIES, with those saved as Proton that may run natively now
         detected again: a game that runs natively now (an EVB-packed RPG Maker
         one, or one updated with a Linux build) would otherwise stay labelled
-        Proton, and never offer Remove Windows prefix. Only the ones with a
-        prefix, since nothing else shows the difference."""
+        Proton, and never offer Remove Windows prefix. Games with a prefix are
+        always looked at, since nothing else shows the difference; others only
+        when an EVB-packed .exe makes that likely."""
         result = []
         for entry in entries:
             try:
                 selection = entry.get("selection", "")
                 if entry.get("engine") == "proton" and entry.get("kind") != "windows" and selection \
-                        and (self.capture(entry["name"]) / "compat" / "pfx").is_dir() \
-                        and Path(selection).exists():
+                        and Path(selection).exists() \
+                        and ((self.capture(entry["name"]) / "compat" / "pfx").is_dir()
+                             or self.proton_may_run_natively(entry)):
                     engine = self.describe(selection, entry["name"]).get("engine", "")
                     if engine and engine != "proton":
                         with self.lock:
@@ -457,6 +459,28 @@ class Library:
                 pass  # an unavailable game keeps what was saved
             result.append(entry)
         return result
+
+    @staticmethod
+    def proton_may_run_natively(entry):
+        """Cheaply whether a game saved as Proton may run on NW.js now: an .exe
+        packed by Enigma Virtual Box at the top of its folder. Games without
+        one, which a Linux build or a new runtime does not change, are not
+        described."""
+        directory = entry.get("directory")
+        if not directory:
+            return False
+        folder = Path(directory)
+        try:
+            with os.scandir(folder) as entries:
+                for item in entries:
+                    if not item.is_file(follow_symlinks=False) \
+                            or not item.name.casefold().endswith(".exe"):
+                        continue
+                    if b".enigma1" in Library.read_regular(folder / item.name, 0, 4096):
+                        return True
+        except OSError:
+            return False
+        return False
 
     def apply_search(self, entries, states, found):
         """refresh()'s reconnections, under the lock, over what was saved during the walk."""
@@ -1021,12 +1045,18 @@ PY
         stays as typed."""
         version = version.strip()
         if engine == "godot":
-            match = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?(?:[-.]([A-Za-z][A-Za-z0-9]*))?", version)
+            # The same ASCII and bounded digits sandbox-get-runtime reads, so
+            # a long or non-ASCII number is left as typed rather than crashing
+            # the window with an integer conversion limit.
+            match = re.fullmatch(
+                r"([0-9]{1,9})\.([0-9]{1,9})(?:\.([0-9]{1,9}))?"
+                r"(?:[-.]([A-Za-z][A-Za-z0-9]*))?", version)
             if match:
                 major, minor, patch, status = match.groups()
+                status = (status or "stable").lower()
                 version = f"{int(major)}.{int(minor)}" + (f".{int(patch)}" if int(patch or 0) else "") \
-                    + (f"-{status}" if status and status != "stable" else "")
-        elif engine == "renpy":
+                    + (f"-{status}" if status != "stable" else "")
+        elif engine == "renpy" and re.fullmatch(r"[0-9]{1,9}(\.[0-9]{1,9}){1,3}", version):
             version = ".".join((version.split(".") + ["0", "0"])[:3])
         return engine, version
 
@@ -1080,17 +1110,27 @@ PY
                 process.wait(patience)
             except subprocess.TimeoutExpired:
                 process.kill()
+                process.wait()
 
     def stop_downloads(self):
         """End every running download and refuse new ones: for quitting."""
         with self.download_lock:
             self.downloads_stopped = True
             processes = list(self.download_processes)
+        # One SIGTERM each: a child needs it only to stop reading and clean up
+        # its staging folder, which a second one would interrupt.
         for process in processes:
             if process.poll() is None:
                 process.terminate()
+        deadline = time.monotonic() + 2
         for process in processes:
-            self.end_download(process, 2)
+            if process.poll() is not None:
+                continue
+            try:
+                process.wait(max(deadline - time.monotonic(), 0))
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
     def remove_runtime(self, folder):
         result = self.runtime_tool_run("--remove", "--", str(folder))
@@ -1270,9 +1310,11 @@ PY
             if len(header) < 52 or header[:4] != b"\x7fELF" or header[4] not in (1, 2) \
                     or header[5] not in (1, 2) or header[6] != 1:
                 continue
-            width = 4 if header[4] == 1 else 8
-            if len(header) < 16 + 8 + width:
+            # A whole header: 52 bytes for a 32-bit ELF, 64 for a 64-bit one,
+            # as sandbox-game-lib's elf_programs requires.
+            if len(header) < (52 if header[4] == 1 else 64):
                 continue
+            width = 4 if header[4] == 1 else 8
             order = "little" if header[5] == 1 else "big"
             kind = int.from_bytes(header[16:18], order)
             machine = int.from_bytes(header[18:20], order)
@@ -1354,6 +1396,10 @@ PY
         if engine == "native" and entry.get("directory") and self.is_renpy(entry["directory"]):
             return self.RENPY
         return self.RUNTIMES.get(engine, "")
+
+    def proton_runtime(self, runtime):
+        """Whether RUNTIME, as runtime() names it, is a Proton one."""
+        return runtime in (self.RUNTIMES["proton"], self.RENPY_PROTON, self.GODOT_PROTON)
 
     def uses_proton(self, entry):
         if entry.get("kind") == "windows" or entry.get("engine") == "proton" \

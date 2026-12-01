@@ -54,6 +54,14 @@ def elf(machine=None, entry=0x401000, kind=2):
             + struct.pack("<HHIQ", kind, machine, 1, entry) + bytes(32))
 
 
+def elf32(machine=None, entry=0x8048000, kind=2):
+    """A 32-bit ELF header: this machine's 32-bit form by default."""
+    host = core.Library.ELF_MACHINES[os.uname().machine]
+    machine = machine or (3 if host == 62 else host)
+    return (b"\x7fELF" + bytes([1, 1, 1]) + bytes(9)
+            + struct.pack("<HHIIIIIHHHHHH", kind, machine, 1, entry, 0, 0, 0, 52, 0, 0, 0, 0, 0))
+
+
 class LibraryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -143,6 +151,23 @@ class LibraryTests(unittest.TestCase):
         # Launch with Proton in the settings decides it, as for Play.
         self.library.save_preferences("ace", {"scope": "game", "launch_with": "proton"})
         self.assertEqual(self.library.runtime(entry), "Windows program · Proton")
+
+    def test_programs_follow_launch_with_through_the_proton_runtime(self):
+        game = self.native_game(self.home / "Games/Ace")
+        entry = dict(name="ace", title="Ace", kind="existing", directory=str(game),
+                     selection=str(game), program="", arguments="", engine="mkxp")
+        self.library.capture("ace").mkdir(parents=True)
+        self.library.save_entry(entry)
+        for label in ("Windows program · Proton", "Ren'Py · Windows build · Proton",
+                      "Godot · Windows build · Proton"):
+            with self.subTest(label=label):
+                self.assertTrue(self.library.proton_runtime(label))
+        self.assertFalse(self.library.proton_runtime(self.library.runtime(entry)))
+        # Launch with Proton in the settings chooses it, with no engine change.
+        self.library.save_preferences("ace", {"scope": "game", "launch_with": "proton"})
+        self.assertTrue(self.library.proton_runtime(self.library.runtime(entry)))
+        self.library.save_preferences("ace", {"scope": "game", "launch_with": "auto"})
+        self.assertFalse(self.library.proton_runtime(self.library.runtime(entry)))
 
     def test_runtime_names_renpy_games_started_by_their_sh(self):
         game = self.native_game(self.home / "Games/Novel")
@@ -252,6 +277,13 @@ esac
                          {("renpy", "8.3.7")})
         self.assertEqual(key("renpy", "8.3"), ("renpy", "8.3.0"))
         self.assertEqual(key("godot", "nonsense"), ("godot", "nonsense"))
+        # The same ASCII bounded digits sandbox-get-runtime accepts: a longer
+        # or non-ASCII number stays as typed, and status compares in any case.
+        long_version = "4." + "3" * 5000
+        self.assertEqual(key("godot", long_version), ("godot", long_version))
+        self.assertEqual(key("godot", "4.3-STABLE"), ("godot", "4.3"))
+        self.assertEqual(key("godot", "٤.٣"), ("godot", "٤.٣"))
+        self.assertEqual(key("renpy", "nonsense"), ("renpy", "nonsense"))
 
     def test_runtime_downloads_report_progress_and_failures(self):
         library = self.fake_runtime_tool()
@@ -311,6 +343,66 @@ esac
         self.assertEqual(len(failure), 1)
         with self.assertRaisesRegex(RuntimeError, "closing"):
             library.download_runtime("godot", "4.3")
+
+    def test_stopping_downloads_signals_each_child_once_and_reaps_it(self):
+        library = self.fake_runtime_tool()
+
+        class CountedProcess:
+            """A real child, counting the stop requests it is sent."""
+            def __init__(self, process):
+                self.process = process
+                self.terminated = 0
+
+            def poll(self):
+                return self.process.poll()
+
+            def terminate(self):
+                self.terminated += 1
+                self.process.terminate()
+
+            def kill(self):
+                self.process.kill()
+
+            def wait(self, timeout=None):
+                return self.process.wait(timeout)
+
+            @property
+            def returncode(self):
+                return self.process.returncode
+
+        script = r'''
+import signal, sys, time
+ready = sys.argv[1]
+signal.signal(signal.SIGTERM, lambda signum, frame: None)
+open(ready, "w").close()
+while True:
+    time.sleep(0.05)
+'''
+        children = []
+        try:
+            for index in range(2):
+                ready = self.home / f"ready-{index}"
+                process = subprocess.Popen([sys.executable, "-I", "-c", script, str(ready)])
+                children.append(CountedProcess(process))
+                library.download_processes.add(children[-1])
+            for index in range(2):
+                for _ in range(100):
+                    if (self.home / f"ready-{index}").is_file():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue((self.home / f"ready-{index}").is_file())
+            library.stop_downloads()
+            for child in children:
+                # A second SIGTERM would interrupt sandbox-get-runtime's cleanup.
+                self.assertEqual(child.terminated, 1)
+                # A killed child is waited for, leaving no zombie behind.
+                self.assertIsNotNone(child.returncode)
+                self.assertFalse(Path(f"/proc/{child.process.pid}/stat").exists())
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
 
     def test_runtime_tool_missing_is_said_plainly(self):
         library = core.Library(self.home / "nowhere/sandbox-game", ROOT, ROOT / "Sandbox game",
@@ -386,6 +478,8 @@ esac
             "own linux build": {"Spark.x86_64": elf()},
             "extensionless build": {"Spark": elf()},
             "unrelated server": {"server": elf()},
+            "matching 32-bit build": {"server": elf(), "Spark.x86": elf32()},
+            "truncated 64-bit build": {"Spark.x86_64": elf()[:52]},
             "script in another case": {"Start.SH": b"#!/bin/sh\n"},
         }
         lib = ROOT / "sandbox-game-lib"
@@ -414,7 +508,7 @@ esac
         junk = re.search(r"^NATIVE_JUNK='([^']*)'", text, re.M).group(1)
         self.assertEqual(core.Library.NATIVE_JUNK.pattern, junk)
 
-
+    def test_runtime_detects_and_keeps_the_engine_of_older_captures(self):
         game = self.native_game(self.home / "Games/Old")
         entry = dict(name="old", title="Old", kind="existing", directory=str(game),
                      selection=str(game), program="", arguments="")
@@ -534,7 +628,9 @@ wait
             ([], None))
 
     def test_prefix_removal_report_trusts_only_the_kept_folder_name(self):
-        capture = Path("/home/us?r/game-sandboxes/game")
+        # The capture path holds a real control character; stdout shows a "?"
+        # for it, which must not be taken as the folder's own path.
+        capture = Path("/home/us\x07r/game-sandboxes/game")
         line = ("kept other files games left in the prefix, laid out as on C:, in "
                 "/home/us?r/game-sandboxes/game/prefix-userdata-2:\n"
                 "  users/steamuser/Documents\n")
@@ -829,6 +925,23 @@ wait
         self.assertEqual(self.library.entry("foo")["engine"], "nwjs")
         self.assertEqual(self.library.runtime(updated), "RPG Maker MV/MZ · NW.js")
         self.assertTrue(self.library.prefix_obsolete(updated))
+
+    def test_an_evb_game_saved_as_proton_is_detected_without_a_prefix(self):
+        # Never launched under Proton, or its prefix removed already: the
+        # packed game still runs on NW.js and must not stay labelled Proton.
+        game = self.home / "Games/Foo"
+        game.mkdir(parents=True)
+        exe = game / "Game.exe"
+        exe.write_bytes(evb_exe([evb_folder("%DEFAULT FOLDER%", evb_stored("package.json", b"{}"))]))
+        self.library.capture("foo").mkdir(parents=True)
+        entry = dict(name="foo", title="Foo", kind="existing", directory=str(game),
+                     selection=str(exe), program="", arguments="", engine="proton",
+                     volume="/")
+        self.library.save_entry(entry)
+        updated, = self.library.refresh()
+        self.assertEqual(updated["engine"], "nwjs")
+        self.assertEqual(self.library.entry("foo")["engine"], "nwjs")
+        self.assertEqual(self.library.runtime(updated), "RPG Maker MV/MZ · NW.js")
 
     def test_a_game_still_under_proton_is_not_detected_again_without_a_prefix(self):
         game = self.native_game(self.home / "Games/Foo")

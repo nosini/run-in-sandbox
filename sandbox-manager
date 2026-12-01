@@ -204,6 +204,9 @@ def main():
             self.proton_lock = threading.Lock()
             # Only the newest selection may fill the settings and programs pages.
             self.settings_request, self.programs_request = 0, 0
+            # Settings holds what was built until a runtime change and no
+            # unsaved edits let it be rebuilt, or until the tab is shown.
+            self.settings_stale, self.settings_saved_state = False, None
             self.installers = set()
             self.last_poll = 0
             self.selected = None
@@ -534,21 +537,32 @@ def main():
             """What runs each game, read again without rebuilding the list or the
             page being edited: saved settings can choose Proton for one game, or
             the defaults for all of them. THEN runs once they are shown."""
-            entries = {name: row.entry for name, row in self.rows.items()}
+            # The worker reads copies: runtime() remembers an engine it detects,
+            # and a stale answer must not reach the entries the window shows.
+            live = {name: row.entry for name, row in self.rows.items()}
+            entries = {name: dict(entry) for name, entry in live.items()}
             request = object()
             self.runtimes_request = request
             def done(runtimes, error):
                 if error or self.runtimes_request is not request:
                     return  # a newer call shows its own answer
-                for name, runtime in runtimes.items():
+                for name, (entry, runtime) in runtimes.items():
                     row = self.rows.get(name)
-                    if row is not None and row.entry is entries[name]:
-                        row.runtime = runtime
+                    if row is None or row.entry is not live[name]:
+                        continue
+                    was_proton = self.library.proton_runtime(row.runtime)
+                    if "engine" in entry:
+                        row.entry["engine"] = entry["engine"]
+                    row.runtime = runtime
+                    if self.library.proton_runtime(runtime) != was_proton:
+                        # Its icon, taskbar entry and shortcuts name the runner.
+                        self.load_icon(row.entry)
                 self.listbox.invalidate_filter()
                 self.update_state()
                 if then:
                     then()
-            self.work(lambda: {name: self.library.runtime(entry) for name, entry in entries.items()}, done)
+            self.work(lambda: {name: (entry, self.library.runtime(entry))
+                               for name, entry in entries.items()}, done)
 
         def search_folders(self):
             """Reconnect missing games found in the game folders, with the library
@@ -893,10 +907,36 @@ def main():
                     self.descriptions[key] = description
                 self.preferences = PreferencePane(self, request, name=entry["name"])
                 self.settings_page.append(self.preferences.body)
+                self.settings_saved_state = self.settings_snapshot(self.preferences)
+                self.settings_stale = False
                 engine = self.preferences.state.engine
                 self.install_row.set_visible(engine == "proton")
                 self.tools.set_visible(entry["kind"] == "windows" or engine == "proton")
             self.work(load, loaded)
+
+        @staticmethod
+        def settings_snapshot(pane):
+            """Settings' current answers, to tell saved ones from edits."""
+            buffer = pane.env.get_buffer()
+            return (pane.state.result(),
+                    buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False))
+
+        def settings_edited(self):
+            """Whether Settings holds edits that rebuilding it would discard."""
+            pane = getattr(self, "preferences", None)
+            if pane is None or not self.selected or pane.name != self.selected["name"] \
+                    or self.settings_saved_state is None:
+                return False
+            return self.settings_snapshot(pane) != self.settings_saved_state
+
+        def show_programs_for(self, entry):
+            """Programs' Windows tools and installer follow what runs the game,
+            including a launch_with=proton setting."""
+            row = self.rows.get(entry["name"])
+            runtime = row.runtime if row is not None and row.entry is entry else ""
+            proton = entry["kind"] == "windows" or self.library.proton_runtime(runtime)
+            self.tools.set_visible(proton)
+            self.install_row.set_visible(proton)
 
         def defaults_saved(self):
             """Bring an open game's settings pane up to date with saved defaults."""
@@ -971,8 +1011,12 @@ def main():
             window.present()
 
         def tab_changed(self, *_):
-            if self.tabs.get_visible_child_name() == "logs" and self.selected:
+            name = self.tabs.get_visible_child_name()
+            if name == "logs" and self.selected:
                 self.update_log()
+            elif name == "settings" and self.selected and self.settings_stale \
+                    and not self.settings_edited():
+                self.build_settings(self.selected)
 
         def update_log(self):
             if self.selected:
@@ -1430,9 +1474,14 @@ def main():
 
         def settings_saved(self):
             """Overview follows what runs the game now, unless it holds edits."""
-            if self.selected and not self.overview_edited():
-                self.build_overview(self.selected)
-                self.update_state()
+            pane = getattr(self, "preferences", None)
+            if self.selected and pane is not None and pane.name == self.selected["name"]:
+                self.settings_saved_state = self.settings_snapshot(pane)
+            if self.selected:
+                self.show_programs_for(self.selected)
+                if not self.overview_edited():
+                    self.build_overview(self.selected)
+                    self.update_state()
 
         def runtimes_changed(self):
             """After a runtime came or went: the Engines window, every game's
@@ -1441,17 +1490,16 @@ def main():
                 # What the games need is read from their labels: refreshed first.
                 if self.engines_window is not None:
                     self.fill_engines()
-                # Detected engines may have changed with the runtime: Settings
-                # reads them again when next built (it is not rebuilt here,
-                # which would drop edits not saved yet), and Programs shows
-                # the Windows tools only while the game runs under Proton.
+                # Detected engines may have changed with the runtime.
                 self.descriptions = {}
                 if self.selected:
-                    proton = self.selected["kind"] == "windows" \
-                        or self.selected.get("engine") == "proton"
-                    self.tools.set_visible(proton)
-                    if self.selected["kind"] != "windows":
-                        self.install_row.set_visible(self.selected.get("engine") == "proton")
+                    self.show_programs_for(self.selected)
+                    # Rebuild Settings unless it holds edits not saved yet, in
+                    # which case they are kept and it is rebuilt when shown.
+                    if self.settings_edited():
+                        self.settings_stale = True
+                    else:
+                        self.build_settings(self.selected)
                     if not self.overview_edited():
                         self.build_overview(self.selected)
                         self.update_state()

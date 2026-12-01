@@ -1132,6 +1132,114 @@ sys.exit(code)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Engine runtimes passed", result.stdout)
 
+    def test_download_shows_remove_windows_prefix_right_away(self):
+        try:
+            import gi
+            gi.require_version("Gtk", "4.0")
+            gi.require_version("Adw", "1")
+        except (ImportError, ValueError):
+            self.skipTest("GTK 4 and libadwaita are not installed")
+        import threading
+        sys.path.insert(0, str(ROOT / "tests"))
+        from test_get_runtime import Site, templates_zip
+        from test_scripts_and_completions import godot_pack
+        site = Site()
+        site.files["/godot/4.2.2-stable/Godot_v4.2.2-stable_export_templates.tpz"] = \
+            templates_zip("4.2.2.stable")
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        script = r'''
+import os, runpy, sys, traceback
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk
+module = runpy.run_path(sys.argv[1])
+NATIVE = "Godot · Linux runtime"
+stage = 0
+failure = []
+
+def children(widget):
+    yield widget
+    child = widget.get_first_child()
+    while child:
+        yield from children(child)
+        child = child.get_next_sibling()
+
+def row(widget, title):
+    return next((w for w in children(widget) if isinstance(w, Adw.ActionRow)
+                 and w.get_title() == title and w.get_visible()), None)
+
+def button(widget, label):
+    return next((w for w in children(widget) if isinstance(w, Gtk.Button)
+                 and w.get_label() == label), None)
+
+def tick():
+    global stage
+    app = Gio.Application.get_default()
+    if not app or not hasattr(app, "manager"):
+        return True
+    manager = app.manager
+    try:
+        if stage == 0:
+            entry = manager.library.add_existing(os.environ["QUEST"])
+            manager.quest = entry["name"]
+            # The prefix an earlier Proton launch left behind.
+            (manager.library.capture(entry["name"]) / "compat/pfx").mkdir(parents=True)
+            manager.reload(entry["name"])
+        elif stage == 1:
+            native = manager.selected and row(manager.overview, "Native Linux runtime")
+            if not native or "Godot 4.2.2 runtime" not in (native.get_subtitle() or ""):
+                return True
+            button(native, "Download").emit("clicked")
+        elif stage == 2:
+            if manager.rows[manager.quest].runtime != NATIVE or manager.downloads:
+                return True
+            # The overview was rebuilt as the runtime came in, so the leftover
+            # Windows prefix can be removed without selecting the game again.
+            assert row(manager.overview, "Remove Windows prefix"), "no Remove Windows prefix"
+            manager.window.close()
+            print("Remove Windows prefix passed", flush=True)
+            return False
+        stage += 1
+        return True
+    except BaseException:
+        failure.append(traceback.format_exc())
+        app.quit()
+        return False
+
+def expired():
+    failure.append("Timed out at remove prefix stage " + str(stage))
+    app = Gio.Application.get_default()
+    if app:
+        app.quit()
+    return False
+GLib.timeout_add(100, tick)
+GLib.timeout_add_seconds(40, expired)
+code = module["main"]()
+if failure:
+    print("\n".join(failure), file=sys.stderr)
+    sys.exit(1)
+sys.exit(code)
+'''
+        with tempfile.TemporaryDirectory(prefix="manager-prefix-") as temporary:
+            home = Path(temporary)
+            quest = home / "Games" / "Quest"
+            quest.mkdir(parents=True)
+            (quest / "Quest.exe").write_bytes(b"MZ")
+            (quest / "Quest.pck").write_bytes(godot_pack((4, 2, 2), files=[("res://project.binary", 0)]))
+            env = {**os.environ, "HOME": temporary, "XDG_CONFIG_HOME": str(home / ".config"),
+                   "XDG_DATA_HOME": str(home / ".local/share"), "QUEST": str(quest),
+                   "SANDBOX_GODOT_DOWNLOADS": f"http://127.0.0.1:{site.server_address[1]}/godot"}
+            for name in ("PROTON_DIR", "GODOT_RUNTIME", "no_proxy", "NO_PROXY", "http_proxy", "HTTP_PROXY"):
+                env.pop(name, None)
+            env["no_proxy"] = "127.0.0.1"
+            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+                                    env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Remove Windows prefix passed", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
