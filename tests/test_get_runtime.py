@@ -524,6 +524,20 @@ class GetRuntimeTests(unittest.TestCase):
                 self.assertEqual(list(self.data.iterdir()), [])
                 self.assertFalse(outside.exists())
 
+    def test_renpy_top_folders_that_remove_and_list_could_not_handle_get_another_name(self):
+        for top in ("renpy", "renpy-8.3.7\tbad", "renpy-8.3.7\nbad", "renpy-"):
+            with self.subTest(repr(top)):
+                self.serve_renpy("8.3.7", sdk_tar(top, "8.3.7.1"))
+                result = self.run_tool("renpy", "8.3.7")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([p.name for p in self.data.iterdir()], ["renpy-8.3.7-sdk"])
+                listed = self.run_tool("--list").stdout.splitlines()
+                self.assertEqual(len(listed), 1, listed)
+                self.assertEqual(listed[0].split("\t")[5], "1")
+                result = self.run_tool("--remove", str(self.data / "renpy-8.3.7-sdk"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(list(self.data.iterdir()), [])
+
     def test_renpy_folders_the_archive_closes_are_still_removable(self):
         self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
             dict(name="renpy-8.3.7-sdk/closed", kind=tarfile.DIRTYPE, mode=0o500),

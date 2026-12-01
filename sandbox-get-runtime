@@ -656,7 +656,8 @@ def get_renpy(text):
                           f"{platform.machine()}")
         if renpy_release(sdk_version) != release:
             raise Failure(f"{name} holds Ren'Py {sdk_version}, not {release}")
-        target = data / (sdk.name if sdk.name.startswith("renpy") else f"renpy-{folder}-sdk")
+        target = data / (sdk.name if re.fullmatch(r"renpy-[0-9A-Za-z._-]+", sdk.name)
+                         else f"renpy-{folder}-sdk")
         if target.exists():
             raise Failure(f"{target} is in the way but is no Ren'Py {release} SDK; "
                           "remove it first")
