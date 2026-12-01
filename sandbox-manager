@@ -1355,7 +1355,7 @@ def main():
         def download_runtime(self, engine, version):
             """Start a download, unless the same one is running already."""
             version = version.strip()
-            key = (engine, version)
+            key = self.library.runtime_key(engine, version)
             if not version or key in self.downloads:
                 return
             state = self.downloads[key] = {"fraction": None, "text": "Starting the download…"}
@@ -1381,7 +1381,7 @@ def main():
         def download_control(self, engine, version, label="Download"):
             """A Download button that shows the download's progress while it runs,
             here and wherever else the same runtime is offered."""
-            key = (engine, version)
+            key = self.library.runtime_key(engine, version)
             box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
             bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER, width_request=120, visible=False)
             button = Gtk.Button(label=label, valign=Gtk.Align.CENTER)

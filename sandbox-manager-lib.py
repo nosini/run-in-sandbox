@@ -980,6 +980,23 @@ PY
         engine, version, reason, installed = (result.stdout.rstrip("\n").split("\t") + [""] * 4)[:4]
         return dict(engine=engine, version=version, reason=reason, installed=installed)
 
+    @staticmethod
+    def runtime_key(engine, version):
+        """(engine, version) as sandbox-get-runtime resolves it, so that every
+        way of naming one runtime is the same download: Godot 4.3, 4.3.0 and
+        4.3-stable; Ren'Py 8.3.7 and 8.3.7.24061811. A version it would reject
+        stays as typed."""
+        version = version.strip()
+        if engine == "godot":
+            match = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?(?:[-.]([A-Za-z][A-Za-z0-9]*))?", version)
+            if match:
+                major, minor, patch, status = match.groups()
+                version = f"{int(major)}.{int(minor)}" + (f".{int(patch)}" if int(patch or 0) else "") \
+                    + (f"-{status}" if status and status != "stable" else "")
+        elif engine == "renpy":
+            version = ".".join((version.split(".") + ["0", "0"])[:3])
+        return engine, version
+
     def download_runtime(self, engine, version, progress=None):
         """Download a Godot runtime or Ren'Py SDK. PROGRESS(done, total, text)
         is called from this thread: with byte counts (total 0 while unknown),

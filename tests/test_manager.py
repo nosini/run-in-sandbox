@@ -232,6 +232,20 @@ esac
         with self.assertRaisesRegex(RuntimeError, "^sandbox-game-lib not found$"):
             need("Broken")
 
+    def test_runtime_downloads_of_one_version_share_a_key(self):
+        key = core.Library.runtime_key
+        self.assertEqual({key("godot", version) for version in
+                          ("4.3", " 4.3.0 ", "4.3-stable", "4.3.0-stable", "4.03")}, {("godot", "4.3")})
+        self.assertEqual(key("godot", "4.4.1"), key("godot", "4.4.1-stable"))
+        self.assertEqual(key("godot", "4.5-rc2"), ("godot", "4.5-rc2"))
+        self.assertEqual(key("godot", "4.5.0-rc2"), key("godot", "4.5-rc2"))
+        self.assertNotEqual(key("godot", "4.5-rc2"), key("godot", "4.5"))
+        self.assertNotEqual(key("godot", "4.3.1"), key("godot", "4.3"))
+        self.assertEqual({key("renpy", version) for version in ("8.3.7", "8.3.7.24061811")},
+                         {("renpy", "8.3.7")})
+        self.assertEqual(key("renpy", "8.3"), ("renpy", "8.3.0"))
+        self.assertEqual(key("godot", "nonsense"), ("godot", "nonsense"))
+
     def test_runtime_downloads_report_progress_and_failures(self):
         library = self.fake_runtime_tool()
         seen = []
