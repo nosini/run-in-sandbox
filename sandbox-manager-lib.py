@@ -1134,6 +1134,67 @@ PY
         except (OSError, ValueError):
             return False
 
+    # sandbox-game-lib's NATIVE_JUNK: helpers that never make a game native.
+    NATIVE_JUNK = re.compile(r"createdump|crashpad|chrome-sandbox|chrome_sandbox|crashhandler"
+                             r"|crashreport|\.debug$|uninstall", re.I)
+    ELF_MACHINES = {"x86_64": 62, "aarch64": 183, "riscv64": 243, "ppc64le": 21,
+                    "i686": 3, "i386": 3}
+
+    @staticmethod
+    def read_regular(path, offset, size):
+        """SIZE bytes at OFFSET (from the end when negative) of a regular
+        file, never through a link or from a FIFO; b"" otherwise."""
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            return b""
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return b""
+            start = info.st_size + offset if offset < 0 else offset
+            return os.pread(fd, size, start) if start >= 0 else b""
+        except OSError:
+            return b""
+        finally:
+            os.close(fd)
+
+    @classmethod
+    def has_linux_program(cls, folder, files):
+        """Whether FILES at the top of FOLDER hold a Linux program that makes
+        the game a native one, as native_binaries says: an ELF executable for
+        this machine (or its 32-bit side), not a library or a known helper,
+        and beside Windows programs only one named as one of them (or as a
+        .NET program's runtimeconfig.json)."""
+        host = cls.ELF_MACHINES.get(os.uname().machine)
+        machines = {host, 3} if host == 62 else {host}
+        stems = {re.sub(r"(?i)\.exe$", "", name).casefold() for name in files
+                 if name.casefold().endswith(".exe")}
+        if stems:
+            stems |= {name[:-len(".runtimeconfig.json")].casefold() for name in files
+                      if name.endswith(".runtimeconfig.json")}
+        for name in files:
+            if name.endswith(".sh") or name.casefold().endswith((".exe", ".dll")) \
+                    or name.endswith(".so") or ".so." in name or cls.NATIVE_JUNK.search(name):
+                continue
+            if stems and name.casefold() not in stems \
+                    and name.rsplit(".", 1)[0].casefold() not in stems:
+                continue
+            header = cls.read_regular(folder / name, 0, 64)
+            if len(header) < 52 or header[:4] != b"\x7fELF" or header[4] not in (1, 2) \
+                    or header[5] not in (1, 2) or header[6] != 1:
+                continue
+            width = 4 if header[4] == 1 else 8
+            if len(header) < 16 + 8 + width:
+                continue
+            order = "little" if header[5] == 1 else "big"
+            kind = int.from_bytes(header[16:18], order)
+            machine = int.from_bytes(header[18:20], order)
+            if kind in (2, 3) and int.from_bytes(header[24:24 + width], order) \
+                    and host is not None and machine in machines:
+                return True
+        return False
+
     @classmethod
     def is_godot_windows_only(cls, directory):
         """A Godot Windows export: NAME.pck with the pack magic beside a
@@ -1150,44 +1211,24 @@ PY
                             files.append(entry.name)
                     except OSError:
                         continue
-            if any(name.casefold().endswith(".sh") for name in files):
+            # As sandbox-game-lib's native_scripts and native_binaries.
+            if any(name.endswith(".sh") for name in files) or cls.has_linux_program(folder, files):
                 return False
-            for name in files:
-                try:
-                    fd = os.open(folder / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                    try:
-                        if os.read(fd, 4) == b"\x7fELF":
-                            return False
-                    finally:
-                        os.close(fd)
-                except OSError:
-                    continue
             exes = {name[:-4].casefold() for name in files
                     if name.casefold().endswith(".exe")
                     and not name.casefold().endswith(".console.exe")}
             for name in files:
                 if not name.casefold().endswith(".pck") or name[:-4].casefold() not in exes:
                     continue
-                try:
-                    with open(folder / name, "rb") as pack:
-                        if pack.read(4) == b"GDPC":
-                            return True
-                except OSError:
-                    continue
+                head = cls.read_regular(folder / name, 0, 4)
+                if head == b"GDPC":
+                    return True
             for name in files:
                 if not name.casefold().endswith(".exe") \
                         or name.casefold().endswith(".console.exe"):
                     continue
-                try:
-                    with open(folder / name, "rb") as exe:
-                        exe.seek(0, os.SEEK_END)
-                        if exe.tell() < 4:
-                            continue
-                        exe.seek(-4, os.SEEK_END)
-                        if exe.read(4) == b"GDPC":
-                            return True
-                except OSError:
-                    continue
+                if cls.read_regular(folder / name, -4, 4) == b"GDPC":
+                    return True
         except (OSError, ValueError):
             return False
         return False

@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -39,6 +40,13 @@ def godot_pack(version="4.3.0"):
     major, minor, patch = (int(part) for part in version.split("."))
     return (struct.pack("<4sIIII", b"GDPC", 2, major, minor, patch)
             + struct.pack("<IQ", 0, 0) + b"\0" * 64 + struct.pack("<I", 0))
+
+
+def elf(machine=None, entry=0x401000, kind=2):
+    """A 64-bit ELF header: an executable for this machine by default."""
+    machine = machine or core.Library.ELF_MACHINES[os.uname().machine]
+    return (b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
+            + struct.pack("<HHIQ", kind, machine, 1, entry) + bytes(32))
 
 
 class LibraryTests(unittest.TestCase):
@@ -294,13 +302,55 @@ esac
         (game / "Spark.sh").write_text("#!/bin/sh\n")
         self.assertFalse(self.library.is_godot_windows_only(game))
         (game / "Spark.sh").unlink()
-        (game / "Spark.x86_64").write_bytes(b"\x7fELF")
+        (game / "Spark.x86_64").write_bytes(elf())
         self.assertFalse(self.library.is_godot_windows_only(game))
         (game / "Spark.x86_64").unlink()
         (game / "Spark.pck").unlink()
         self.assertFalse(self.library.is_godot_windows_only(game))
 
-    def test_runtime_detects_and_keeps_the_engine_of_older_captures(self):
+    def test_godot_windows_only_agrees_with_the_launcher(self):
+        # The manager's quick check and sandbox-game-lib's godot_windows_only
+        # must say the same, or the label, the Native Linux runtime row and
+        # Engines... disagree with what Play does.
+        layouts = {
+            "plain": {},
+            "steam library": {"libsteam_api.so": elf(kind=3)},
+            "versioned library": {"libfoo.so.1": elf(kind=3)},
+            "helper": {"crashpad_handler": elf()},
+            "other machine": {"Spark.x86_64": elf(machine=40)},
+            "no entry point": {"Spark.x86_64": elf(entry=0)},
+            "own linux build": {"Spark.x86_64": elf()},
+            "extensionless build": {"Spark": elf()},
+            "unrelated server": {"server": elf()},
+            "script in another case": {"Start.SH": b"#!/bin/sh\n"},
+        }
+        lib = ROOT / "sandbox-game-lib"
+        for label, extra in layouts.items():
+            with self.subTest(label):
+                game = self.home / "parity" / label.replace(" ", "-")
+                game.mkdir(parents=True)
+                (game / "Spark.exe").write_bytes(b"MZ")
+                (game / "Spark.pck").write_bytes(godot_pack("4.3.0"))
+                for name, data in extra.items():
+                    (game / name).write_bytes(data)
+                result = subprocess.run(["bash", "-c", '. "$1"; godot_windows_only "$2"', "x",
+                                         str(lib), str(game)],
+                                        env={**os.environ, "HOME": str(self.home)},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(self.library.is_godot_windows_only(game), result.returncode == 0,
+                                 result.stderr)
+        # The FIFO case: neither hangs, both say it is no export.
+        fifo = self.home / "parity" / "fifo"
+        fifo.mkdir()
+        (fifo / "Spark.exe").write_bytes(b"MZ")
+        os.mkfifo(fifo / "Spark.pck")
+        self.assertFalse(self.library.is_godot_windows_only(fifo))
+        # One list of helpers for both.
+        text = (ROOT / "sandbox-game-lib").read_text()
+        junk = re.search(r"^NATIVE_JUNK='([^']*)'", text, re.M).group(1)
+        self.assertEqual(core.Library.NATIVE_JUNK.pattern, junk)
+
+
         game = self.native_game(self.home / "Games/Old")
         entry = dict(name="old", title="Old", kind="existing", directory=str(game),
                      selection=str(game), program="", arguments="")
