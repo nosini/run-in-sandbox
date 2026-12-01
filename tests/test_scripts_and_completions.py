@@ -1641,7 +1641,8 @@ class SharedLibTests(ScriptTestCase):
 
         # Stable before another status, a template before an editor.
         stable_editor = editor("godot-4.3", "4.3")
-        template(templates, "4.4.rc1", "4.4.rc1", four)
+        # The same 4.4.1 as the editor: a template, but a release candidate.
+        template(templates, "4.4.1.rc1", "4.4.1.rc1", four)
         stable_new = editor("godot-4.4", "4.4.1")
         result = self.lib('printf "find43: %s\\n" "$(find_godot_runtime 4.3.0)"\n'
                           'printf "find44: %s\\n" "$(find_godot_runtime 4.4.1)"\n',
