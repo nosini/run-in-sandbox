@@ -2,7 +2,7 @@
 // SandboxGameSaveSlots.js -- part of sandbox-game (AGPL-3.0-or-later)
 //=============================================================================
 /*:
- * @plugindesc 500 save slots instead of the game's own number.
+ * @plugindesc 500 save slots instead of the game's own number, if fewer.
  * @author sandbox-game
  *
  * @help Added to the game's plugin list by sandbox-game when its preferences
@@ -16,16 +16,25 @@
  */
 (function () {
     "use strict";
+    if (typeof DataManager === "undefined") {
+        return;     // not RPG Maker MV or MZ
+    }
     var SLOTS = 500;
 
+    // Never fewer than the game's own: a plugin of its may ask for more.
+    var maxSavefiles = DataManager.maxSavefiles;
     DataManager.maxSavefiles = function () {
-        return SLOTS;
+        return Math.max(SLOTS, maxSavefiles.apply(this, arguments) || 0);
     };
 
-    // MV reads and parses the global save info anew for every slot the save
-    // screen draws; with 500 of them that stalls the screen. Kept until the
-    // next save changes it. MZ keeps it itself and has no isThisGameFile.
-    if (typeof DataManager.isThisGameFile === "function") {
+    // MV reads and parses the global save info anew, checking each slot's
+    // file, for every slot the save screen draws; with 500 of them that
+    // stalls the screen. Kept until a save is written or removed, and handed
+    // out as a copy, since MV fills in the list it gets before saving it. MZ
+    // keeps it itself and has no isThisGameFile.
+    if (typeof DataManager.isThisGameFile === "function"
+            && typeof DataManager.loadGlobalInfo === "function"
+            && typeof DataManager.saveGlobalInfo === "function") {
         var loadGlobalInfo = DataManager.loadGlobalInfo;
         var saveGlobalInfo = DataManager.saveGlobalInfo;
         var cached = null;
@@ -33,17 +42,22 @@
             if (!cached) {
                 cached = loadGlobalInfo.apply(this, arguments);
             }
-            return cached;
+            return Array.isArray(cached) ? cached.slice() : cached;
         };
         DataManager.saveGlobalInfo = function () {
             cached = null;
             return saveGlobalInfo.apply(this, arguments);
         };
-        // A plugin that saves to a slot past the last one (an autosave, say)
-        // should not show up in the list.
-        var isThisGameFile = DataManager.isThisGameFile;
-        DataManager.isThisGameFile = function (savefileId) {
-            return savefileId <= this.maxSavefiles() && isThisGameFile.apply(this, arguments);
-        };
+        if (typeof StorageManager !== "undefined") {
+            ["save", "remove"].forEach(function (name) {
+                var original = StorageManager[name];
+                if (typeof original === "function") {
+                    StorageManager[name] = function () {
+                        cached = null;
+                        return original.apply(this, arguments);
+                    };
+                }
+            });
+        }
     }
 })();

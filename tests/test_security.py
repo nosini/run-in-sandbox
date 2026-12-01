@@ -2061,23 +2061,31 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         script = r"""
 const vm = require("vm"), fs = require("fs");
 const ESC = String.fromCharCode(27);
-function game(mz) {
-    const copied = [];
+function game(mz, own = 20) {
+    const copied = [], converted = [];
     let reads = 0;
-    const DataManager = {maxSavefiles() { return 20; }};
+    // MV's global save info: slot 1, and an autosave plugin's slot 999.
+    const info = [null, {}];
+    info[999] = {};
+    const DataManager = {maxSavefiles() { return own; }};
+    const StorageManager = {save() {}, remove(id) { delete info[id]; }};
     if (!mz) {
-        DataManager.loadGlobalInfo = function () { reads++; return [null, {}]; };
+        DataManager.loadGlobalInfo = function () { reads++; return JSON.parse(JSON.stringify(info)); };
         DataManager.saveGlobalInfo = function () {};
         DataManager.isThisGameFile = function (id) { return !!this.loadGlobalInfo()[id]; };
     }
     function Window_Base() {}
     // As RPG Maker does: \V[n] filled in, every remaining backslash an escape.
     Window_Base.prototype.convertEscapeCharacters = function (text) {
+        converted.push(text);
         return text.split("\\V[1]").join("42").split("\\").join(ESC);
     };
     function Window_Message() {}
     Window_Message.prototype = Object.create(Window_Base.prototype);
-    Window_Message.prototype.startMessage = function () { this.started = true; };
+    Window_Message.prototype.startMessage = function () {
+        this._textState = {index: 0, text: this.convertEscapeCharacters($gameMessage.allText())};
+        this.started = true;
+    };
     function Window_ChoiceList() {}
     Window_ChoiceList.prototype = Object.create(Window_Base.prototype);
     Window_ChoiceList.prototype.start = function () {};
@@ -2086,19 +2094,31 @@ function game(mz) {
         isChoice() { return this.list.length > 0; }, hasText() { return this.text !== ""; }};
     if (mz) $gameMessage.speakerName = function () { return this.speaker; };
     const context = vm.createContext({
-        DataManager, Window_Message, Window_ChoiceList, $gameMessage, navigator: {},
+        DataManager, StorageManager, Window_Message, Window_ChoiceList, $gameMessage, navigator: {},
         nw: {Clipboard: {get: () => ({set: (text) => copied.push(text)})}}});
     for (const file of process.argv.slice(1)) vm.runInContext(fs.readFileSync(file, "utf8"), context);
-    return {DataManager, Window_Message, Window_ChoiceList, $gameMessage, copied, reads: () => reads};
+    return {DataManager, StorageManager, Window_Message, Window_ChoiceList, $gameMessage, copied,
+            converted, reads: () => reads};
 }
 function check(ok, what) { if (!ok) throw new Error(what); }
+// Not RPG Maker: nothing to change, and no error.
+for (const file of process.argv.slice(1)) vm.runInContext(fs.readFileSync(file, "utf8"), vm.createContext({}));
 for (const mz of [false, true]) {
     const g = game(mz);
     check(g.DataManager.maxSavefiles() === 500, "slots");
+    // A game that has more keeps them.
+    check(game(mz, 999).DataManager.maxSavefiles() === 999, "more slots of the game's own");
     if (!mz) {
         for (let i = 1; i <= 500; i++) g.DataManager.isThisGameFile(i);
         check(g.reads() === 1, "global info read " + g.reads() + " times");
-        check(g.DataManager.isThisGameFile(501) === false, "past the last slot");
+        // An autosave past the last slot still loads.
+        check(g.DataManager.isThisGameFile(999) === true, "the autosave slot");
+        // What the game fills in is not kept unless saved.
+        g.DataManager.loadGlobalInfo()[5] = {};
+        check(g.DataManager.isThisGameFile(5) === false, "an unsaved change was kept");
+        // A removed save is read anew.
+        g.StorageManager.remove(1);
+        check(g.DataManager.isThisGameFile(1) === false, "a removed save is still listed");
     }
     g.$gameMessage.speaker = "Ann";
     g.$gameMessage.text = "\\C[2]Gold: \\V[1]\\C[0]\\.\nTake it?";
@@ -2108,12 +2128,22 @@ for (const mz of [false, true]) {
     check(w.started, "the message did not start");
     const message = (mz ? "Ann\n" : "") + "Gold: 42\nTake it?\n\nYes\nNo";
     check(g.copied[0] === message, JSON.stringify(g.copied));
+    // The message's text is converted once, by the game's own call.
+    check(g.converted.filter((text) => text === g.$gameMessage.text).length === 1,
+          JSON.stringify(g.converted));
     // Choices that went along with the message are not copied again.
     new g.Window_ChoiceList().start();
     g.$gameMessage.text = "";
     g.$gameMessage.list = ["Left", "Right"];
     new g.Window_ChoiceList().start();
     check(g.copied.length === 2 && g.copied[1] === "Left\nRight", JSON.stringify(g.copied));
+    // Text in <> after a code with its [] is the message's, and a backslash
+    // at a line's end or the message's leaves no escape behind.
+    g.$gameMessage.speaker = "";
+    g.$gameMessage.list = [];
+    g.$gameMessage.text = "\\C[1]<System> Warning\\\nLine 2\\";
+    new g.Window_Message().startMessage();
+    check(g.copied[2] === "<System> Warning\nLine 2", JSON.stringify(g.copied));
 }
 console.log("plugins ok");
 """

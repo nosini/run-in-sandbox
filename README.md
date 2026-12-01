@@ -416,7 +416,7 @@ Two optional RPG Maker MV/MZ plugins come with the launcher, both off unless
 chosen per game or in the defaults:
 
 - **Save slots** (`save_slots=1`) gives the save screen 500 slots instead of
-  the game's own number, usually 20. On MV it also keeps the save list from
+  the game's own number, usually 20; a game that has more keeps them. On MV it also keeps the save list from
   re-reading the global save information for every slot it draws.
 - **Copy dialogue to the clipboard** (`text_hook=1`) copies each message as it
   opens: the speaker's name on a line of its own (MZ), the text with names and

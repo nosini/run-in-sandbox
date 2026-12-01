@@ -15,6 +15,9 @@
  */
 (function () {
     "use strict";
+    if (typeof Window_Message === "undefined" || typeof Window_ChoiceList === "undefined") {
+        return;     // not RPG Maker MV or MZ
+    }
     var clipboard = null;
     try {
         clipboard = nw.Clipboard.get();
@@ -41,11 +44,19 @@
     }
 
     // The window's own handling fills in \V[n], \N[n], \P[n], \G and \\; what
-    // remains are drawing codes such as \C[n], \I[n], \{ and \|.
+    // remains are drawing codes such as \C[n], \I[n], \{ and \|, each with
+    // one [argument] or <argument> at most. Text in <> after a code that
+    // already had its [] is the message's. As RPG Maker reads them, an escape
+    // before anything else is no code: what follows it, a line break say, is
+    // shown.
+    function strip(text) {
+        return String(text || "")
+            .replace(/\x1b[A-Za-z]+(?:\[[^\]]*\]|<[^>]*>)?/g, "")
+            .replace(/\x1b[$.|^!><{}\\]?/g, "");
+    }
+
     function plain(window, text) {
-        return window.convertEscapeCharacters(String(text || ""))
-            .replace(/\x1b[A-Za-z]+(\[[^\]]*\])?(<[^>]*>)?/g, "")
-            .replace(/\x1b./g, "");
+        return strip(window.convertEscapeCharacters(String(text || "")));
     }
 
     function choices(window) {
@@ -54,10 +65,15 @@
         }).join("\n");
     }
 
+    // Copied once the window has started the message: its text is then
+    // converted as the game shows it, by the game's own call, which message
+    // plugins may expect to happen once and only there.
     var startMessage = Window_Message.prototype.startMessage;
     Window_Message.prototype.startMessage = function () {
+        var result = startMessage.apply(this, arguments);
         try {
-            var text = plain(this, $gameMessage.allText());
+            var text = this._textState && typeof this._textState.text === "string"
+                ? strip(this._textState.text) : plain(this, $gameMessage.allText());
             var speaker = typeof $gameMessage.speakerName === "function"
                 ? plain(this, $gameMessage.speakerName()) : "";
             if (speaker) {
@@ -70,7 +86,7 @@
         } catch (e) {
             // Whatever the game changed, the message still shows.
         }
-        return startMessage.apply(this, arguments);
+        return result;
     };
 
     // Choices with no message before them; with one, they went along with it.
