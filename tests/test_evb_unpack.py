@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""sandbox-evb-unpack, the detection of Enigma Virtual Box packages in
-sandbox-game-lib, and how "Sandbox game" launches such a game.
+"""sandbox-evb-unpack, the detection of Enigma Virtual Box packages and of
+NW.js apps in a zip in sandbox-game-lib, and how "Sandbox game" launches such
+a game.
 
 Run on the host: python3 -m unittest tests.test_evb_unpack -v
 """
@@ -17,6 +18,8 @@ import subprocess
 import tempfile
 import time
 import unittest
+import zipfile
+from io import BytesIO
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -198,6 +201,21 @@ def evb_exe(entries, magic=b"EVB\x00", sections=b".enigma1"):
     return header + magic + bytes(60) + main + bytes(table) + bytes(blobs)
 
 
+def nw_zip(files, names=None):
+    """A zip of FILES ({name: bytes}), as NW.js reads package.nw."""
+    out = BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    return out.getvalue()
+
+
+def nw_exe(files):
+    """The Windows NW.js with its app appended as a zip, as TyranoBuilder and
+    Construct export a game."""
+    return b"MZ" + bytes(126) + b"PE\0\0" + bytes(4000) + nw_zip(files)
+
+
 class UnpackTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="evb-")
@@ -338,7 +356,59 @@ class UnpackTests(unittest.TestCase):
         exe.write_bytes(b"MZ" + bytes(1000))
         result = self.unpack(exe)
         self.assertEqual(result.returncode, evb.NOT_EVB)
-        self.assertIn("not an Enigma Virtual Box package", result.stderr)
+        self.assertIn("neither an Enigma Virtual Box package nor an NW.js app", result.stderr)
+        # A zip, but not an NW.js app: no package.json at its top.
+        exe.write_bytes(nw_exe({"www/package.json": b"{}", "index.html": b""}))
+        self.assertEqual(self.unpack(exe).returncode, evb.NOT_EVB)
+        self.assertEqual(os.listdir(self.dest), [])
+
+    def test_unpacks_a_zip_on_the_end_of_the_exe(self):
+        exe = self.base / "Game.exe"
+        exe.write_bytes(nw_exe({"package.json": b'{"name": "tyrano"}', "index.html": b"<p>",
+                                "data\\scenario\\first.ks": b"*start",
+                                "nw.dll": b"runtime", "tyrano/libs.js": b"x" * 5000}))
+        result = self.unpack(exe)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        found = sorted(str(path.relative_to(self.dest)) for path in self.dest.rglob("*"))
+        self.assertEqual(found, [".evb-unpacked", "data", "data/scenario", "data/scenario/first.ks",
+                                 "index.html", "package.json", "tyrano", "tyrano/libs.js"])
+        self.assertEqual((self.dest / "tyrano/libs.js").read_bytes(), b"x" * 5000)
+        self.assertEqual(json.loads((self.dest / ".evb-unpacked").read_text())["exe"], "Game.exe")
+        # Unchanged, it is not unpacked again.
+        (self.dest / "index.html").write_text("edited")
+        self.assertEqual(self.unpack(exe).returncode, 0)
+        self.assertEqual((self.dest / "index.html").read_text(), "edited")
+
+    def test_unpacks_package_nw(self):
+        package = self.base / "package.nw"
+        package.write_bytes(nw_zip({"package.json": b"{}", "www/index.html": b""}))
+        result = self.unpack(package)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.dest / "www/index.html").is_file())
+        listed = subprocess.run(["python3", "-I", str(UNPACK), "--list", str(package)],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(listed.stdout.splitlines(), ["package.json", "www/", "www/index.html"])
+
+    def test_zip_names_that_leave_the_folder_are_refused(self):
+        exe = self.base / "Game.exe"
+        for name in ("../up.txt", "a/../../up.txt", "C:x", ".evb-unpacked"):
+            with self.subTest(name=name):
+                exe.write_bytes(nw_exe({"package.json": b"{}", name: b"x"}))
+                result = self.unpack(exe)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(os.listdir(self.dest), [])
+                self.assertEqual(sorted(os.listdir(self.base)), ["Game.exe", "game"])
+
+    def test_a_zip_whose_data_lies_is_refused(self):
+        data = bytearray(nw_exe({"package.json": b"{}", "big.bin": b"\0" * 100000}))
+        # The CRC no longer matches what the entry holds.
+        at = data.index(b"PK\x01\x02") + 16
+        data[at:at + 4] = b"\xff\xff\xff\xff"
+        exe = self.base / "Game.exe"
+        exe.write_bytes(bytes(data))
+        result = self.unpack(exe)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse((self.dest / ".evb-unpacked").exists())
 
     def test_list(self):
         exe = self.pack(folder("%DEFAULT FOLDER%", stored("package.json", b"{}"),
@@ -390,10 +460,52 @@ class DetectionTests(unittest.TestCase):
         (game / "Game.exe").write_bytes(evb_exe([folder("%DEFAULT FOLDER%",
                                                         stored("Package.JSON", b"{}"))]))
         (game / "a-helper.exe").write_bytes(b"MZ" + bytes(100))
-        self.assertEqual(self.lib('evb_nwapp "$1"', str(game)).stdout, "Game.exe\n")
+        self.assertEqual(self.lib('packed_nwapp "$1"', str(game)).stdout, "Game.exe\n")
         self.assertEqual(self.engine(game), "nwjs")
         self.assertEqual(self.engine(game / "Game.exe"), "nwjs")
         self.assertEqual(self.engine(game / "a-helper.exe"), "proton")
+
+    def test_an_nwjs_app_in_a_zip_runs_on_nwjs(self):
+        # TyranoBuilder and Construct: the app on the end of the Windows
+        # NW.js's .exe, which only counts beside that runtime's own files.
+        game = self.base / "Tyrano Game"
+        game.mkdir()
+        exe = game / "TyranoGame.exe"
+        exe.write_bytes(nw_exe({"package.json": b"{}", "index.html": b""}))
+        (game / "a-helper.exe").write_bytes(b"MZ" + bytes(100))
+        self.assertEqual(self.engine(game), "proton")
+        self.assertEqual(self.engine(exe), "proton")
+        (game / "nw.pak").write_bytes(b"")
+        self.assertEqual(self.lib('packed_nwapp "$1"', str(game)).stdout, "TyranoGame.exe\n")
+        self.assertEqual(self.engine(game), "nwjs")
+        self.assertEqual(self.engine(exe), "nwjs")
+        self.assertEqual(self.engine(game / "a-helper.exe"), "proton")
+        # Without package.json at the top of the zip, it is no NW.js app.
+        exe.write_bytes(nw_exe({"app/package.json": b"{}"}))
+        self.assertEqual(self.engine(game), "proton")
+        # Never through a link.
+        link = game / "Link.exe"
+        exe.write_bytes(nw_exe({"package.json": b"{}"}))
+        link.symlink_to(exe)
+        self.assertEqual(self.lib('is_zip_nwapp "$1" || echo no', str(link)).stdout, "no\n")
+
+    def test_package_nw_runs_on_nwjs(self):
+        game = self.base / "Construct Game"
+        game.mkdir()
+        (game / "Game.exe").write_bytes(b"MZ" + bytes(100))
+        package = game / "package.nw"
+        package.write_bytes(nw_zip({"package.json": b"{}", "index.html": b""}))
+        self.assertEqual(self.lib('packed_nwapp "$1"', str(game)).stdout, "package.nw\n")
+        self.assertEqual(self.engine(game), "nwjs")
+        self.assertEqual(self.engine(package), "nwjs")
+        # A package.nw folder is an unpacked app, its game the folder above.
+        package.unlink()
+        package.mkdir()
+        (package / "package.json").write_text("{}")
+        result = self.lib('resolve_selection "$1"; printf "%s\n%s\n" "$R_APPDIR" "$R_GAMEDIR"',
+                          str(game))
+        self.assertEqual(result.stdout.splitlines(), [str(package), str(game)])
+        self.assertEqual(self.engine(game), "nwjs")
 
     def test_other_packed_programs_and_linux_builds_are_not_taken_for_it(self):
         game = self.base / "Other"
@@ -506,11 +618,23 @@ printf '%s\\0' "$@" > {shlex.quote(str(self.record))}
                 game = args.index(str(self.game))
                 command = args[game + 1:]
                 self.assertEqual(command[:2], ["sh", "-c"])
-                # name, app (chosen in the sandbox), fix, nw, packed .exe, display
+                # name, app (chosen in the sandbox), fix, nw, packed .exe,
+                # plugin list fix, display
                 self.assertEqual(command[3:5], ["_", "Packed"])
                 self.assertEqual(command[5], "")
                 self.assertEqual(command[8], "Game.exe")
-                self.assertIn(command[9], ("wayland", "x11"))
+                self.assertIn("$plugins", command[9])
+                self.assertIn(command[10], ("wayland", "x11"))
+
+    def test_a_zip_carrying_exe_or_package_nw_is_unpacked_the_same_way(self):
+        (self.game / "Game.exe").write_bytes(nw_exe({"package.json": b"{}"}))
+        (self.game / "nw.pak").write_bytes(b"")
+        args = [arg.decode() for arg in self.launch(self.game)]
+        self.assertIn("/sandbox-evb-unpack", args)
+        self.assertEqual(args[args.index(str(self.game)) + 9], "Game.exe")
+        (self.game / "package.nw").write_bytes(nw_zip({"package.json": b"{}"}))
+        args = [arg.decode() for arg in self.launch(self.game)]
+        self.assertEqual(args[args.index(str(self.game)) + 9], "package.nw")
 
     def test_launch_with_proton_runs_the_exe_itself(self):
         config = self.home / ".config/sandbox-game/games"

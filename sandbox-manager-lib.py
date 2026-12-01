@@ -463,9 +463,9 @@ class Library:
     @staticmethod
     def proton_may_run_natively(entry):
         """Cheaply whether a game saved as Proton may run on NW.js now: an .exe
-        packed by Enigma Virtual Box at the top of its folder. Games without
-        one, which a Linux build or a new runtime does not change, are not
-        described."""
+        packed by Enigma Virtual Box at the top of its folder, or the Windows
+        NW.js runtime there, whose app may be a zip. Games without one, which
+        a Linux build or a new runtime does not change, are not described."""
         directory = entry.get("directory")
         if not directory:
             return False
@@ -473,8 +473,11 @@ class Library:
         try:
             with os.scandir(folder) as entries:
                 for item in entries:
-                    if not item.is_file(follow_symlinks=False) \
-                            or not item.name.casefold().endswith(".exe"):
+                    if not item.is_file(follow_symlinks=False):
+                        continue
+                    if item.name.casefold() in ("package.nw", "nw.pak", "nw.dll"):
+                        return True
+                    if not item.name.casefold().endswith(".exe"):
                         continue
                     if b".enigma1" in Library.read_regular(folder / item.name, 0, 4096):
                         return True

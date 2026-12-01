@@ -373,22 +373,25 @@ native_binaries() {                            # $1 = dir
 
 # Map a Nautilus selection onto the game. RPG Maker MV/MZ is the awkward one:
 # the app lives in "www" but the game -- and so the sandbox, and the settings --
-# is the folder above it, and either may be what got right-clicked.
+# is the folder above it, and either may be what got right-clicked. A
+# package.nw folder beside the Windows NW.js is the same.
 # Sets R_APPDIR (the NW.js app, empty when it is not one) and R_GAMEDIR.
 # shellcheck disable=SC2034  # both are outputs, read by whoever sourced this
 resolve_selection() {                          # $1 = selected path
     local sel="$1"
     R_APPDIR=""; R_GAMEDIR=""
     if [ -d "$sel" ]; then
-        if   is_nwapp "$sel";     then R_APPDIR="${sel%/}"
-        elif is_nwapp "$sel/www"; then R_APPDIR="${sel%/}/www"
+        if   is_nwapp "$sel";            then R_APPDIR="${sel%/}"
+        elif is_nwapp "$sel/www";        then R_APPDIR="${sel%/}/www"
+        elif is_nwapp "$sel/package.nw"; then R_APPDIR="${sel%/}/package.nw"
         fi
     else
         case "$(basename "$sel")" in
             index.html|package.json) R_APPDIR="$(dirname "$sel")" ;;
         esac
     fi
-    if [ -n "$R_APPDIR" ] && [ "$(basename "$R_APPDIR")" = www ]; then
+    if [ -n "$R_APPDIR" ] && { [ "$(basename "$R_APPDIR")" = www ] \
+            || [ "$(basename "$R_APPDIR")" = package.nw ]; }; then
         R_GAMEDIR="$(dirname "$R_APPDIR")"
     elif [ -n "$R_APPDIR" ]; then
         R_GAMEDIR="$R_APPDIR"
@@ -558,12 +561,47 @@ except OSError:
 PY
 }
 
-# The packed NW.js game's .exe at the top of a game folder, by name, if any:
-# it unpacks into the folder it runs from, so only one there will do.
-evb_nwapp() {                                  # $1 = game dir -> stdout
-    local exe
+# An NW.js app in a zip with package.json at its top, as NW.js wants it: a
+# package.nw beside the Windows NW.js, or the same appended to its .exe, as
+# TyranoBuilder and Construct export a game. sandbox-evb-unpack takes it out
+# in the sandbox. The zip is found from the end of the file, and its
+# directory read only when it is of a size a game's would be.
+is_zip_nwapp() {                               # $1 = package.nw or .exe
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    python3 -I - "$1" <<'PY' 2>/dev/null
+import os, stat, sys, zipfile
+
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+with os.fdopen(fd, "rb") as packed:
+    if not stat.S_ISREG(os.fstat(packed.fileno()).st_mode):
+        sys.exit(1)
+    end = zipfile._EndRecData(packed)
+    if not end or end[zipfile._ECD_SIZE] > 64 << 20 or end[zipfile._ECD_ENTRIES_TOTAL] > 1_000_000:
+        sys.exit(1)
+    names = zipfile.ZipFile(packed).namelist()
+    sys.exit(0 if "package.json" in names else 1)
+PY
+}
+
+# The Windows NW.js runtime's own files, which a zip-carrying .exe needs
+# beside it: a plain .exe with a zip on its end is no NW.js app otherwise.
+has_windows_nwjs() {                           # $1 = game dir
+    [ -n "$(find "$(find_root "$1")" -maxdepth 1 -type f \( -iname nw.pak -o -iname nw.dll \) \
+            -print -quit 2>/dev/null || true)" ]
+}
+
+# The packed NW.js game at the top of a game folder, by name, if any: a
+# package.nw zip, else an .exe packed by Enigma Virtual Box or carrying a zip.
+# It unpacks into the folder it runs from, so only one there will do.
+packed_nwapp() {                               # $1 = game dir -> stdout
+    local exe nwjs=""
+    if is_zip_nwapp "$(find_root "$1")/package.nw"; then
+        echo package.nw
+        return 0
+    fi
+    ! has_windows_nwjs "$1" || nwjs=1
     while IFS= read -r -d '' exe; do
-        if is_evb_nwapp "$exe"; then
+        if is_evb_nwapp "$exe" || { [ -n "$nwjs" ] && is_zip_nwapp "$exe"; }; then
             printf '%s\n' "${exe##*/}"
             return 0
         fi
@@ -584,7 +622,8 @@ is_rgss() {
 # What "Sandbox game" will run a selection with, in the order it goes by: an
 # NW.js app, a .sh launcher, a PGMMV or RGSS game, a Linux program, a Ren'Py
 # or Godot game released for Windows only with its SDK or runtime unpacked
-# (native too), an NW.js app packed into its .exe, a Windows .exe under Proton.
+# (native too), an NW.js app packed into its .exe or a package.nw, a Windows
+# .exe under Proton.
 # For the preferences, which offer only what that engine can do.
 # Sets R_ENGINE to nwjs, native, pgmmv, mkxp, proton, or empty when nothing is found.
 # shellcheck disable=SC2034  # an output, read by whoever sourced this
@@ -611,7 +650,7 @@ game_engine() {                                # $1 = selection, $2 = optional l
             R_ENGINE=native
         elif godot_native "$R_GAMEDIR"; then
             R_ENGINE=native
-        elif evb_nwapp "$R_GAMEDIR" >/dev/null; then
+        elif packed_nwapp "$R_GAMEDIR" >/dev/null; then
             R_ENGINE=nwjs
         elif has_windows_exe "$R_GAMEDIR"; then
             R_ENGINE=proton
@@ -622,7 +661,10 @@ game_engine() {                                # $1 = selection, $2 = optional l
                    elif is_rgss "$R_GAMEDIR"; then R_ENGINE=mkxp
                    elif renpy_native "$R_GAMEDIR"; then R_ENGINE=native
                    elif godot_native "$R_GAMEDIR"; then R_ENGINE=native
-                   elif is_evb_nwapp "$1"; then R_ENGINE=nwjs; else R_ENGINE=proton; fi ;;
+                   elif is_evb_nwapp "$1"; then R_ENGINE=nwjs
+                   elif has_windows_nwjs "$R_GAMEDIR" && is_zip_nwapp "$1"; then R_ENGINE=nwjs
+                   else R_ENGINE=proton; fi ;;
+            *.nw)  if is_zip_nwapp "$1"; then R_ENGINE=nwjs; else R_ENGINE=native; fi ;;
             *.json) if is_pgmmv "$R_GAMEDIR"; then R_ENGINE=pgmmv; else R_ENGINE=native; fi ;;
             *)     R_ENGINE=native ;;
         esac
@@ -1296,7 +1338,7 @@ values = json.loads(sys.argv[1])
 keys = {"scope", "launch_with", "wayland", "host_x11", "gamescope", "mangohud", "hdr",
         "wayland_x11", "x11_exe", "x11_backend",
         "net", "proton", "mod_loaders", "steam", "hide_tray", "nwjs", "casefold", "webgl",
-        "kawariki", "gamescope_resolution", "gamescope_fullscreen", "dotnet", "with_proton",
+        "save_slots", "text_hook", "kawariki", "gamescope_resolution", "gamescope_fullscreen", "dotnet", "with_proton",
         "lan", "lan_allow", "mac_vendor", "private_hosts", "hosts", "hosts_writable", "env", "require",
         "separate_uid", "seccomp_policy", "seccomp", "inherit"}
 assert isinstance(values, dict) and values.get("scope") in {"game", "all", "clear"}
@@ -1305,7 +1347,7 @@ assert all(k in keys and isinstance(v, str) and not any(c in v for c in "\n\r\t\
 assert values.get("x11_backend", "gamescope") in {"gamescope", "satellite"}
 # Dropdowns left on Default: their keys are removed from the file.
 assert all(word in {"launch_with", "display", "x11_backend", "proton", "nwjs", "casefold", "webgl",
-                    "kawariki", "with_proton", "resolution"}
+                    "save_slots", "text_hook", "kawariki", "with_proton", "resolution"}
            for word in values.get("inherit", "").split(",") if word)
 for key, choices in (("separate_uid", {"", "0", "1", "systemd"}),
                      ("seccomp_policy", {"", "denylist", "allowlist"}),
@@ -1410,7 +1452,7 @@ PY
         fi
     fi
 
-    bools="wayland wayland_x11 host_x11 mangohud hdr gamescope net launch_with mod_loaders steam hide_tray nwjs casefold webgl kawariki proton
+    bools="wayland wayland_x11 host_x11 mangohud hdr gamescope net launch_with mod_loaders steam hide_tray nwjs casefold webgl save_slots text_hook kawariki proton
            dotnet lan mac_vendor private_hosts hosts_writable"
     optional="with_proton lan_allow hosts x11_exe x11_backend require"
     security="$SECURITY_PREF_KEYS"

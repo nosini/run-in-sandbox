@@ -3,6 +3,8 @@
 # preferences allow the internet, home hidden, writes captured under
 # ~/game-sandboxes/<name>/). Auto-detects:
 #   * RPG Maker / NW.js  -> right-click the game folder or its "www" folder
+#                           (an NW.js game packed into its .exe or a
+#                           package.nw too, unpacked in the sandbox)
 #   * Ren'Py / native    -> right-click the game folder, .sh or Linux binary
 #                           (a Windows-only Ren'Py release too, once the SDK of
 #                           its version is unpacked in ~/.local/share)
@@ -25,6 +27,9 @@
 #   install -Dm644 sandbox-game-lib ~/.local/lib/sandbox-game/sandbox-game-lib
 #   install -Dm755 sandbox-seccomp ~/.local/lib/sandbox-game/sandbox-seccomp
 #   install -Dm644 nwjs-casefold.js ~/.local/lib/sandbox-game/nwjs-casefold.js
+#   install -Dm644 nwjs-save-slots.js ~/.local/lib/sandbox-game/nwjs-save-slots.js
+#   install -Dm644 nwjs-text-hook.js ~/.local/lib/sandbox-game/nwjs-text-hook.js
+#   install -Dm644 sandbox-evb-unpack ~/.local/lib/sandbox-game/sandbox-evb-unpack
 # The library holds the parts both scripts must agree on and is sourced from
 # beside sandbox-game; it stays out of the scripts dir, where Nautilus would
 # offer it as a menu entry.
@@ -119,14 +124,15 @@ NAME_ARGS=()
 NAME="$("$SANDBOX" --print-name "${NAME_ARGS[@]}" "$GAMEDIR" 2>/dev/null)" \
     || die "Cannot derive a sandbox name for:"$'\n'"$GAMEDIR"
 
-# An NW.js game packed into its .exe by Enigma Virtual Box is one too, once
+# An NW.js game packed into its .exe by Enigma Virtual Box, or carried as a
+# zip in package.nw or on the end of its .exe, is one too, once
 # sandbox-evb-unpack has taken it out in the sandbox. game_engine weighs that
 # against a Linux build and the rest, as the preferences and the manager do.
 EVB_EXE=""
 if [ -z "$APPDIR" ] && [ "$(cfg_get launch_with auto)" != proton ]; then
     game_engine "$SEL"
     if [ "$R_ENGINE" = nwjs ]; then
-        if [ -d "$SEL" ]; then EVB_EXE="$(evb_nwapp "$GAMEDIR")"; else EVB_EXE="${SEL##*/}"; fi
+        if [ -d "$SEL" ]; then EVB_EXE="$(packed_nwapp "$GAMEDIR")"; else EVB_EXE="${SEL##*/}"; fi
         APPDIR="$GAMEDIR"
     fi
 fi
@@ -158,14 +164,14 @@ elif [ -n "$APPDIR" ]; then
     # is killed. An FPS overlay on a 2D RPG Maker game is no loss.
     ALLOW_MANGOHUD=0
     GAMEDIR="$R_GAMEDIR"
-    if [ "$(basename "$APPDIR")" = www ]; then APP_IN="/game/www"; else APP_IN="/game"; fi
+    APP_IN="/game${APPDIR#"$GAMEDIR"}"     # /game, /game/www or /game/package.nw
     if [ -n "$EVB_EXE" ]; then
         # Its files are unpacked into /game, where the game's own writes go: a
         # captured write in overlay/rw/, so the install stays as it came. Once
         # per version of the .exe; "Reset install" makes it unpack again.
         EVB_UNPACK="$(dirname "$LIB")/sandbox-evb-unpack"
         [ -f "$EVB_UNPACK" ] \
-            || die "$EVB_EXE holds an RPG Maker MV/MZ game packed by Enigma Virtual Box, and sandbox-evb-unpack, which unpacks it, is not installed beside sandbox-game-lib. Run install.sh again."
+            || die "$EVB_EXE holds a packed NW.js game, and sandbox-evb-unpack, which unpacks it, is not installed beside sandbox-game-lib. Run install.sh again."
         RO+=( --ro "$EVB_UNPACK" /sandbox-evb-unpack )
         APP_IN=""     # /game or /game/www, whichever the unpacked files make the app
     fi
@@ -253,12 +259,72 @@ if changed:
         json.dump(pkg, f, indent=2, ensure_ascii=False)
     os.replace(path + ".tmp", path)
 EOF
-    # Inside the sandbox: unpack a packed game, fix up package.json, link the
-    # rest of the runtime in beside nw, then exec it against the app. $1=name
-    # $2=app-path, empty for a packed game $3=the fix above $4=the executable's
-    # path in /tmp/nwrun $5=the packed .exe, if any $6=ozone platform, then any
-    # further NW.js options, appended below once the display preferences are
-    # known.
+    # The plugins the preferences add to an RPG Maker MV/MZ game: more save
+    # slots (save_slots=1) and dialogue copied to the clipboard (text_hook=1).
+    # Each one asked for is bound in read-only under /nwjs-plugins, copied into
+    # the game's js/plugins/ and listed last in js/plugins.js, so that it wins
+    # over the game's own; one no longer asked for comes out of both again. As
+    # with package.json, the edits are captured writes in overlay/rw/. A
+    # plugins.js that does not parse as RPG Maker writes it is left alone.
+    NW_PLUGINS=( save_slots:nwjs-save-slots.js:SandboxGameSaveSlots
+                 text_hook:nwjs-text-hook.js:SandboxGameTextHook )
+    read -r -d '' NW_FIX_PLUGINS <<'EOF' || true
+import json, os, re, sys
+app, SOURCE, ours = sys.argv[1], sys.argv[2], sys.argv[3:]
+folder = os.path.join(app, "js")
+path = os.path.join(folder, "plugins.js")
+wanted = [name for name in ours if os.path.isfile(os.path.join(SOURCE, name + ".js"))]
+try:
+    with open(path, encoding="utf-8-sig") as f:
+        text = f.read()
+except (OSError, ValueError):
+    sys.exit()
+found = re.search(r"\$plugins\s*=\s*", text)
+start = found.end() if found else -1
+end = text.rfind("]")
+try:
+    if start < 0 or end < start or text[start] != "[":
+        raise ValueError
+    plugins = json.loads(text[start:end + 1])
+    if not isinstance(plugins, list):
+        raise ValueError
+except ValueError:
+    if wanted:
+        print("sandbox-game: js/plugins.js does not parse, so no plugins are added", file=sys.stderr)
+    sys.exit()
+
+
+def replace(name, data):
+    # Replaced rather than rewritten: a read-only file is common.
+    with open(name + ".tmp", "w", encoding="utf-8") as f:
+        f.write(data)
+    os.replace(name + ".tmp", name)
+
+
+kept = [p for p in plugins if not (isinstance(p, dict) and p.get("name") in ours)]
+for name in ours:
+    target = os.path.join(folder, "plugins", name + ".js")
+    if name in wanted:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(os.path.join(SOURCE, name + ".js"), encoding="utf-8") as f:
+            replace(target, f.read())
+        kept.append({"name": name, "status": True, "description": "", "parameters": {}})
+    else:
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            pass
+if kept != plugins:
+    lines = ",\n".join(json.dumps(p, ensure_ascii=False, separators=(",", ":")) for p in kept)
+    replace(path, text[:start] + "[\n" + lines + "\n]" + text[end + 1:])
+EOF
+    # Inside the sandbox: unpack a packed game, fix up package.json and the
+    # plugin list, link the rest of the runtime in beside nw, then exec it
+    # against the app. $1=name $2=app-path, empty for a packed game $3=the
+    # package.json fix $4=the executable's path in /tmp/nwrun $5=the packed
+    # .exe or package.nw, if any $6=the plugin list's fix $7=ozone platform,
+    # then any further NW.js options, appended below once the display
+    # preferences are known.
     # Chromium tells the sound server it is "Chromium", like every Chromium
     # browser, so a router such as pulsemeeter sends the game wherever the
     # browsers go. PULSE_PROP_OVERRIDE renames the client to the game; plain
@@ -272,7 +338,7 @@ EOF
         set -e
         export PULSE_PROP_OVERRIDE="application.name=$1"
         casefold=; [ ! -f /nwjs-casefold.js ] || casefold=1
-        name=$1 app=$2 fix=$3 exe=$4 packed=$5 ozone=$6; shift 6
+        name=$1 app=$2 fix=$3 exe=$4 packed=$5 plugins=$6 ozone=$7; shift 7
         if [ -n "$packed" ]; then
             python3 -I /sandbox-evb-unpack "/game/$packed" /game
             # As resolve_selection would have found it unpacked.
@@ -282,12 +348,13 @@ EOF
             done
         fi
         [ ! -f "$app/package.json" ] || python3 -I -c "$fix" "$app/package.json" "$name" "$casefold" || true
+        python3 -I -c "$plugins" "$app" /nwjs-plugins SandboxGameSaveSlots SandboxGameTextHook || true
         d=/tmp/nwrun
         for f in /nwjs/*; do
             b=${f##*/}; [ "$b" = nw ] || ln -sf "$f" "$d/$b"
         done
         exec "$exe" "$app" --ozone-platform="$ozone" --no-sandbox "$@"
-    ' _ "$NW_NAME" "$APP_IN" "$NW_FIX_PKG" "$NW_EXEC" "$EVB_EXE" )
+    ' _ "$NW_NAME" "$APP_IN" "$NW_FIX_PKG" "$NW_EXEC" "$EVB_EXE" "$NW_FIX_PLUGINS" )
 else
     # ----- native, else PGMMV/RGSS, else Windows (.exe) via Proton ------------
     # A .sh launcher always wins: Ren'Py and Unity ship both a .sh and a .exe
@@ -368,6 +435,16 @@ BASE="$(basename "$GAMEDIR")"
 pref_flags
 if [ -n "$APPDIR" ] && [ "$(cfg_get casefold 1)" = 1 ] && [ -f "$CASEFOLD" ]; then
     RO+=( --ro "$CASEFOLD" /nwjs-casefold.js )
+fi
+if [ -n "$APPDIR" ]; then
+    for plugin in "${NW_PLUGINS[@]}"; do
+        IFS=: read -r key file name <<<"$plugin"
+        [ "$(cfg_get "$key" 0)" = 1 ] || continue
+        file="$(dirname "$LIB")/$file"
+        [ -f "$file" ] \
+            || die "$key=1 in the preferences, but ${file##*/} is not installed beside sandbox-game-lib. Run install.sh again."
+        RO+=( --ro "$file" "/nwjs-plugins/$name.js" )
+    done
 fi
 # NW.js picks its backend by flag, not from the environment, so tell it what
 # was chosen: native Wayland (the host's, or gamescope's exposed socket), else

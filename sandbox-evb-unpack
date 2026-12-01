@@ -1,22 +1,26 @@
 #!/usr/bin/env -S python3 -I
-"""Unpack the files an Enigma Virtual Box program carries inside its .exe.
+"""Unpack the NW.js app a Windows game carries packed up.
 
 Many RPG Maker MV/MZ games ship as one Game.exe: NW.js for Windows with the
-game's files packed in by Enigma Virtual Box (EVB). Unpacked, the game is an
-ordinary NW.js app that the Linux NW.js can run, with no Wine at all.
+game's files packed in by Enigma Virtual Box (EVB). Others built on NW.js --
+TyranoBuilder and Construct among them -- carry the app as a zip: a
+package.nw beside the Windows NW.js, or appended to its .exe. Unpacked, the
+game is an ordinary NW.js app that the Linux NW.js can run, with no Wine at
+all.
 
     sandbox-evb-unpack [--list] EXE DEST
 
 writes what EXE carries in its "%DEFAULT FOLDER%" -- the folder EXE runs
-from -- into DEST, then records EXE's size and time in DEST/.evb-unpacked, so
-that the next run with an unchanged EXE does nothing. Run inside the game's
-sandbox: the .exe is the game's, untrusted, and DEST is its /game, whose
-writes land in the capture's overlay/rw/ and never in the install.
+from -- or in its zip into DEST, then records EXE's size and time in
+DEST/.evb-unpacked, so that the next run with an unchanged EXE does nothing.
+Run inside the game's sandbox: the .exe is the game's, untrusted, and DEST is
+its /game, whose writes land in the capture's overlay/rw/ and never in the
+install.
 
 Folders EVB maps elsewhere (%System Folder%, %Application Data% ...) are not
 unpacked, nor are the Windows NW.js runtime's own files beside the .exe: the
-Linux NW.js replaces them. Exits 3 when EXE is not an EVB package, 1 on any
-other failure.
+Linux NW.js replaces them. A zip counts only with a package.json at its top,
+as NW.js wants it. Exits 3 when EXE is neither, 1 on any other failure.
 
 The format follows evbunpack (https://github.com/mos9527/evbunpack,
 Apache-2.0): a file table of nodes, then the files, each stored as is or as
@@ -28,6 +32,7 @@ import os
 import stat
 import struct
 import sys
+import zipfile
 
 MAGIC = b"EVB\x00"
 NOT_EVB = 3
@@ -44,6 +49,7 @@ MAX_NODES = 1_000_000
 MAX_NAME = 1024                      # characters; Windows allows 255 per name
 MAX_DEPTH = 64
 MAX_TOTAL = 64 * 1024 ** 3           # unpacked bytes, all files together
+MAX_DIRECTORY = 64 * 1024 ** 2       # bytes of a zip's central directory, read whole
 COPY = 1024 * 1024
 
 # Windows NW.js's own files beside Game.exe. Only at the top: a game's data
@@ -53,7 +59,7 @@ RUNTIME_FOLDERS = ("locales", "swiftshader")
 
 
 class NotEVB(Exception):
-    """The file has no Enigma Virtual Box file table."""
+    """The file has no Enigma Virtual Box file table, nor a zip with an NW.js app."""
 
 
 class Corrupt(Exception):
@@ -333,10 +339,88 @@ def read_tree(data):
     raise failure
 
 
+# ---- a zip -------------------------------------------------------------------
+
+class ZipNode:
+    """A file in the zip, where an EVB package has its node."""
+
+    def __init__(self, archive, info):
+        self.archive = archive
+        self.info = info
+
+
+def zip_archive(packed):
+    """PACKED as a zip, or NotEVB. The central directory is read whole, so
+    its size is checked first; a zip appended to an .exe is found from the
+    end, as the Windows NW.js finds it."""
+    try:
+        end = zipfile._EndRecData(packed)
+        if not end:
+            raise NotEVB()
+        if end[zipfile._ECD_SIZE] > MAX_DIRECTORY or end[zipfile._ECD_ENTRIES_TOTAL] > MAX_NODES:
+            raise Corrupt("zip directory larger than any game needs")
+        return zipfile.ZipFile(packed)
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, struct.error):
+        raise NotEVB() from None
+
+
+def zip_tree(archive):
+    """The zip's files as read_tree's nested folders, checked whole."""
+    root = {}
+    total = 0
+    for info in archive.infolist():
+        # Windows tools may write either separator.
+        parts = [part for part in info.filename.replace("\\", "/").split("/") if part]
+        if not parts:
+            continue
+        if len(parts) > MAX_DEPTH:
+            raise Corrupt("folders nested too deep")
+        for part in parts:
+            if not valid_name(part):
+                raise Corrupt(f"refusing the file name {info.filename!r}")
+        # As extract() would, but before anything is written.
+        if parts[0].casefold() == MARKER:
+            raise Corrupt(f"refusing the file name {info.filename!r}")
+        folder = root
+        for part in parts[:-1]:
+            folder = folder.setdefault(part, {})
+            if not isinstance(folder, dict):
+                raise Corrupt(f"{info.filename}: a file where a folder goes")
+        name = parts[-1]
+        if info.is_dir():
+            if not isinstance(folder.setdefault(name, {}), dict):
+                raise Corrupt(f"{info.filename}: a file where a folder goes")
+            continue
+        if info.flag_bits & 0x1:
+            raise Corrupt(f"{info.filename}: encrypted")
+        if isinstance(folder.get(name), dict):
+            raise Corrupt(f"{info.filename}: a file where a folder goes")
+        total += info.file_size
+        if total > MAX_TOTAL:
+            raise Corrupt("more data than any game needs")
+        folder[name] = ZipNode(archive, info)
+    if not isinstance(root.get("package.json"), ZipNode):
+        raise NotEVB()
+
+    def build(folder):
+        return [(name, build(child) if isinstance(child, dict) else child)
+                for name, child in folder.items()]
+    return build(root)
+
+
 # ---- writing -------------------------------------------------------------------
 
 def file_data(data, node, write):
     """Hand node's contents to WRITE, decompressing them if stored compressed."""
+    if isinstance(node, ZipNode):
+        # zipfile stops at the recorded size and checks the CRC at the end.
+        try:
+            with node.archive.open(node.info) as source:
+                while block := source.read(COPY):
+                    write(block)
+        except (zipfile.BadZipFile, EOFError, NotImplementedError, RuntimeError) as error:
+            raise Corrupt(f"{node.info.filename}: {error}") from None
+        return
     name, _, _, offset, original, stored = node
     if original == stored:
         for start in range(offset, offset + stored, COPY):
@@ -458,6 +542,15 @@ def packed_exe(path):
         raise
 
 
+def packed_tree(packed, data):
+    """What PACKED carries for its own folder: an EVB package's, else its zip's."""
+    try:
+        return contents(read_tree(data))
+    except NotEVB:
+        packed.seek(0)
+        return zip_tree(zip_archive(packed))
+
+
 def main(arguments):
     show = arguments[:1] == ["--list"]
     if show:
@@ -469,7 +562,7 @@ def main(arguments):
     with packed:
         with mmap.mmap(packed.fileno(), 0, access=mmap.ACCESS_READ) as data:
             if show:
-                listing(contents(read_tree(data)))
+                listing(packed_tree(packed, data))
                 return 0
             dest = os.open(arguments[1], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             try:
@@ -486,7 +579,7 @@ def main(arguments):
                             return 0
                 except (OSError, ValueError):
                     pass
-                children = contents(read_tree(data))
+                children = packed_tree(packed, data)
                 print(f"sandbox-evb-unpack: unpacking {marker['exe']}", file=sys.stderr)
                 extract(data, children, dest)
                 temporary = f".evb-{os.getpid()}.tmp"
@@ -515,7 +608,7 @@ if __name__ == "__main__":
         sys.exit(main(sys.argv[1:]))
     except NotEVB:
         print(f"sandbox-evb-unpack: {sys.argv[-1] if '--list' in sys.argv else sys.argv[1]}"
-              " is not an Enigma Virtual Box package", file=sys.stderr)
+              " is neither an Enigma Virtual Box package nor an NW.js app in a zip", file=sys.stderr)
         sys.exit(NOT_EVB)
     except (Corrupt, OSError, ValueError) as error:
         print(f"sandbox-evb-unpack: {error}", file=sys.stderr)

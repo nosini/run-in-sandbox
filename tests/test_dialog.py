@@ -342,7 +342,7 @@ class PreferencePolicyTests(unittest.TestCase):
         state.set_scope("all")
         self.assertEqual(state.choice("casefold"), "0")
         self.assertIsNone(state.choice("display"))
-        self.assertEqual(state.result()["inherit"], "display,nwjs")
+        self.assertEqual(state.result()["inherit"], "display,nwjs,save_slots,text_hook")
         self.assertEqual(state.result()["casefold"], "0")
 
     def test_each_scope_keeps_its_inherited_dropdown_choices(self):
@@ -403,6 +403,20 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertTrue(defaults.nwjs_controls)
         self.assertEqual(defaults.inherited("nwjs"), "auto")
 
+    def test_nwjs_plugins_are_saved_for_nwjs_games_only(self):
+        nwjs = Preferences({"engine": "nwjs", "values": {},
+                            "security": {"game": {}, "all": {"save_slots": "1"}}})
+        self.assertEqual(nwjs.inherited("save_slots"), "1")
+        self.assertEqual(nwjs.inherited("text_hook"), "0")
+        nwjs.choose("text_hook", "1")
+        nwjs.choose("save_slots", "0")
+        result = nwjs.result()
+        self.assertEqual((result["save_slots"], result["text_hook"]), ("0", "1"))
+        native = Preferences({"engine": "native", "values": {"save_slots": "1"},
+                              "security": {"game": {"save_slots": "1"}, "all": {}}})
+        self.assertNotIn("save_slots", native.result())
+        self.assertNotIn("text_hook", native.result())
+
     def test_kawariki_is_saved_for_mkxp_games(self):
         mkxp = Preferences({"engine": "mkxp", "values": {"kawariki": "1"},
                             "security": {"game": {"kawariki": "1"}, "all": {}}})
@@ -432,7 +446,7 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertFalse(state.offers_default("with_proton"))
         self.assertFalse(state.offers_default("resolution"))
         self.assertEqual(state.inherited("display"), "x11")
-        self.assertEqual(state.result()["inherit"], "display,proton,nwjs,casefold,webgl,kawariki")
+        self.assertEqual(state.result()["inherit"], "display,proton,nwjs,casefold,webgl,save_slots,text_hook,kawariki")
         # Merged values without each file's own (legacy callers): no Default.
         self.assertNotIn("inherit", Preferences({"engine": "native", "values": {}}).result())
 
@@ -848,6 +862,17 @@ class GtkDialogTests(unittest.TestCase):
         mkxp.widgets["kawariki"].set_selected(1)
         mkxp.save_preferences()
         self.assertEqual(self.responses[0][1]["kawariki"], "0")
+
+    def test_nwjs_plugin_rows_follow_the_engine(self):
+        mkxp = self.create("preferences", {"engine": "mkxp"})
+        for key in ("save_slots", "text_hook"):
+            self.assertFalse(mkxp.rows[key].get_visible())
+        nwjs = self.create("preferences", {"engine": "nwjs"})
+        for key in ("save_slots", "text_hook"):
+            self.assertTrue(nwjs.rows[key].get_visible())
+        nwjs.widgets["save_slots"].set_selected(1)
+        nwjs.save_preferences()
+        self.assertEqual(self.responses[0][1]["save_slots"], "1")
 
     def test_dotnet_switch_only_for_programs_needing_it(self):
         dialog = self.create("preferences", {"engine": "native", "dotnet": True})

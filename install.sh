@@ -6,7 +6,8 @@
 #   Install sandbox-game, sandbox-attach, sandbox-manager and
 #   sandbox-get-runtime into ~/.local/bin, their helpers
 #   (sandbox-seccomp, sandbox-landlock, sandbox-game-lib, nwjs-casefold.js,
-#   sandbox-evb-unpack, sandbox-godot-pack) into
+#   nwjs-save-slots.js, nwjs-text-hook.js, sandbox-evb-unpack,
+#   sandbox-godot-pack) into
 #   ~/.local/lib/sandbox-game, and the Nautilus scripts, for the current user.
 #   No root needed; nothing outside ~/.local is touched.
 #   The separate --systemd-backend mode installs administrator services and
@@ -59,6 +60,8 @@ each() {
     "$@" 644 sandbox-manager-lib.py   "$HELPERS"
     "$@" 755 sandbox-game-icon        "$HELPERS"
     "$@" 644 nwjs-casefold.js         "$HELPERS"
+    "$@" 644 nwjs-save-slots.js       "$HELPERS"
+    "$@" 644 nwjs-text-hook.js        "$HELPERS"
     "$@" 644 sandbox-evb-unpack       "$HELPERS"
     "$@" 644 sandbox-godot-pack       "$HELPERS"
     "$@" 644 renpy-release-key.asc    "$HELPERS"

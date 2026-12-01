@@ -35,7 +35,7 @@ This is not a complete security boundary against actively malicious software.
 The host kernel, graphics drivers and exposed display services remain shared.
 
 Five engines are handled without being told which is which: RPG Maker MV/MZ
-(NW.js), Ren'Py and other native `.sh` games, RPG Maker XP/VX/VX Ace (natively,
+and other NW.js games, Ren'Py and other native `.sh` games, RPG Maker XP/VX/VX Ace (natively,
 via mkxp-z — no Wine), Pixel Game Maker MV (natively, including encrypted
 games), and Windows `.exe` games via Proton. Ren'Py games released for Windows
 only run natively too, once the Ren'Py SDK of their version is unpacked, and
@@ -85,7 +85,7 @@ What goes where:
 | File | Installed to |
 |---|---|
 | `sandbox-manager`, `sandbox-game`, `sandbox-attach`, `sandbox-get-runtime` | `~/.local/bin/` |
-| `sandbox-seccomp`, `sandbox-landlock`, `sandbox-game-lib`, `nwjs-casefold.js`, `sandbox-evb-unpack` and `sandbox-godot-pack` (mode 644) | `~/.local/lib/sandbox-game/` |
+| `sandbox-seccomp`, `sandbox-landlock`, `sandbox-game-lib`, `nwjs-casefold.js`, `nwjs-save-slots.js`, `nwjs-text-hook.js`, `sandbox-evb-unpack` and `sandbox-godot-pack` (mode 644) | `~/.local/lib/sandbox-game/` |
 | `sandbox-game-dialog`, `sandbox-game-icon` | `~/.local/lib/sandbox-game/` |
 | `sandbox-manager-lib.py` | `~/.local/lib/sandbox-game/` |
 | `eu.nosini.SandboxManager.desktop` | `~/.local/share/applications/` |
@@ -97,8 +97,10 @@ The helpers are nothing to run by hand, so they stay off `PATH`, in the place
 for a program's private files. `sandbox-game-lib` holds the parts the launcher,
 the preferences dialog and `sandbox-game` must agree on; it is kept out of the
 scripts directory, where Nautilus would list it as a menu entry of its own.
-`nwjs-casefold.js` goes into RPG Maker MV/MZ games, and `sandbox-evb-unpack`
-unpacks the ones that come packed into their `.exe` (see below).
+`nwjs-casefold.js` goes into RPG Maker MV/MZ games, as do `nwjs-save-slots.js`
+and `nwjs-text-hook.js` when the preferences ask for them, and
+`sandbox-evb-unpack` unpacks NW.js games that come packed into their `.exe` or
+a `package.nw` (see below).
 `sandbox-godot-pack` reads a Godot Windows export's pack header and directory.
 Each of them is looked for beside the script using it first, so a checkout
 runs as it is, then there, then on `PATH`. An earlier install kept them in
@@ -381,6 +383,17 @@ unpacking with an error in the log. The format follows
 with compression take longer to unpack than stored ones. **Launch with**
 Proton in the preferences runs the `.exe` itself instead, as before.
 
+Other engines export to NW.js for Windows too, TyranoBuilder (before its
+Electron-based version 5) and Construct among them. Their game comes as a zip
+holding the NW.js app: a `package.nw` file beside the Windows runtime, or the
+same zip appended to the runtime's `.exe`. The launcher recognises either
+form when the zip has `package.json` at its top, as NW.js requires. An
+`.exe` only counts when the Windows NW.js runtime's `nw.pak` or `nw.dll` is
+beside it. `sandbox-evb-unpack` unpacks these games the same way, once per
+version of the file, leaving out the same runtime files and refusing the same
+names. A `package.nw` that is a folder needs no unpacking: the game runs from
+it directly, and its sandbox is the folder above it, as with `www`.
+
 RPG Maker games are made on Windows, where file names ignore case, and plenty
 ask for `img/pictures/B.png` when the file is `b.png`. Wine lets that pass;
 NW.js on Linux does not, and the game shows an invisible character or stops on
@@ -398,6 +411,29 @@ read calls are wrapped the same way on the module `require("fs")` returns, and
 so are calls that change or remove a file that already exists. Calls that
 create a file resolve only the folders above the name, never the name itself,
 so a save lands in an existing `Save` or `save` folder.
+
+Two optional RPG Maker MV/MZ plugins come with the launcher, both off unless
+chosen per game or in the defaults:
+
+- **Save slots** (`save_slots=1`) gives the save screen 500 slots instead of
+  the game's own number, usually 20. On MV it also keeps the save list from
+  re-reading the global save information for every slot it draws.
+- **Copy dialogue to the clipboard** (`text_hook=1`) copies each message as it
+  opens: the speaker's name on a line of its own (MZ), the text with names and
+  variables filled in as the game shows them, and any choices below it. Colour,
+  icon and other drawing codes are left out. This feeds a translation tool or a
+  dictionary that watches the clipboard. The game uses the clipboard of the
+  display it runs on. On native Wayland and the host X server, that is the
+  desktop's. A private gamescope X server may not pass it on.
+
+Each chosen plugin is bound into the sandbox read-only. Before NW.js starts,
+it is copied into the game's `js/plugins/` and added at the end of
+`js/plugins.js`, so it overrides a plugin of the game's that sets the same
+thing. Both edits are captured writes in `overlay/rw/`. When a plugin is no
+longer chosen, its entry and copy are removed on the next start. A
+`plugins.js` that does not parse as the JSON list RPG Maker writes is left
+alone, and the log says so. Games with no `js/plugins.js`, such as other NW.js
+engines, are not touched.
 
 NW.js is Chromium, and tells the sound server it is "Chromium" like every
 Chromium browser, so an audio router (pulsemeeter, qpwgraph rules) would send
@@ -911,7 +947,8 @@ folder is `/game/...`, not its path on disk.
 ### From Nautilus
 
 **Sandbox game** — right-click the game folder, or the thing inside it that
-looks like a launcher: `www`/`index.html`/`package.json` for RPG Maker MV/MZ,
+looks like a launcher: `www`/`index.html`/`package.json` for RPG Maker MV/MZ
+(`package.nw` for another NW.js game),
 the `.sh`, the `.exe`. A Ren'Py or Unity game
 shipping both a `.sh` and a `.exe` runs the Linux build rather than emulating
 the Windows one, and an RPG Maker VX Ace game runs under mkxp-z rather than
@@ -951,8 +988,8 @@ SDL's Wayland driver gets only the X11 entries, and so does a Godot export for
 Windows built before 4.3 when it runs on the official Linux runtime — and a
 setting it cannot have
 opens as what it gets instead. The Proton version and mod loaders are asked for
-Windows games only; the NW.js version, whether file names ignore case, and what
-WebGL runs on, for RPG Maker MV/MZ only. Kawariki is asked for mkxp-z games.
+Windows games only; the NW.js version, whether file names ignore case, what
+WebGL runs on, and the save slots and clipboard plugins, for NW.js games only. Kawariki is asked for mkxp-z games.
 The .NET runtime and Proton for a program that starts Wine itself are asked for
 native programs only; see [Native programs that need .NET, or run Wine
 themselves](#native-programs-that-need-net-or-run-wine-themselves).
@@ -2096,6 +2133,8 @@ launch_with=auto|proton
 nwjs=auto|<version>
 casefold=0|1
 webgl=auto|vulkan
+save_slots=0|1
+text_hook=0|1
 kawariki=0|1
 gamescope=0|1
 host_x11=0|1
@@ -2157,6 +2196,8 @@ Windows game. This refreshes the prefix's builtin DLLs, including dependencies
 needed by Direct3D; the native launcher manages its own prefix.
 `nwjs` applies only to RPG Maker MV/MZ and names a found build by the version
 in its directory name; `auto` is the newest, and `NWJS_DIR` overrides it.
+`save_slots` and `text_hook` apply only to RPG Maker MV/MZ games and default
+to `0`; see [RPG Maker MV/MZ — NW.js](#rpg-maker-mvmz--nwjs).
 `kawariki` applies only under mkxp-z; it defaults to `1` and does nothing when
 Kawariki is not installed.
 `lan` and `lan_allow` apply only with `net=1`.
