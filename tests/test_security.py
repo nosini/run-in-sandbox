@@ -2914,6 +2914,19 @@ main().catch((error) => { console.error(error); process.exit(1); });
         command = len(args) - 1 - args[::-1].index("/game/Game.x86_64")
         self.assertEqual(args[command + 1:], ["/bin/true"])
 
+    def test_godot_before_4_3_still_refuses_wayland_with_headless_or_host_x11(self):
+        self.godot_windows_release("4.2.2")
+        self.godot_runtime("4.2.2")
+        for options, message in (
+                (("--wayland", "--headless"),
+                 "--headless cannot be combined with display options"),
+                (("--wayland", "--host-x11"),
+                 "--host-x11 cannot be combined with --gamescope or --wayland")):
+            result = self.cli(*options, "--godot", self.game, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(message, result.stderr)
+            self.assertNotIn("private Xwayland instead of --wayland", result.stderr)
+
     def test_godot_before_4_3_offers_x11_only(self):
         game = self.base / "games" / "OldGodot"
         game.mkdir(parents=True)

@@ -1736,7 +1736,9 @@ fi
 # A Ren'Py build without SDL's Wayland driver (see renpy_without_wayland in
 # sandbox-game-lib) cannot run under --wayland: it gives way to the default,
 # gamescope's private Xwayland. The preferences do not offer Wayland for it.
-if [ "$WAYLAND" = 1 ] && [ -z "$PROTON_SPEC" ] && [ -z "$MKXP_SPEC" ] && [ -z "$PGMMV_SPEC" ] \
+# A conflicting --headless or --host-x11 is reported below, not absorbed here.
+if [ "$WAYLAND" = 1 ] && [ "$HEADLESS" = 0 ] && [ "$HOST_X11" = 0 ] \
+   && [ -z "$PROTON_SPEC" ] && [ -z "$MKXP_SPEC" ] && [ -z "$PGMMV_SPEC" ] \
    && renpy_without_wayland "$GAMEDIR" "$RENPY_SDK"; then
     echo "sandbox-game: note: this Ren'Py build's SDL has no Wayland driver; using gamescope's" \
          "private Xwayland instead of --wayland" >&2
@@ -1834,8 +1836,10 @@ fi
 
 # Godot before 4.3 has no Wayland driver; 3.x has no --display-driver at all.
 # Forced onto Wayland it cannot open a window, so it gets gamescope's private
-# Xwayland, as an old Ren'Py build does. The preferences offer X11 only.
-if [ "$WAYLAND" = 1 ] && [ -z "$PROTON_SPEC" ] && [ -z "$MKXP_SPEC" ] && [ -z "$PGMMV_SPEC" ] \
+# Xwayland, as an old Ren'Py build does. The preferences offer X11 only. A
+# conflicting --headless or --host-x11 is reported below, not absorbed here.
+if [ "$WAYLAND" = 1 ] && [ "$HEADLESS" = 0 ] && [ "$HOST_X11" = 0 ] \
+   && [ -z "$PROTON_SPEC" ] && [ -z "$MKXP_SPEC" ] && [ -z "$PGMMV_SPEC" ] \
    && [ -z "$RENPY_SPEC" ] && [ -n "$GODOT_SPEC" ]; then
     case "$GODOT_VERSION" in
         1.*|2.*|3.*|4.0.*|4.1.*|4.2.*)
