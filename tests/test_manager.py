@@ -367,6 +367,35 @@ esac
         self.assertEqual(run.call_args.args[0],
                          [str(self.library.backend), "--remove-prefix", name])
 
+    def test_prefix_removal_report_names_what_was_kept(self):
+        output = ("moved Godot saves to home/.local/share/godot\n"
+                  "kept other files games left in the prefix, laid out as on C:, in "
+                  "/home/user/game-sandboxes/game/prefix-userdata:\n"
+                  "  users/steamuser/AppData/Roaming/Studio\n"
+                  "removed the Windows prefix of game; a later Proton launch makes a new one\n")
+        lines, kept = core.prefix_removal_report(output)
+        self.assertEqual(kept, "/home/user/game-sandboxes/game/prefix-userdata")
+        self.assertEqual(lines, [
+            "Moved Godot saves to home/.local/share/godot",
+            "Kept other files games left in the prefix, laid out as on C:, in "
+            "/home/user/game-sandboxes/game/prefix-userdata:",
+            "  users/steamuser/AppData/Roaming/Studio"])
+        self.assertEqual(core.prefix_removal_report(
+            "removed the Windows prefix of game; a later Proton launch makes a new one\n"),
+            ([], None))
+
+    def test_kept_prefix_data_lists_real_folders_in_order(self):
+        name = self.library.create("Game")["name"]
+        capture = self.library.capture(name)
+        for folder in ("prefix-userdata-10", "prefix-userdata", "prefix-userdata-2"):
+            (capture / folder).mkdir(parents=True)
+        (capture / "prefix-userdata-3").write_text("not a folder")
+        (capture / "prefix-userdata-4").symlink_to(self.home, target_is_directory=True)
+        (capture / "prefix-userdata-x").mkdir()
+        self.assertEqual([path.name for path in self.library.kept_prefix_data(name)],
+                         ["prefix-userdata", "prefix-userdata-2", "prefix-userdata-10"])
+        self.assertEqual(self.library.kept_prefix_data("no-such-sandbox"), [])
+
     def test_icon_discovery_does_not_follow_links_to_host_files(self):
         entry = self.library.create("game")
         original = self.home / "private.ico"

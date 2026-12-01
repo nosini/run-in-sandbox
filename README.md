@@ -261,7 +261,10 @@ game installed into the sandbox is deleted with it.
 **Remove Windows prefix**, in **Overview**, **Maintenance**, appears when a game
 used to run under Proton and now runs natively. It removes the prefix the game
 left behind, moving Godot and Ren'Py saves made under Proton to where the game
-now looks. Running the game under Proton again makes a new prefix.
+now looks. Any other files games left in the prefix's user folders are kept in
+the sandbox folder, in `prefix-userdata`, laid out as on drive C:; a dialog
+lists them, and **Files** offers to open that folder. Running the game under
+Proton again makes a new prefix.
 
 ## Dependencies
 
@@ -838,8 +841,11 @@ without it, so such a game runs natively like any other.
 
 Saves made under Proton carry over: when the sandbox's Wine prefix has
 `AppData\Roaming\Godot`, that folder is bound at `~/.local/share/godot` for
-the native game. This covers Godot's default user data folder only; a project
-that sets a custom user folder keeps its saves under Proton.
+the native game. A project with a user folder of its own
+(`application/config/use_custom_user_dir`) keeps its saves in
+`AppData\Roaming\<folder>` on Windows and `~/.local/share/<folder>` on Linux;
+the folder's name comes from the game's pack, as the engine of its version
+works it out on each system, and that folder is bound the same way.
 
 #### Native programs that need .NET, or run Wine themselves
 
@@ -1056,7 +1062,7 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--stop-all` | the same, for every running sandbox |
 | `--list` | every sandbox: size, time played, when last played, whether running |
 | `--reset-install NAME` | discard what the game changed in its install folder; see [Managing sandboxes](#managing-sandboxes) |
-| `--remove-prefix NAME` | remove the Windows prefix a game that now runs natively left behind; Godot and Ren'Py saves from it move to where the game now looks; see [Managing sandboxes](#managing-sandboxes) |
+| `--remove-prefix NAME` | remove the Windows prefix a game that now runs natively left behind; Godot and Ren'Py saves from it move to where the game now looks, other files games left in it are kept in `prefix-userdata/`; see [Managing sandboxes](#managing-sandboxes) |
 | `--delete NAME` | delete a sandbox, saves and all |
 
 ### Keeping games from starting outside the sandbox
@@ -1248,6 +1254,8 @@ may not ptrace the game, which is how Wine reads its memory. Check with
 │               /game) and work/ (its scratch space)
 ├── compat/     --proton: the Wine prefix, under pfx/
 ├── registry-backup/  --proton: the prefix's last whole registry files
+├── prefix-userdata/  --remove-prefix: files games left in the removed
+│               prefix, laid out as on drive C:
 ├── mkxp.json   --mkxp: the runtime config, free to edit
 ├── machine-id  the game's own stand-in for /etc/machine-id
 ├── mac-address --net: the MAC address of the game's network card
@@ -1291,11 +1299,23 @@ installed, or one whose launcher changed. It removes the leftover `compat/`,
 `steam/`, `registry-backup/`, `tray-hidden` marker and any old `proton/` layer,
 and keeps `home/`, `overlay/`, the network address and the rest. Before
 anything is deleted, Godot saves from the prefix's `AppData\Roaming\Godot` move
-to `home/.local/share/godot`, and Ren'Py saves from `AppData\Roaming\RenPy` to
-`home/.renpy`, where the native game looks. A source reached through a symbolic
-link is never followed. A destination that does not exist or is an empty folder
-receives the saves; if a destination already holds data, both folders are named
-and nothing is removed.
+to `home/.local/share/godot`, a Godot game's own user folder from
+`AppData\Roaming\<folder>` to `home/.local/share/<folder>` (named by the pack
+of the game folder the sandbox last ran), and Ren'Py saves from
+`AppData\Roaming\RenPy` to `home/.renpy`, where the native game looks. A source
+reached through a symbolic link is never followed. A destination that does not
+exist or is an empty folder receives the saves; if a destination already holds
+data, both folders are named and nothing is removed.
+
+Nothing else a game or the user left in the prefix is deleted. A fresh Proton
+prefix has no files at all in `drive_c/users` or `drive_c/ProgramData`, so
+every file there, or beside them in `drive_c`, was put there later: saves of
+an engine not listed above, settings, screenshots. Such files are kept, with
+the folders holding them, in `prefix-userdata/` in the sandbox (then
+`prefix-userdata-2/` and so on), laid out as on drive C:, and each folder kept
+is named. Temporary files and caches (`Temp`, `D3DSCache`, `INetCache`) and
+the Windows system itself in `windows/` and `Program Files/`, with what Proton
+writes into `openxr/` and `vrclient/` on every launch, are not kept.
 
 `--delete NAME` removes the whole capture folder; the game's preferences stay.
 Both refuse while the game runs, and ask first when run in a terminal.

@@ -75,6 +75,20 @@ def godot_pack(version=(4, 2, 2), fmt=2, files=(), flags=0, at=0):
     return header + struct.pack("<IQQ", flags, file_base, head) + salt + directory + data
 
 
+def project_binary(settings):
+    """A Godot project.binary holding SETTINGS, (key, value) pairs in file
+    order: bools and strings, encoded as Godot 3 and 4 both do."""
+    data = b"ECFG" + struct.pack("<I", len(settings))
+    for key, value in settings:
+        if isinstance(value, bool):
+            raw = struct.pack("<II", 1, value)
+        else:
+            text = value.encode("utf-8")
+            raw = struct.pack("<II", 4, len(text)) + text + b"\0" * (-len(text) % 4)
+        data += struct.pack("<I", len(key)) + key.encode() + struct.pack("<I", len(raw)) + raw
+    return data
+
+
 def shell_function(name, path):
     """The top-level bash function $name as written in $path."""
     match = re.search(rf"^{re.escape(name)}\(\) \{{.*?^\}}\n",
@@ -713,6 +727,96 @@ class GodotPackTests(ScriptTestCase):
         self.assertEqual(fields["pack"], "Game.exe")
         self.assertEqual(fields["version"], "4.7.2")
         self.assertEqual(fields["format"], "4")
+
+    def user_dirs(self, settings, version=(4, 2, 2), fmt=2, file_flags=0):
+        """user_windows and user_linux for a pack with these project settings."""
+        name = "v" + "-".join(map(str, version)) + f"-{len(list(self.base.iterdir()))}"
+        folder = self.game(name)
+        contents = project_binary(settings) if isinstance(settings, list) else settings
+        (folder / "Game.pck").write_bytes(godot_pack(
+            version=version, fmt=fmt,
+            files=[("res://main.tscn", 0, b"scene"),
+                   ("res://project.binary", file_flags, contents)]))
+        fields = self.fields(folder)
+        return fields.get("user_windows"), fields.get("user_linux")
+
+    def test_user_folder_follows_the_project_settings(self):
+        name = ("application/config/name", "Quest Game")
+        custom = ("application/config/use_custom_user_dir", True)
+
+        def folder(value):
+            return ("application/config/custom_user_dir_name", value)
+
+        # By default below Godot/app_userdata, capitalised on Windows only.
+        self.assertEqual(self.user_dirs([name]),
+                         ("Godot/app_userdata/Quest Game", "godot/app_userdata/Quest Game"))
+        self.assertEqual(self.user_dirs([name], version=(3, 6, 3), fmt=1),
+                         ("Godot/app_userdata/Quest Game", "godot/app_userdata/Quest Game"))
+        self.assertEqual(self.user_dirs([("application/config/name", "  ")]),
+                         ("Godot/app_userdata/[unnamed project]",
+                          "godot/app_userdata/[unnamed project]"))
+        # A folder of its own: backslashes separate folders and characters
+        # Windows refuses become dashes. Before 4.3 the Linux runtime keeps a
+        # trailing period that Windows (and Wine) drop from a folder's name.
+        odd = [name, custom, folder("Studio\\Quest: Two.")]
+        for version, fmt in (((3, 6, 3), 1), ((4, 2, 2), 2)):
+            with self.subTest(version=version):
+                self.assertEqual(self.user_dirs(odd, version=version, fmt=fmt),
+                                 ("Studio/Quest- Two", "Studio/Quest- Two."))
+        for version, fmt in (((4, 3, 0), 2), ((4, 7, 2), 4)):
+            with self.subTest(version=version):
+                self.assertEqual(self.user_dirs(odd, version=version, fmt=fmt),
+                                 ("Studio/Quest- Two", "Studio/Quest- Two"))
+        # Without a folder name, the project's name; never above the data folder.
+        self.assertEqual(self.user_dirs([name, custom]), ("Quest Game", "Quest Game"))
+        self.assertEqual(self.user_dirs([name, custom, folder("../../x/./y")]),
+                         ("-/-/x/y", "-/-/x/y"))
+        self.assertEqual(self.user_dirs([("application/config/name", "a/..")]),
+                         ("Godot/app_userdata/a-", "godot/app_userdata/a-.."))
+        self.assertEqual(self.user_dirs([("application/config/name", "..")]),
+                         ("Godot/app_userdata/twodots", "godot/app_userdata/twodots"))
+        # Turned off, the folder name is not used.
+        self.assertEqual(self.user_dirs([name, ("application/config/use_custom_user_dir", False),
+                                         folder("Studio")]),
+                         ("Godot/app_userdata/Quest Game", "godot/app_userdata/Quest Game"))
+
+    def test_user_folder_overrides_for_each_system(self):
+        name = ("application/config/name", "Quest")
+        custom = ("application/config/use_custom_user_dir", True)
+        key = "application/config/custom_user_dir_name"
+        # Godot 4 takes the first override for a feature the runtime has.
+        settings = [name, custom, (key, "Base"), (key + ".mobile", "Phone"),
+                    (key + ".windows", "Win"), (key + ".pc", "Desktop"),
+                    (key + ".linuxbsd", "Penguin")]
+        self.assertEqual(self.user_dirs(settings), ("Win", "Desktop"))
+        # Godot 3 applies each as it loads them: the last one wins.
+        settings = [name, custom, (key, "Base"), (key + ".Windows", "Win"),
+                    (key + ".X11", "Penguin")]
+        self.assertEqual(self.user_dirs(settings, version=(3, 6, 3), fmt=1), ("Win", "Penguin"))
+        settings = [name, custom, (key, "Base"), (key + ".Windows", "Win"), (key + ".pc", "Desktop")]
+        self.assertEqual(self.user_dirs(settings, version=(3, 6, 3), fmt=1),
+                         ("Desktop", "Desktop"))
+        # The export's own feature tags count on both.
+        settings = [("_custom_features", "demo,steam"), name, custom, (key, "Full"),
+                    (key + ".demo", "Demo")]
+        self.assertEqual(self.user_dirs(settings), ("Demo", "Demo"))
+
+    def test_user_folder_left_out_when_unreadable(self):
+        self.assertEqual(self.user_dirs(b"not a project"), (None, None))
+        self.assertEqual(self.user_dirs(project_binary([("application/config/name", "Q")])[:20]),
+                         (None, None))
+        self.assertEqual(self.user_dirs([("application/config/name", "Line\nBreak")]),
+                         (None, None))
+        folder = self.game("no-project")
+        (folder / "Game.pck").write_bytes(godot_pack(files=[("res://main.tscn", 0, b"x")]))
+        self.assertNotIn("user_windows", self.fields(folder))
+        # An encrypted project.binary cannot be read; the pack is refused anyway.
+        folder = self.game("encrypted-project")
+        (folder / "Game.pck").write_bytes(godot_pack(files=[
+            ("res://project.binary", 1, project_binary([("application/config/name", "Q")]))]))
+        fields = self.fields(folder)
+        self.assertEqual(fields["unsupported"], "encrypted")
+        self.assertNotIn("user_windows", fields)
 
     def test_console_exe_is_never_the_game(self):
         folder = self.game("console")

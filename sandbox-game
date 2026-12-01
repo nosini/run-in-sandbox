@@ -15,6 +15,8 @@
 #     ~/game-sandboxes/NAME/  ->  home/   (writes to $HOME: configs, saves)
 #                                 overlay/ (rw/ and work/: the install's overlay)
 #                                 compat/ (--proton: the Wine prefix, under pfx/)
+#                                 prefix-userdata/ (--remove-prefix: what games
+#                                            left in the prefix, as on C:)
 #                                 mkxp.json (--mkxp: the runtime config, yours
 #                                            to edit -- only created if absent)
 #
@@ -473,9 +475,124 @@ no_symlink_below() {                  # $1 = base folder, $2 = relative path
 
 dir_has_content() { [ -n "$(find "$1" -mindepth 1 -print -quit 2>/dev/null)" ]; }
 
+# The game folder a sandbox was last started with or found at, as the
+# manager or the last launch recorded it; nothing when neither did.
+sandbox_game_dirs() {                 # $1 = capture folder -> folders, one per line
+    python3 -I - "$1/manager.json" "$1/source.json" <<'PY' 2>/dev/null || true
+import json, sys
+seen = []
+for path in sys.argv[1:]:
+    try:
+        with open(path, encoding="utf-8") as stream:
+            directory = json.load(stream).get("directory")
+    except (OSError, ValueError, AttributeError):
+        continue
+    if isinstance(directory, str) and directory.startswith("/") \
+            and "\n" not in directory and directory not in seen:
+        seen.append(directory)
+        print(directory)
+PY
+}
+
+# Everything a fresh Proton prefix lacks in drive_c -- below users/ and
+# ProgramData/, or beside them, but not in windows/, Program Files/ or what
+# Proton puts there itself on every launch (openxr/, vrclient/) -- is
+# something a game or the user put there: a fresh prefix has no files at all
+# in those places, only folders and Wine's own links. remove_prefix moves
+# what holds such files, whole, to prefix-userdata/ in the sandbox (or
+# prefix-userdata-2/ and so on when that is taken), laid out as C:\ is, and
+# says what it kept. Temporary files and caches don't count. Nothing follows a
+# link. $1 = capture folder; fails on any error, and then the prefix stays.
+keep_prefix_userdata() {
+    python3 -I - "$1" <<'PY'
+import os, stat, sys
+
+capture = sys.argv[1]
+drive = os.path.join(capture, "compat", "pfx", "drive_c")
+SYSTEM = {"windows", "program files", "program files (x86)", "openxr", "vrclient"}
+# Below users/<user>/: what Windows and Wine programs make and throw away.
+DISPOSABLE = (("appdata", "local", "temp"), ("temp",),
+              ("appdata", "local", "d3dscache"),
+              ("appdata", "local", "microsoft", "windows", "inetcache"))
+
+
+def disposable(parts):
+    rest = tuple(part.casefold() for part in parts[2:])
+    return parts[0].casefold() == "users" and any(
+        len(rest) > len(cache) and rest[:len(cache)] == cache for cache in DISPOSABLE)
+
+
+def label(parts):
+    """The folder to name for a kept file: users/<user>/AppData/Roaming/<X>,
+    users/<user>/Documents/<X>, ProgramData/<X>, or what is beside them."""
+    top = parts[0].casefold()
+    if top == "users":
+        depth = 5 if len(parts) > 2 and parts[2].casefold() == "appdata" else 4
+    else:
+        depth = 2 if top == "programdata" else 1
+    return "/".join(parts[:depth])
+
+
+def fail(error):
+    raise error
+
+
+def shown(text):
+    return "".join(char if char.isprintable() else "?" for char in text)
+
+
+found = {}
+try:
+    info = os.lstat(drive)
+except FileNotFoundError:
+    sys.exit(0)
+if not stat.S_ISDIR(info.st_mode):
+    sys.exit(0)
+try:
+    for top in sorted(os.listdir(drive)):
+        if top.casefold() in SYSTEM:
+            continue
+        path = os.path.join(drive, top)
+        info = os.lstat(path)
+        if stat.S_ISREG(info.st_mode):
+            found.setdefault(top, set()).add(top)
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        for folder, _, files in os.walk(path, onerror=fail):
+            base = os.path.relpath(folder, drive).split(os.sep)
+            for name in files:
+                if not stat.S_ISREG(os.lstat(os.path.join(folder, name)).st_mode):
+                    continue                  # links and the like
+                parts = base + [name]
+                if not disposable(parts):
+                    found.setdefault(top, set()).add(label(parts))
+    if not found:
+        sys.exit(0)
+    for number in range(1, 1000):
+        kept = "prefix-userdata" + ("" if number == 1 else f"-{number}")
+        try:
+            os.mkdir(os.path.join(capture, kept), 0o700)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise OSError("no free prefix-userdata folder name")
+    for top in sorted(found):
+        os.rename(os.path.join(drive, top), os.path.join(capture, kept, top))
+except OSError as error:
+    print(f"sandbox-game: {error}; the prefix was left alone", file=sys.stderr)
+    sys.exit(1)
+print(f"kept other files games left in the prefix, laid out as on C:, in {shown(os.path.join(capture, kept))}:")
+for name in sorted(set().union(*found.values()), key=str.casefold):
+    print(f"  {shown(name)}")
+PY
+}
+
 # The Windows prefix a game left behind when it stopped running under Proton.
-# Saves made there move to where the native game looks, then the rest goes.
-# $1 = NAME.
+# Saves made there move to where the native game looks, everything else a
+# game or the user left in it is kept (keep_prefix_userdata), then the rest
+# goes. $1 = NAME.
 remove_prefix() {
     stopped_sandbox "$1" || return 1
     local d="$SANDBOXES/$1"
@@ -484,21 +601,33 @@ remove_prefix() {
         echo "$1 has no Windows prefix" >&2
         return 1
     fi
-    confirm "Remove $1's Windows prefix ($(du -sh "$d/compat" 2>/dev/null | cut -f1 || true))?" || {
+    confirm "Remove $1's Windows prefix ($(du -sh "$d/compat" 2>/dev/null | cut -f1 || true))? Godot and Ren'Py saves move to where the game now looks; other files games left in it are kept in $d/prefix-userdata." || {
         echo "left alone"; return 1; }
     reclaim "$d" || return 1
     local paths=( "$d/compat" "$d/steam" "$d/registry-backup" "$d/tray-hidden" "$d/proton" )
     unlock_dirs "${paths[@]}"
     local roaming="$d/compat/pfx/drive_c/users/steamuser/AppData/Roaming"
-    local src dest rel label i conflicts=()
-    local -a sources=( "$roaming/Godot" "$roaming/RenPy" )
-    local -a destinations=( "$d/home/.local/share/godot" "$d/home/.renpy" )
-    local -a labels=( "Godot saves to home/.local/share/godot" \
-                      "Ren'Py saves to home/.renpy" )
-    local -a moves=()
-    # Both destinations are looked at before either source is moved: a
-    # conflict in one must leave the other where it is too.
-    for i in 0 1; do
+    local src dest rel label i gamedir conflicts=()
+    local -a sources=() destinations=() labels=() moves=()
+    # A Godot game with a user folder of its own (use_custom_user_dir) keeps
+    # it right in AppData/Roaming and ~/.local/share, under names its pack
+    # gives. It goes first: that folder may be inside Roaming/Godot.
+    while IFS= read -r gamedir; do
+        if godot_info "$gamedir"; then
+            if godot_custom_user_dir "$R_GODOT_USER_WINDOWS" "$R_GODOT_USER_LINUX"; then
+                sources+=( "$roaming/$R_GODOT_USER_WINDOWS" )
+                destinations+=( "$d/home/.local/share/$R_GODOT_USER_LINUX" )
+                labels+=( "Godot saves from AppData/Roaming/$R_GODOT_USER_WINDOWS to home/.local/share/$R_GODOT_USER_LINUX" )
+            fi
+            break
+        fi
+    done < <(sandbox_game_dirs "$d")
+    sources+=( "$roaming/Godot" "$roaming/RenPy" )
+    destinations+=( "$d/home/.local/share/godot" "$d/home/.renpy" )
+    labels+=( "Godot saves to home/.local/share/godot" "Ren'Py saves to home/.renpy" )
+    # Every destination is looked at before any source is moved: a conflict
+    # in one must leave the others where they are too.
+    for i in "${!sources[@]}"; do
         src="${sources[i]}"; dest="${destinations[i]}"
         if ! real_dir_below "$src" "$d" || ! dir_has_content "$src"; then
             continue
@@ -538,6 +667,7 @@ remove_prefix() {
         fi
         echo "moved $label"
     done
+    keep_prefix_userdata "$d" || return 1
     rm -rf -- "${paths[@]}"
     echo "removed the Windows prefix of $1; a later Proton launch makes a new one"
 }
@@ -1180,7 +1310,8 @@ Managing sandboxes
                         named like a save, are kept
   --remove-prefix NAME  remove the Windows prefix a game that now runs
                         natively left behind; Godot and Ren'Py saves made
-                        under Proton are moved to where the game now looks
+                        under Proton are moved to where the game now looks,
+                        other files games left in it kept in prefix-userdata/
   --delete NAME         delete a sandbox: saves, settings, Wine prefix
   --print-name GAMEDIR  the sandbox name a folder gets
   --list-proton         the Proton installs found, newest first
@@ -1513,6 +1644,7 @@ fi
 # ---- Godot exported for Windows --------------------------------------------
 # The runtime is found first: the Wayland check below reads its version.
 GODOT_NAME=""; GODOT_PACK=""; GODOT_VERSION=""; GODOT_FILE=""
+GODOT_USER_WINDOWS=""; GODOT_USER_LINUX=""
 if [ -n "$GODOT_SPEC" ]; then
     if ! godot_windows_only "$GAMEDIR"; then
         if godot_info "$GAMEDIR"; then
@@ -1540,6 +1672,7 @@ if [ -n "$GODOT_SPEC" ]; then
     fi
     GODOT_NAME="$R_GODOT_NAME"; GODOT_PACK="$R_GODOT_PACK"
     GODOT_VERSION="$R_GODOT_VERSION"
+    GODOT_USER_WINDOWS="$R_GODOT_USER_WINDOWS"; GODOT_USER_LINUX="$R_GODOT_USER_LINUX"
     godot_runtime_spec=""; godot_explicit=0
     if [ -n "${GODOT_RUNTIME:-}" ]; then
         godot_runtime_spec="$GODOT_RUNTIME"; godot_explicit=1
@@ -2634,15 +2767,24 @@ if [ -n "$GODOT_SPEC" ]; then
         GODOT_ARGS+=( --ro-bind "$GAMEDIR/$GODOT_PACK" "/game/$GODOT_NAME.pck" )
     fi
     # A Windows run under Proton kept the game's user data in the prefix's
-    # AppData\Roaming\Godot; Linux uses ~/.local/share/godot. Bind one at the
-    # other, but only when the prefix's folder is real all the way down: a
-    # symlink there could point anywhere on the host.
+    # AppData\Roaming\Godot, Linux keeps it in ~/.local/share/godot -- or both
+    # in a folder named by the project (application/config/use_custom_user_dir)
+    # right in those, as the pack says. Bind each one at the other, but only
+    # when the prefix's folder is real all the way down: a symlink there could
+    # point anywhere on the host.
     # The capture's own path is resolved first, so a home folder reached
     # through a symlink (/home -> /var/home) still compares equal.
-    godot_saves="$(realpath -- "$CAP" 2>/dev/null || true)/compat/pfx/drive_c/users/steamuser/AppData/Roaming/Godot"
-    if [ -d "$godot_saves" ] && [ "$(realpath -- "$godot_saves" 2>/dev/null || true)" = "$godot_saves" ]; then
-        GODOT_ARGS+=( --bind "$godot_saves" "$HOME/.local/share/godot" )
+    godot_roaming="$(realpath -- "$CAP" 2>/dev/null || true)/compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+    godot_user=( Godot godot )
+    if godot_custom_user_dir "$GODOT_USER_WINDOWS" "$GODOT_USER_LINUX"; then
+        godot_user+=( "$GODOT_USER_WINDOWS" "$GODOT_USER_LINUX" )
     fi
+    for ((godot_i = 0; godot_i < ${#godot_user[@]}; godot_i += 2)); do
+        godot_saves="$godot_roaming/${godot_user[godot_i]}"
+        if [ -d "$godot_saves" ] && [ "$(realpath -- "$godot_saves" 2>/dev/null || true)" = "$godot_saves" ]; then
+            GODOT_ARGS+=( --bind "$godot_saves" "$HOME/.local/share/${godot_user[godot_i + 1]}" )
+        fi
+    done
     GODOT_CMD=( "/game/$GODOT_NAME.x86_64" )
     case "$GODOT_VERSION" in
         3.*) ;;                       # no --display-driver before 4.x

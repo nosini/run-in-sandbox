@@ -134,6 +134,20 @@ def desktop_exec_argument(text):
     return desktop_string('"' + text + '"')
 
 
+def prefix_removal_report(output):
+    """What sandbox-game --remove-prefix said it moved and kept: (lines to
+    show, the folder it kept files in or None)."""
+    lines, kept = [], None
+    for line in output.splitlines():
+        if not line.strip() or line.startswith("removed the Windows prefix"):
+            continue
+        match = re.fullmatch(r"kept .* in (/.+):", line)
+        if match:
+            kept = match.group(1)
+        lines.append(line if line.startswith(" ") else line[:1].upper() + line[1:])
+    return lines, kept
+
+
 class Library:
     SHORTCUTS = ("menu", "desktop")
 
@@ -1232,6 +1246,18 @@ PY
             # An unavailable game or failed detection must not block shortcuts.
             pass
         return False
+
+    def kept_prefix_data(self, name):
+        """The folders where removing the Windows prefix kept files it did not
+        know (prefix-userdata, prefix-userdata-2, ...), in that order."""
+        try:
+            found = [path for path in self.capture(name).iterdir()
+                     if re.fullmatch(r"prefix-userdata(-[0-9]+)?", path.name)
+                     and not path.is_symlink() and path.is_dir()]
+        except (OSError, ValueError):
+            return []
+        return sorted(found, key=lambda path: int(path.name.rpartition("-")[2])
+                      if path.name[-1].isdigit() else 1)
 
     def prefix_obsolete(self, entry, runtime=None):
         """Whether a Windows prefix is left from when this game ran under

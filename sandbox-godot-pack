@@ -9,8 +9,11 @@ needs only the pack and the matching engine version.
     sandbox-godot-pack GAMEDIR
 
 writes key=value lines for the top level of GAMEDIR: name, exe, pack, version,
-format, and unsupported=REASON when the export cannot run natively. Exits 0
-when it is a Godot Windows export, 3 when it is not, 1 on errors.
+format, and unsupported=REASON when the export cannot run natively. When the
+pack's project settings say where the game keeps user://, user_windows= names
+that folder below %APPDATA% and user_linux= below ~/.local/share, as the
+engine of the pack's version works them out on each system. Exits 0 when it
+is a Godot Windows export, 3 when it is not, 1 on errors.
 
 The files are a game's own, untrusted: nothing follows a symbolic link, only
 regular files are opened, and every read stays inside the file. A pack's
@@ -26,6 +29,7 @@ MAGIC = b"GDPC"
 NOT_GODOT = 3
 MAX_ENTRIES = 1_000_000
 MAX_PATH = 4096
+MAX_SETTINGS = 1 << 24                 # project.binary is a few kilobytes
 # DLLs every Godot Windows export may carry from its graphics stack.
 ALLOWED_DLLS = {"libegl.dll", "libglesv2.dll", "d3d12core.dll",
                 "d3d12sdklayers.dll", "dxil.dll"}
@@ -138,9 +142,10 @@ def choose_pack(directory, files):
 
 
 def scan_directory(fd, size, offset, fmt):
-    """What the pack's directory says: (encrypted, dotnet, libraries), the
-    last being (offset, size, file flags) of each .gdnlib (3.x) and
-    .gdextension (4.x) file, the ones that name native libraries."""
+    """What the pack's directory says: (encrypted, dotnet, libraries,
+    project), LIBRARIES being (offset, size, file flags) of each .gdnlib
+    (3.x) and .gdextension (4.x) file, the ones that name native libraries,
+    and PROJECT the same for project.binary, or None."""
     if offset < 0 or offset + 4 > size:
         raise Corrupt("truncated pack directory")
     count = u32(fd, offset)
@@ -151,6 +156,7 @@ def scan_directory(fd, size, offset, fmt):
     tail = 8 + 8 + 16 + (4 if fmt in (2, 3, 4) else 0)
     encrypted = dotnet = False
     libraries = []
+    project = None
     for _ in range(count):
         path_len = u32(fd, offset)
         offset += 4
@@ -177,7 +183,141 @@ def scan_directory(fd, size, offset, fmt):
             libraries.append((file_ofs, file_size, file_flags))
         if path.endswith(".cs"):
             dotnet = True
-    return encrypted, dotnet, libraries
+        if path == "project.binary":
+            project = (file_ofs, file_size, file_flags)
+    return encrypted, dotnet, libraries, project
+
+
+# project.binary: "ECFG", a u32 count, then per setting a u32 length and the
+# UTF-8 key, a u32 length and the value as Godot encodes a Variant: a u32
+# type (the low 16 bits) and its data. Godot 3 and 4 share the two types
+# needed here: 1 = bool (a u32), 4 = String (a u32 length, then UTF-8).
+USER_SETTINGS = ("application/config/name", "application/config/use_custom_user_dir",
+                 "application/config/custom_user_dir_name", "_custom_features")
+
+
+def variant(raw):
+    """A bool or String setting's value; None for any other type."""
+    if len(raw) < 8:
+        return None
+    kind = struct.unpack_from("<I", raw)[0] & 0xFFFF
+    value = struct.unpack_from("<I", raw, 4)[0]
+    if kind == 1:
+        return bool(value)
+    if kind == 4 and 8 + value <= len(raw):
+        return raw[8:8 + value].decode("utf-8", "replace")
+    return None
+
+
+def project_settings(data):
+    """[(key, value)] in file order for the settings that place user://,
+    their feature overrides (KEY.TAG) included; None when unreadable."""
+    if data[:4] != b"ECFG" or len(data) < 8:
+        return None
+    count = struct.unpack_from("<I", data, 4)[0]
+    offset, settings = 8, []
+    for _ in range(count):
+        if offset + 4 > len(data):
+            return None
+        length = struct.unpack_from("<I", data, offset)[0]
+        key = data[offset + 4:offset + 4 + length].decode("utf-8", "replace")
+        offset += 4 + length
+        if offset + 4 > len(data):
+            return None
+        length = struct.unpack_from("<I", data, offset)[0]
+        raw = data[offset + 4:offset + 4 + length]
+        offset += 4 + length
+        if offset > len(data):
+            return None
+        if key.split(".", 1)[0] in USER_SETTINGS:
+            settings.append((key, variant(raw)))
+    return settings
+
+
+# Feature tags the official release runtime has on each system; the ones
+# both share only decide which override comes first. A Godot 3 runtime calls
+# itself Windows or X11, a Godot 4 one windows or linuxbsd (and linux).
+SHARED_FEATURES = {"pc", "64", "x86_64", "release", "template", "template_release",
+                   "standalone", "s3tc", "bptc"}
+SYSTEM_FEATURES = {"windows": {"windows", "Windows"},
+                   "linux": {"linux", "linuxbsd", "X11", "Linux"}}
+
+
+def setting(settings, name, features, major):
+    """NAME as the engine reads it with FEATURES: an override NAME.TAG for
+    a tag it has wins over NAME itself -- the first such in Godot 4, the
+    last in Godot 3, which applies each one as it loads."""
+    value, overridden = None, False
+    for key, current in settings:
+        if key == name:
+            if not overridden:
+                value = current
+        elif key.split(".", 1)[0] == name:
+            tags = {tag.strip() for tag in key.split(".")[1:]}
+            if tags & features and (major == 3 or not overridden):
+                value, overridden = current, True
+    return value
+
+
+def strip_edges(text):
+    """Godot's String.strip_edges: every character up to space, both ends."""
+    return text.strip("".join(map(chr, range(33))))
+
+
+def safe_dir_name(name, allow_paths, version):
+    """OS::get_safe_dir_name of that engine version."""
+    invalid = [":", "*", "?", '"', "<", ">", "|"]
+    if version[0] == 3:
+        name = strip_edges(name.replace("\\", "/"))
+        invalid.append(".." if allow_paths else "/")
+    elif allow_paths:
+        name = strip_edges(name.replace("\\", "/"))
+        invalid.append("..")
+    else:
+        name = strip_edges(name)
+        invalid += ["/", "\\"]
+        name = {".": "dot", "..": "twodots"}.get(name, name)
+    for text in invalid:
+        name = name.replace(text, "-")
+    # Since 4.3 trailing periods go too, as Windows would drop them.
+    if version >= (4, 3):
+        name = name.rstrip(".")
+    return name
+
+
+def user_dir(settings, version, system):
+    """Where user:// is below the data folder (%APPDATA%, ~/.local/share) of
+    SYSTEM, "windows" or "linux", as OS::get_user_data_dir works it out; None
+    when it cannot be said."""
+    custom = setting(settings, "_custom_features", set(), version[0])
+    features = SHARED_FEATURES | SYSTEM_FEATURES[system]
+    if isinstance(custom, str):
+        features |= {tag.strip() for tag in custom.split(",") if tag.strip()}
+
+    def get(name):
+        return setting(settings, name, features, version[0])
+
+    godot = "Godot" if system == "windows" else "godot"
+    name = get("application/config/name")
+    name = safe_dir_name(name if isinstance(name, str) else "", False, version)
+    if not name:
+        path = f"{godot}/app_userdata/[unnamed project]"
+    elif get("application/config/use_custom_user_dir") is True:
+        custom_dir = get("application/config/custom_user_dir_name")
+        custom_dir = safe_dir_name(custom_dir if isinstance(custom_dir, str) else "",
+                                   True, version)
+        path = custom_dir or name
+    else:
+        path = f"{godot}/app_userdata/{name}"
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    if system == "windows":
+        # Windows, and Wine, drop trailing periods and spaces from a name a
+        # folder is made with.
+        parts = [part.rstrip(". ") for part in parts]
+    if not parts or any(part in ("", "..") for part in parts) \
+            or any(ord(char) < 32 or char == "\x7f" for char in path):
+        return None
+    return "/".join(parts)
 
 
 def windows_libraries(text):
@@ -231,8 +371,25 @@ def extension_shipped(fd, size, base, libraries, directory):
     return bool(wanted & shipped_files(directory))
 
 
+def read_user_dirs(fd, size, base, project, version):
+    """{"windows": path, "linux": path} for user:// from the pack's
+    project.binary at PROJECT (offset, size, flags), or {}."""
+    if project is None:
+        return {}
+    file_ofs, file_size, file_flags = project
+    start = base + file_ofs
+    if file_flags & 1 or file_size > MAX_SETTINGS or start < 0 or start + file_size > size:
+        return {}
+    settings = project_settings(read_at(fd, start, file_size))
+    if settings is None:
+        return {}
+    found = {system: user_dir(settings, version, system) for system in ("windows", "linux")}
+    return found if all(found.values()) else {}
+
+
 def inspect_pack(fd, size, start, directory_path):
-    """(version, format, unsupported reason) from the pack at START."""
+    """(version, format, unsupported reason, user dirs) from the pack at
+    START; the user dirs as read_user_dirs has them."""
     header = os.pread(fd, 20, start)
     if len(header) != 20 or header[:4] != MAGIC:
         raise HeaderError("truncated pack header")
@@ -258,23 +415,27 @@ def inspect_pack(fd, size, start, directory_path):
             directory = start + u64(fd, start + 32)
             base = start + u64(fd, start + 24)
         else:
-            return version, fmt, "format"
+            return version, fmt, "format", {}
         if flags & 1:
             # The directory itself is encrypted, so it cannot be read.
-            return version, fmt, "encrypted"
+            return version, fmt, "encrypted", {}
         if flags & 4:
-            return version, fmt, "format"     # a sparse bundle
-        encrypted, dotnet, libraries = scan_directory(fd, size, directory, fmt)
+            return version, fmt, "format", {}     # a sparse bundle
+        encrypted, dotnet, libraries, project = scan_directory(fd, size, directory, fmt)
         extension = bool(libraries) and extension_shipped(fd, size, base, libraries, directory_path)
     except Corrupt:
-        return version, fmt, "format"
+        return version, fmt, "format", {}
+    try:
+        users = read_user_dirs(fd, size, base, project, (major, minor, patch))
+    except Corrupt:
+        users = {}
     if encrypted:
-        return version, fmt, "encrypted"
+        return version, fmt, "encrypted", users
     if extension:
-        return version, fmt, "extension"
+        return version, fmt, "extension", users
     if dotnet:
-        return version, fmt, "dotnet"
-    return version, fmt, ""
+        return version, fmt, "dotnet", users
+    return version, fmt, "", users
 
 
 def main(arguments):
@@ -291,7 +452,7 @@ def main(arguments):
     try:
         fd, size = open_file(os.path.join(directory, pack))
         try:
-            version, fmt, unsupported = inspect_pack(fd, size, start, directory)
+            version, fmt, unsupported, users = inspect_pack(fd, size, start, directory)
         finally:
             os.close(fd)
     except HeaderError as error:
@@ -316,6 +477,9 @@ def main(arguments):
     print(f"format={fmt}")
     if unsupported:
         print(f"unsupported={unsupported}")
+    if users:
+        print(f"user_windows={users['windows']}")
+        print(f"user_linux={users['linux']}")
     return 0
 
 

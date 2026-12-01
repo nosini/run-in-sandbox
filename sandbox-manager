@@ -669,6 +669,11 @@ def main():
             files = self.section(self.overview, "Files")
             self.action(files, "Sandbox folder", str(self.library.capture(entry["name"])), "Open sandbox folder",
                         lambda *_: self.open_path(self.library.capture(entry["name"])))
+            for kept in self.library.kept_prefix_data(entry["name"]):
+                self.action(files, "Kept from the Windows prefix",
+                            f"{kept}\nFiles a removed Windows prefix held that were not known saves, "
+                            "laid out as on drive C:.", "Open folder",
+                            lambda *_, kept=kept: self.open_path(kept))
             self.locate_button = self.action(
                 files, "Game folder", "Open the installed game or locate an external game folder.",
                 "Locate game", lambda *_: self.locate(entry))
@@ -703,7 +708,8 @@ def main():
                 self.action(self.maintenance, "Remove Windows prefix",
                             "This game no longer runs under Proton. Remove the Windows prefix it left "
                             "behind; Godot and Ren'Py saves made under Proton are moved to where the game "
-                            "now looks. Running it under Proton again makes a new prefix.",
+                            "now looks, and other files games left in it are kept in the sandbox folder. "
+                            "Running it under Proton again makes a new prefix.",
                             "Remove Windows prefix",
                             lambda *_: self.confirm_operation(entry, "remove-prefix"),
                             "destructive-action")
@@ -1258,8 +1264,9 @@ def main():
             elif operation == "remove-prefix":
                 heading = "Remove Windows prefix?"
                 body = ("Remove the Windows prefix this game left behind? Godot and Ren'Py saves "
-                        "made under Proton are moved to where the game now looks. Running it under "
-                        "Proton again makes a new prefix.")
+                        "made under Proton are moved to where the game now looks. Other files games "
+                        "left in its user folders are kept in the sandbox folder, in prefix-userdata. "
+                        "Running it under Proton again makes a new prefix.")
                 accept = "Remove"
             else:
                 heading = "Reset install changes?"
@@ -1288,12 +1295,30 @@ def main():
                         toast = "Sandbox stopped"
                     elif operation == "remove-prefix":
                         toast = "Windows prefix removed"
+                        lines, kept = core.prefix_removal_report(value or "")
+                        if kept:
+                            self.report_kept_files(lines, Path(kept))
+                            toast = None
                     else:
                         toast = "Install changes reset"
-                    self.toast(toast)
+                    if toast:
+                        self.toast(toast)
                     self.reload()
                 self.update_state()
             self.work(lambda: self.library.operate(name, operation), done)
+
+        def report_kept_files(self, lines, kept):
+            dialog = Adw.AlertDialog(
+                heading="Windows prefix removed",
+                body="Some files in the prefix were not known saves of this game, so they were kept "
+                     "rather than deleted. If the game's saves are among them, move them to where "
+                     "the game now keeps its saves.\n\n" + "\n".join(lines))
+            dialog.add_response("close", "Close")
+            dialog.add_response("open", "Open folder")
+            dialog.set_default_response("open")
+            dialog.set_close_response("close")
+            dialog.connect("response", lambda _, response: self.open_path(kept) if response == "open" else None)
+            dialog.present(self.window)
 
         def check_system(self):
             def check():

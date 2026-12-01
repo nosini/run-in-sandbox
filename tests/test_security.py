@@ -31,15 +31,42 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def godot_pack(version="4.2.2", files=()):
-    """A Godot 4.x pack (format 2); FILES are (path, file flags) pairs."""
+    """A Godot 4.x pack (format 2, offsets from the pack's start as 4.4
+    writes them); FILES are (path, file flags[, contents]) tuples."""
     major, minor, patch = (int(part) for part in version.split("."))
-    entries = b"".join(
-        struct.pack("<I", len(path.encode())) + path.encode()
-        + struct.pack("<QQ16s", 0, 0, b"\0" * 16) + struct.pack("<I", flags)
-        for path, flags in files)
+    files = [(path, flags, rest[0] if rest else b"") for path, flags, *rest in files]
+    head = 20 + 12 + 64
+    data_start = head + 4 + sum(4 + len(path.encode()) + 36 for path, _, _ in files)
+    entries, data = b"", b""
+    for path, flags, contents in files:
+        entries += (struct.pack("<I", len(path.encode())) + path.encode()
+                    + struct.pack("<QQ16s", len(data), len(contents), b"\0" * 16)
+                    + struct.pack("<I", flags))
+        data += contents
     return (struct.pack("<4sIIII", b"GDPC", 2, major, minor, patch)
-            + struct.pack("<IQ", 0, 0) + b"\0" * 64
-            + struct.pack("<I", len(files)) + entries)
+            + struct.pack("<IQ", 2, data_start) + b"\0" * 64
+            + struct.pack("<I", len(files)) + entries + data)
+
+
+def project_binary(settings):
+    """A Godot project.binary holding SETTINGS, (key, value) pairs of bools
+    and strings."""
+    data = b"ECFG" + struct.pack("<I", len(settings))
+    for key, value in settings:
+        if isinstance(value, bool):
+            raw = struct.pack("<II", 1, value)
+        else:
+            text = value.encode("utf-8")
+            raw = struct.pack("<II", 4, len(text)) + text + b"\0" * (-len(text) % 4)
+        data += struct.pack("<I", len(key)) + key.encode() + struct.pack("<I", len(raw)) + raw
+    return data
+
+
+def custom_user_dir(folder, name="Quest"):
+    """The settings of a Godot project with a user folder of its own."""
+    return [("application/config/name", name),
+            ("application/config/use_custom_user_dir", True),
+            ("application/config/custom_user_dir_name", folder)]
 
 
 def load_seccomp():
@@ -2579,18 +2606,22 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertFalse((self.game / "Game.sh").exists())
         self.assertFalse((self.game / "lib" / f"py3-linux-{machine}").exists())
 
-    def godot_windows_release(self, version="4.2.2", name="Game", pack="same"):
-        """A Godot Windows export: NAME.exe and its pack, or an embedded one."""
-        data = godot_pack(version)
-        exe = self.game / f"{name}.exe"
+    def godot_windows_release(self, version="4.2.2", name="Game", pack="same", settings=None,
+                              folder=None):
+        """A Godot Windows export: NAME.exe and its pack, or an embedded one,
+        with these project SETTINGS, in FOLDER (the game folder)."""
+        folder = folder or self.game
+        files = [] if settings is None else [("project.binary", 0, project_binary(settings))]
+        data = godot_pack(version, files)
+        exe = folder / f"{name}.exe"
         if pack == "embedded":
             exe.write_bytes(b"MZ" + data + struct.pack("<Q", len(data)) + b"GDPC")
         else:
             exe.write_bytes(b"MZ")
         if pack == "same":
-            (self.game / f"{name}.pck").write_bytes(data)
+            (folder / f"{name}.pck").write_bytes(data)
         elif pack == "upper":
-            (self.game / f"{name.upper()}.PCK").write_bytes(data)
+            (folder / f"{name.upper()}.PCK").write_bytes(data)
         return data
 
     def godot_runtime(self, version="4.2.2", folder=None):
@@ -2636,6 +2667,32 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertFalse([t for t in triples
                           if t[:2] == ["--ro-bind", str(self.game / "Game.pck")]])
         self.assertNotIn(pack_bind, triples)
+
+    def test_godot_saves_from_proton_are_bound_where_linux_looks(self):
+        # Proton runs kept user:// in the prefix's AppData/Roaming: below
+        # Godot/ by default, in the project's own folder with
+        # use_custom_user_dir. The native run sees each where Linux keeps it.
+        self.godot_windows_release("4.2.2", settings=custom_user_dir("Studio\\Quest."))
+        self.godot_runtime("4.2.2")
+        capture = Path(os.path.realpath(self.home / "game-sandboxes" / "game"))
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        for folder in ("Godot/app_userdata/Other", "Studio/Quest"):
+            (roaming / folder).mkdir(parents=True)
+        args = self.recorded_args("--godot", "--headless")
+        triples = [args[i:i + 3] for i in range(len(args))]
+        share = f"{self.home}/.local/share"
+        self.assertIn(["--bind", str(roaming / "Godot"), f"{share}/godot"], triples)
+        # 4.2 keeps the trailing period on Linux; Windows drops it.
+        self.assertIn(["--bind", str(roaming / "Studio/Quest"), f"{share}/Studio/Quest."], triples)
+        # A folder reached through a link is never bound: it could be anywhere.
+        outside = self.base / "outside-studio"
+        outside.mkdir()
+        shutil.rmtree(roaming / "Studio")
+        (roaming / "Studio").symlink_to(outside, target_is_directory=True)
+        (outside / "Quest").mkdir()
+        args = self.recorded_args("--godot", "--headless")
+        self.assertNotIn(str(outside / "Quest"), args)
+        self.assertNotIn(str(roaming / "Studio/Quest"), args)
 
     def test_godot_runtime_selection_and_version_checks(self):
         self.godot_windows_release("4.2.2")
@@ -4845,6 +4902,9 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         for kept in ("home/save", "overlay/rw/change", "mac-address", "lastrun.log",
                      "manager.json", "source.json", "icons/icon.png"):
             self.assertTrue((capture / kept).exists(), kept)
+        # Nothing else was in the prefix's user folders, so nothing is kept.
+        self.assertFalse((capture / "prefix-userdata").exists())
+        self.assertNotIn("kept", result.stdout)
         self.assertIn("moved Godot saves to home/.local/share/godot", result.stdout)
         self.assertIn("moved Ren'Py saves to home/.renpy", result.stdout)
         self.assertIn("removed the Windows prefix of native-game; a later Proton launch "
@@ -4939,6 +4999,109 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.assertEqual(result.returncode, 1)
         self.assertIn("no-prefix has no Windows prefix", result.stderr)
         self.assertTrue((capture / "home").is_dir())
+
+    def test_remove_prefix_moves_a_godot_user_folder_of_its_own(self):
+        # The game's pack says where it keeps user://: a folder of its own
+        # right in AppData/Roaming, not below Godot/. The manager's record of
+        # the game folder comes first; when that is gone, the last launch's.
+        game = self.base / "quest"
+        game.mkdir()
+        self.godot_windows_release("4.2.2", settings=custom_user_dir("Studio\\Quest."), folder=game)
+        capture = self.home / "game-sandboxes" / "custom-dir"
+        roaming = capture / "compat/pfx/drive_c/users/steamuser/AppData/Roaming"
+        (roaming / "Studio/Quest").mkdir(parents=True)
+        (roaming / "Studio/Quest/save.dat").write_text("custom save\n")
+        (roaming / "Godot/app_userdata/Quest").mkdir(parents=True)
+        (roaming / "Godot/app_userdata/Quest/settings.cfg").write_text("settings\n")
+        (capture / "manager.json").write_text(json.dumps({"directory": str(self.base / "gone")}))
+        (capture / "source.json").write_text(json.dumps({"directory": str(game)}))
+
+        result = self.cli("--remove-prefix", "custom-dir")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Where the native 4.2 runtime looks: Linux keeps the trailing period.
+        self.assertEqual((capture / "home/.local/share/Studio/Quest./save.dat").read_text(),
+                         "custom save\n")
+        self.assertEqual(
+            (capture / "home/.local/share/godot/app_userdata/Quest/settings.cfg").read_text(),
+            "settings\n")
+        self.assertIn("moved Godot saves from AppData/Roaming/Studio/Quest to "
+                      "home/.local/share/Studio/Quest.", result.stdout)
+        self.assertFalse((capture / "compat").exists())
+        # The empty Studio folder left behind holds nothing worth keeping.
+        self.assertFalse((capture / "prefix-userdata").exists())
+
+    def test_remove_prefix_keeps_user_data_it_does_not_know(self):
+        # No game folder recorded, so nothing says where this Godot game's
+        # own user folder is -- nor anyone else's. A fresh Proton prefix has
+        # no files in users/ or ProgramData/, so whatever is there now was
+        # put there, and is kept.
+        capture = self.home / "game-sandboxes" / "unknown-data"
+        drive = capture / "compat/pfx/drive_c"
+        user = drive / "users/steamuser"
+        keep = {
+            "users/steamuser/AppData/Roaming/Studio/Quest/save.dat": "users/steamuser/AppData/Roaming/Studio",
+            "users/steamuser/AppData/Local/Other/settings.ini": "users/steamuser/AppData/Local/Other",
+            "users/steamuser/AppData/LocalLow/Dev/Game/data": "users/steamuser/AppData/LocalLow/Dev",
+            "users/steamuser/Documents/My Games/Game/save": "users/steamuser/Documents/My Games",
+            "users/steamuser/Saved Games/Game/save": "users/steamuser/Saved Games/Game",
+            "users/steamuser/AppData/Local/Temporary Game/save": "users/steamuser/AppData/Local/Temporary Game",
+            "users/Public/Documents/shared": "users/Public/Documents/shared",
+            "ProgramData/Vendor/Game/save": "ProgramData/Vendor",
+            "saves/slot1": "saves",
+            "top.txt": "top.txt",
+        }
+        gone = ["users/steamuser/AppData/Local/Temp/tmp1", "users/steamuser/Temp/tmp2",
+                "users/steamuser/AppData/Local/D3DSCache/cache",
+                "users/steamuser/AppData/Local/Microsoft/Windows/INetCache/page",
+                "windows/system32/kernel32.dll", "Program Files/Common Files/file",
+                # Proton's own, written on every launch.
+                "openxr/wineopenxr64.json", "vrclient/bin/vrclient_x64.dll"]
+        for relative in [*keep, *gone]:
+            (drive / relative).parent.mkdir(parents=True, exist_ok=True)
+            (drive / relative).write_text(relative + "\n")
+        # Wine's own links, and an empty folder, are not data.
+        (user / "Application Data").symlink_to("AppData/Roaming")
+        (user / "Music").mkdir()
+
+        result = self.cli("--remove-prefix", "unknown-data")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((capture / "compat").exists())
+        kept = capture / "prefix-userdata"
+        for relative in keep:
+            self.assertEqual((kept / relative).read_text(), relative + "\n", relative)
+        for system in ("windows", "Program Files", "openxr", "vrclient"):
+            self.assertFalse((kept / system).exists(), system)
+        self.assertIn(f"kept other files games left in the prefix, laid out as on C:, in {kept}:",
+                      result.stdout)
+        listed = [line.strip() for line in result.stdout.splitlines() if line.startswith("  ")]
+        self.assertEqual(sorted(listed, key=str.casefold),
+                         sorted(set(keep.values()), key=str.casefold))
+        self.assertIn("removed the Windows prefix of unknown-data", result.stdout)
+
+        # A later prefix's leftovers never go into the earlier ones.
+        (user / "Documents").mkdir(parents=True)
+        (user / "Documents/again.txt").write_text("again\n")
+        result = self.cli("--remove-prefix", "unknown-data")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((capture / "prefix-userdata-2/users/steamuser/Documents/again.txt")
+                         .read_text(), "again\n")
+        self.assertEqual((kept / "top.txt").read_text(), "top.txt\n")
+
+    def test_remove_prefix_keeps_nothing_for_caches_and_links(self):
+        outside = self.base / "outside-documents"
+        outside.mkdir()
+        (outside / "host.txt").write_text("host file\n")
+        capture = self.home / "game-sandboxes" / "caches-only"
+        user = capture / "compat/pfx/drive_c/users/steamuser"
+        (user / "AppData/Local/Temp").mkdir(parents=True)
+        (user / "AppData/Local/Temp/tmp").write_text("temporary\n")
+        (user / "Documents").symlink_to(outside, target_is_directory=True)
+
+        result = self.cli("--remove-prefix", "caches-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((capture / "compat").exists())
+        self.assertFalse((capture / "prefix-userdata").exists())
+        self.assertEqual((outside / "host.txt").read_text(), "host file\n")
 
     def test_remove_prefix_refuses_a_running_sandbox(self):
         capture = self.home / "game-sandboxes" / "busy-prefix"

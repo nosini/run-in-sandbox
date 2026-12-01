@@ -697,11 +697,14 @@ godot_maybe() {                                # $1 = dir
 
 # The pack header and directory, through sandbox-godot-pack. R_GODOT_NAME,
 # R_GODOT_EXE, R_GODOT_PACK, R_GODOT_VERSION and R_GODOT_UNSUPPORTED are its
-# answers; returns 1 when this is not a Godot Windows export at all.
+# answers, and R_GODOT_USER_WINDOWS and R_GODOT_USER_LINUX where the game
+# keeps user:// below %APPDATA% and ~/.local/share when its pack says (empty
+# otherwise); returns 1 when this is not a Godot Windows export at all.
 # shellcheck disable=SC2034  # outputs, read by whoever sourced this
 godot_info() {                                 # $1 = dir
     R_GODOT_NAME=""; R_GODOT_EXE=""; R_GODOT_PACK=""
     R_GODOT_VERSION=""; R_GODOT_UNSUPPORTED=""
+    R_GODOT_USER_WINDOWS=""; R_GODOT_USER_LINUX=""
     godot_maybe "$1" || return 1
     [ -f "$SANDBOX_GODOT_PACK" ] || return 1
     local out key value
@@ -713,10 +716,19 @@ godot_info() {                                 # $1 = dir
             pack)        R_GODOT_PACK="$value" ;;
             version)     R_GODOT_VERSION="$value" ;;
             unsupported) R_GODOT_UNSUPPORTED="$value" ;;
+            user_windows) R_GODOT_USER_WINDOWS="$value" ;;
+            user_linux)  R_GODOT_USER_LINUX="$value" ;;
         esac
     done <<<"$out"
     [ -n "$R_GODOT_NAME" ] && [ -n "$R_GODOT_EXE" ] && [ -n "$R_GODOT_PACK" ] \
         && [ -n "$R_GODOT_VERSION" ]
+}
+
+# Whether a game keeps user:// in a folder of its own (the project's
+# application/config/use_custom_user_dir) rather than below Godot/app_userdata,
+# which whatever handles the whole Godot folder covers already.
+godot_custom_user_dir() {                      # $1 = below %APPDATA%, $2 = below ~/.local/share
+    [ -n "$1" ] && [ -n "$2" ] && { [ "${1%%/*}" != Godot ] || [ "${2%%/*}" != godot ]; }
 }
 
 # A Godot Windows export with nothing Linux to start instead: no .sh from
