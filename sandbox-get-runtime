@@ -260,6 +260,25 @@ def staging(parent):
     return Path(tempfile.mkdtemp(prefix=".sandbox-get-runtime-", dir=parent))
 
 
+def clear_away(path):
+    """Delete PATH, a folder this made or is removing, even where an archive
+    or its unpacker closed folders in it (0o500, 0o000): each is opened
+    before it is entered. Links are removed, never followed. Whether it is
+    gone."""
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            os.chmod(path, 0o700)
+            for folder, subfolders, _ in os.walk(path):
+                for sub in subfolders:
+                    inner = os.path.join(folder, sub)
+                    if not os.path.islink(inner):
+                        os.chmod(inner, 0o700)
+        shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+    return not os.path.lexists(path)
+
+
 # ---- Godot ------------------------------------------------------------------
 
 def godot_version(text):
@@ -328,7 +347,7 @@ def get_godot(text):
                           f"not {version}")
         folder.rename(target)
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
+        clear_away(stage)
     print(f"Installed the Godot {version} runtime in {target}")
 
 
@@ -376,32 +395,53 @@ def safe_members(archive, dest, tops):
     is checked against what is on disk by then, as tarfile's data filter
     does (which is applied too where this Python has it): only files,
     folders and links, nothing that lands or points outside DEST, not even
-    through a link unpacked before, and no setuid or group/other write bits."""
+    through a link unpacked before, and no setuid or group/other write bits.
+    Nothing may come twice or take the place of what is already there:
+    without the data filter (Python before 3.11.4), tarfile would replace a
+    link that the checks had looked through, and its last pass over the
+    folders would then change modes and times wherever the new one points."""
     root = os.path.realpath(dest)
+    seen = set()
     for member in archive:
-        name = member.name
-        while name.startswith("./"):
-            name = name[2:]
-        if name in ("", "."):
+        parts = [part for part in member.name.split("/") if part not in ("", ".")]
+        if not parts:
             continue
-        top = name.split("/", 1)[0]
-        tops.add(top)
+        name = "/".join(parts)
+        if os.path.isabs(member.name) or ".." in parts or len(name) > 2048:
+            raise Failure(f"entry outside the SDK folder: {member.name!r}")
+        if name in seen:
+            raise Failure(f"entry twice in the SDK archive: {member.name!r}")
+        seen.add(name)
+        tops.add(parts[0])
         if len(tops) > 1:
             raise Failure(f"the SDK archive has more than one top folder: {sorted(tops)}")
-        if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+        if not (member.isfile() or member.isdir() or member.issym() or member.islnk()) \
+                or member.issparse() or (len(parts) == 1 and not member.isdir()):
             raise Failure(f"unexpected kind of entry in the SDK archive: {member.name!r}")
-        target = os.path.realpath(os.path.join(root, name))
-        if os.path.isabs(name) or not inside(target, root):
+        # The folder it goes into, as it is on disk by now; the entry itself
+        # must not be there yet, unless both are folders.
+        parent = os.path.realpath(os.path.join(root, *parts[:-1]))
+        if not inside(parent, root):
             raise Failure(f"entry outside the SDK folder: {member.name!r}")
+        target = os.path.join(parent, parts[-1])
+        if os.path.lexists(target) and not (
+                member.isdir() and os.path.isdir(target) and not os.path.islink(target)):
+            raise Failure(f"entry in the place of another in the SDK archive: {member.name!r}")
+        top = os.path.join(root, parts[0])
         if member.issym():
-            link = os.path.realpath(os.path.join(os.path.dirname(target), member.linkname))
-            if os.path.isabs(member.linkname) or not inside(link, root):
+            link = os.path.realpath(os.path.join(parent, member.linkname))
+            if os.path.isabs(member.linkname) or not inside(link, top):
                 raise Failure(f"link out of the SDK folder: {member.name!r} -> {member.linkname!r}")
         if member.islnk():
-            link = os.path.realpath(os.path.join(root, member.linkname))
-            if os.path.isabs(member.linkname) or not inside(link, root):
+            linked = "/".join(part for part in member.linkname.split("/") if part not in ("", "."))
+            link = os.path.realpath(os.path.join(root, linked))
+            if os.path.isabs(member.linkname) or linked not in seen or not inside(link, top):
                 raise Failure(f"link out of the SDK folder: {member.name!r} -> {member.linkname!r}")
-        member.mode &= 0o755
+        member.name = name
+        if member.islnk():
+            member.linkname = linked
+        # Never a folder or file its owner cannot clear away again.
+        member.mode = (member.mode & 0o755) | (0o700 if member.isdir() else 0o600)
         yield member
 
 
@@ -451,6 +491,8 @@ def get_renpy(text):
         if not tops:
             raise Failure(f"{name} is empty")
         sdk = unpacked / tops.pop()
+        if sdk.is_symlink() or not sdk.is_dir():
+            raise Failure(f"{name} holds no SDK folder")
         archive_path.unlink()
 
         status_sdk, sdk_version = lib('is_renpy_sdk "$1" && renpy_version "$1"', str(sdk))
@@ -465,7 +507,7 @@ def get_renpy(text):
                           "remove it first")
         sdk.rename(target)
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
+        clear_away(stage)
     print(f"Installed the Ren'Py {sdk_version} SDK in {target}")
 
 
@@ -575,7 +617,8 @@ def remove(folder):
     try:
         os.rename(want, stage / "old")
     finally:
-        shutil.rmtree(stage, ignore_errors=True)
+        if not clear_away(stage):
+            raise Failure(f"{want} is out of use, but {stage} could not be deleted")
     print(f"Removed {want}")
 
 

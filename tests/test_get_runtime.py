@@ -262,6 +262,30 @@ class GetRuntimeTests(unittest.TestCase):
             ("link then through it", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
                 dict(name="renpy-8.3.7-sdk/up", kind=tarfile.SYMTYPE, link="../../../.."),
             ]), "link out of the SDK folder"),
+            # Without tarfile's data filter, a link replaced by a second
+            # one under the same name was checked from where the first led.
+            ("link replaced", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
+                dict(name="renpy-8.3.7-sdk/lib/leak", kind=tarfile.SYMTYPE,
+                     link="a/b/c/d/e/f/g/h/i/j"),
+                dict(name="renpy-8.3.7-sdk/lib/leak", kind=tarfile.SYMTYPE,
+                     link="../../../../../../../../outside"),
+            ]), "entry twice"),
+            ("folder through a link, link replaced", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
+                dict(name="renpy-8.3.7-sdk/deep", kind=tarfile.DIRTYPE, mode=0o755),
+                dict(name="renpy-8.3.7-sdk/via", kind=tarfile.SYMTYPE, link="deep"),
+                dict(name="renpy-8.3.7-sdk/via/sub", kind=tarfile.DIRTYPE, mode=0o700),
+                dict(name="renpy-8.3.7-sdk/./via", kind=tarfile.SYMTYPE, link="../../outside"),
+            ]), "entry twice"),
+            ("link above the SDK", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
+                dict(name="renpy-8.3.7-sdk/escape", kind=tarfile.SYMTYPE, link=".."),
+            ]), "link out of the SDK folder"),
+            ("top is a link", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
+                dict(name="renpy-8.3.7-sdk/x", kind=tarfile.SYMTYPE, link="."),
+                dict(name="renpy-8.3.7-sdk/x/renpy.sh", data=b"again"),
+            ]), "in the place of another"),
+            ("sparse", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
+                dict(name="renpy-8.3.7-sdk/hole", kind=tarfile.GNUTYPE_SPARSE),
+            ]), "unexpected kind of entry"),
             ("device", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1",
                                [dict(name="renpy-8.3.7-sdk/dev", kind=tarfile.CHRTYPE)]),
              "unexpected kind of entry"),
@@ -286,6 +310,28 @@ class GetRuntimeTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertEqual(list(self.data.iterdir()), [])
                 self.assertFalse(outside.exists())
+
+    def test_renpy_folders_the_archive_closes_are_still_removable(self):
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1", [
+            dict(name="renpy-8.3.7-sdk/closed", kind=tarfile.DIRTYPE, mode=0o500),
+            dict(name="renpy-8.3.7-sdk/closed/file", data=b"x", mode=0o400)]))
+        result = self.run_tool("renpy", "8.3.7")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sdk = self.data / "renpy-8.3.7-sdk"
+        self.assertEqual((sdk / "closed").stat().st_mode & 0o777, 0o755 & 0o500 | 0o700)
+        result = self.run_tool("--remove", str(sdk))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+        # One unpacked by hand may have closed folders of its own.
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        self.assertEqual(self.run_tool("renpy", "8.3.7").returncode, 0)
+        (sdk / "closed" / "deeper").mkdir(parents=True)
+        (sdk / "closed" / "deeper" / "file").write_text("x")
+        (sdk / "closed" / "deeper").chmod(0)
+        (sdk / "closed").chmod(0o500)
+        result = self.run_tool("--remove", str(sdk))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
 
     # ---- a game folder ------------------------------------------------------
 
