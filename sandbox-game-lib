@@ -446,21 +446,24 @@ is_evb_nwapp() {                               # $1 = .exe
     count="$(head -c 4096 -- "$1" 2>/dev/null | LC_ALL=C grep -acF .enigma1 || true)"
     [ "${count:-0}" != 0 ] || return 1
     # In fixed chunks: the .exe may be gigabytes with no line break in it,
-    # which grep would hold whole in memory.
+    # which grep would hold whole in memory. The section table says where
+    # .enigma1's data is; without one the search covers a bounded window and
+    # skips sparse holes, so a huge empty file costs no more than its data.
     python3 -I - "$1" <<'PY' 2>/dev/null
-import os, re, stat, sys
+import errno, os, re, stat, sys
 
 CHUNK = 1 << 20
 MAGIC = b"EVB\0"
+SCAN_CAP = 256 << 20
 NAMES = re.compile(rb"(?i)p\0a\0c\0k\0a\0g\0e\0\.\0j\0s\0o\0n\0\0\0"
                    rb"|i\0n\0d\0e\0x\0\.\0h\0t\0m\0l\0\0\0")
 
 
 def scan(fd, start, end, found):
-    """The first offset from START where FOUND finds something, or -1."""
+    """The first offset in [START, END) where FOUND finds something, or -1."""
     offset, tail = start, b""
-    while end is None or offset < end:
-        chunk = os.pread(fd, CHUNK if end is None else min(CHUNK, end - offset), offset)
+    while offset < end:
+        chunk = os.pread(fd, min(CHUNK, end - offset), offset)
         if not chunk:
             break
         data = tail + chunk
@@ -472,16 +475,84 @@ def scan(fd, start, end, found):
     return -1
 
 
+def section(fd, size):
+    """(offset, length) of .enigma1's raw data from the PE table, or None."""
+    head = os.pread(fd, 0x1000, 0)
+    if len(head) < 0x40 or head[:2] != b"MZ":
+        return None
+    table_at = int.from_bytes(head[0x3c:0x40], "little")
+    if table_at < 0x40 or table_at > size - 24:
+        return None
+    coff = os.pread(fd, 24, table_at)
+    if len(coff) < 24 or coff[:4] != b"PE\0\0":
+        return None
+    count = int.from_bytes(coff[6:8], "little")
+    optional = int.from_bytes(coff[20:22], "little")
+    if not 1 <= count <= 96:
+        return None
+    table = os.pread(fd, 40 * count, table_at + 24 + optional)
+    if len(table) != 40 * count:
+        return None
+    for index in range(count):
+        entry = table[40 * index:40 * (index + 1)]
+        if entry[:8].rstrip(b"\0") != b".enigma1":
+            continue
+        raw_size = int.from_bytes(entry[16:20], "little")
+        raw_at = int.from_bytes(entry[20:24], "little")
+        if raw_size and raw_at + raw_size <= size:
+            return raw_at, raw_size
+        return None
+    return None
+
+
+def find_magic(fd, start, end):
+    """MAGIC's first offset in [START, END), not reading sparse holes."""
+    offset, seek = start, True
+    while offset < end:
+        limit = end
+        if seek:
+            try:
+                offset = os.lseek(fd, offset, os.SEEK_DATA)
+                if offset >= end:
+                    return -1
+                limit = min(end, os.lseek(fd, offset, os.SEEK_HOLE))
+                if limit <= offset:
+                    seek, limit = False, end
+            except OSError as error:
+                if error.errno == errno.ENXIO:
+                    return -1
+                seek, limit = False, end
+        at = scan(fd, offset, limit, lambda data: data.find(MAGIC))
+        if at >= 0:
+            return at
+        offset = limit
+        if not seek:
+            return -1
+    return -1
+
+
 try:
     fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        sys.exit(1)
-    at = scan(fd, 0, None, lambda data: data.find(MAGIC))
-    # The table comes first in every version since 2018; older ones list
-    # each file's data after its entry, so look well past the start of it.
-    if at < 0 or scan(fd, at, at + (64 << 20),
-                      lambda data: m.start() if (m := NAMES.search(data)) else -1) < 0:
-        sys.exit(1)
+    try:
+        info = os.fstat(fd)
+        size = info.st_size
+        if not stat.S_ISREG(info.st_mode):
+            sys.exit(1)
+        found = section(fd, size)
+        at = -1
+        if found is not None:
+            raw_at, raw_size = found
+            at = find_magic(fd, raw_at, min(raw_at + raw_size, raw_at + SCAN_CAP, size))
+        if at < 0:
+            # sandbox-evb-unpack takes the first table anywhere in the file.
+            at = find_magic(fd, 0, min(size, SCAN_CAP))
+        # The table comes first in every version since 2018; older ones list
+        # each file's data after its entry, so look well past the start of it.
+        if at < 0 or scan(fd, at, min(at + (64 << 20), size),
+                          lambda data: m.start() if (m := NAMES.search(data)) else -1) < 0:
+            sys.exit(1)
+    finally:
+        os.close(fd)
 except OSError:
     sys.exit(1)
 PY
@@ -566,21 +637,87 @@ game_engine() {                                # $1 = selection, $2 = optional l
 # A game released for Windows only is run on the Linux runtime of the Ren'Py
 # SDK it was made with; SDK names that one (see renpy_sdk_for), else it is
 # looked for here.
+# The arch folder of lib/, resolved: it may be a link, but only to a folder in
+# the same game or SDK folder, never one elsewhere on the host.
+renpy_lib_inside() {                           # $1 = arch folder, $2 = game or SDK folder
+    local real top
+    real="$(realpath -e -- "$1" 2>/dev/null)" && [ -d "$real" ] || return 1
+    top="$(realpath -e -- "$2" 2>/dev/null)" || return 1
+    [[ "$real" == "$top/"* ]] || return 1
+    printf '%s\n' "$real"
+}
+
 renpy_without_wayland() {                      # $1 = game dir, $2 = optional SDK
     local dir sos lib sdk="${2:-}"
     dir="$(find_root "$1")"
-    [ -d "$dir/renpy" ] || return 1
-    if ! lib="$(renpy_linux_lib "$dir")"; then
+    [ -d "$dir/renpy" ] && [ ! -L "$dir/lib" ] || return 1
+    if lib="$(renpy_linux_lib "$dir")"; then
+        lib="$(renpy_lib_inside "$lib" "$dir")" || return 1
+    else
         [ -n "$sdk" ] || sdk="$(renpy_sdk_for "$1")"
-        [ -n "$sdk" ] && lib="$(renpy_linux_lib "$sdk")" || return 1
+        [ -n "$sdk" ] && [ ! -L "$sdk/lib" ] && [ -d "$sdk/lib" ] || return 1
+        lib="$(renpy_linux_lib "$sdk")" || return 1
+        lib="$(renpy_lib_inside "$lib" "$sdk")" || return 1
     fi
     # The shared objects only (librenpython.so, or a separate libSDL2): the
-    # rest need not be read on every launch.
-    # -H: the arch folder itself may be a symlink.
-    mapfile -t sos < <(find -H "$lib" -maxdepth 2 -type f -name '*.so*' 2>/dev/null || true)
+    # rest need not be read on every launch. The game names them, so a
+    # newline in one is no separator: the list is NUL-separated, and the
+    # read below treats each name as a file, never as an option.
+    mapfile -d '' -t sos < <(find "$lib" -maxdepth 2 -type f -name '*.so*' -print0 2>/dev/null || true)
     [ "${#sos[@]}" -gt 0 ] || return 1
-    grep -a -q -F "SDL X11 video driver" "${sos[@]}" 2>/dev/null \
-        && ! grep -a -q -F "SDL Wayland video driver" "${sos[@]}" 2>/dev/null
+    # Fixed chunks, a regular file opened without following a link, and a
+    # budget: a sparse .so of gigabytes cannot fill memory or stall launch.
+    python3 -I - "${sos[@]}" <<'PY'
+import os, stat, sys
+
+CHUNK = 1 << 20
+FILE_CAP = 64 << 20
+TOTAL_CAP = 64 << 20
+X11 = b"SDL X11 video driver"
+WAYLAND = b"SDL Wayland video driver"
+OVERLAP = max(len(X11), len(WAYLAND)) - 1
+
+
+def scan(path, budget):
+    """(X11 found, Wayland found, bytes read) in PATH, up to BUDGET bytes."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False, False, 0
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False, False, 0
+        x11 = wayland = False
+        offset = read = 0
+        tail = b""
+        while read < min(FILE_CAP, budget):
+            chunk = os.pread(fd, min(CHUNK, FILE_CAP - read, budget - read), offset)
+            if not chunk:
+                break
+            data = tail + chunk
+            x11 = x11 or X11 in data
+            wayland = wayland or WAYLAND in data
+            if wayland:
+                break
+            tail = data[-OVERLAP:]
+            offset += len(chunk)
+            read += len(chunk)
+        return x11, wayland, read
+    finally:
+        os.close(fd)
+
+
+x11 = wayland = False
+budget = TOTAL_CAP
+for path in sys.argv[1:]:
+    if wayland or budget <= 0:
+        break
+    found_x11, found_wayland, used = scan(path, budget)
+    x11 = x11 or found_x11
+    wayland = wayland or found_wayland
+    budget -= used
+sys.exit(0 if x11 and not wayland else 1)
+PY
 }
 
 # ---- Ren'Py released for Windows only ----------------------------------------
@@ -767,6 +904,9 @@ godot_info() {                                 # $1 = dir
     while IFS= read -r line; do
         [[ "$line" == *=* ]] || continue
         key="${line%%=*}"; value="${line#*=}"
+        # An empty or otherwise odd key is no answer to trust, and never an
+        # array subscript to evaluate.
+        [[ "$key" =~ ^[a-z_]+$ ]] || { godot_info_reset; return 1; }
         if [ -n "${got[$key]:-}" ]; then godot_info_reset; return 1; fi
         got[$key]=1
         case "$key" in
@@ -949,14 +1089,18 @@ godot_runtimes() {                             # -> one runtime per line
 
 # The runtime file of a template folder, or an executable runtime file itself.
 godot_runtime_file() {                         # $1 = folder or file -> path
-    local path="$1" name
+    local path="$1" dir name
     if [ -d "$path" ]; then
-        while IFS= read -r name; do
-            if [ -f "$path/$name" ] && [ -x "$path/$name" ]; then
-                realpath -- "$path/$name"
-                return 0
-            fi
-        done < <(godot_runtime_names)
+        # A folder may hold the runtime itself or a templates/ subfolder, as
+        # godot_runtime_entries looks at both.
+        for dir in "$path" "$path/templates"; do
+            while IFS= read -r name; do
+                if [ -f "$dir/$name" ] && [ -x "$dir/$name" ]; then
+                    realpath -- "$dir/$name"
+                    return 0
+                fi
+            done < <(godot_runtime_names)
+        done
         return 1
     fi
     [ -f "$path" ] && [ -x "$path" ] || return 1
@@ -969,10 +1113,13 @@ godot_runtime_file() {                         # $1 = folder or file -> path
 godot_runtime_version() {                      # $1 = folder or file -> X.Y.Z
     local path="$1" dir text line
     if [ -d "$path" ]; then
-        line="$(godot_template_entry "$path" || true)"
-        [ -n "$line" ] || return 1
-        printf '%s\n' "${line%%$'\t'*}"
-        return 0
+        for dir in "$path" "$path/templates"; do
+            line="$(godot_template_entry "$dir" || true)"
+            [ -n "$line" ] || continue
+            printf '%s\n' "${line%%$'\t'*}"
+            return 0
+        done
+        return 1
     fi
     line="$(godot_editor_entry "$path" || true)"
     if [ -n "$line" ]; then

@@ -9,10 +9,13 @@ import importlib.util
 import json
 import os
 import random
+import resource
 import shlex
+import signal
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -268,6 +271,16 @@ class UnpackTests(unittest.TestCase):
         self.assertFalse((self.dest / "index.html").is_symlink())
         self.assertFalse((outside / "target").exists())
 
+    def test_a_fifo_marker_does_not_block_unpacking(self):
+        os.mkfifo(self.dest / evb.MARKER)
+        exe = self.pack(folder("%DEFAULT FOLDER%", stored("index.html", b"x")))
+        result = subprocess.run(["python3", "-I", str(UNPACK), str(exe), str(self.dest)],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.dest / "index.html").read_bytes(), b"x")
+        self.assertFalse((self.dest / evb.MARKER).is_symlink())
+        self.assertEqual(json.loads((self.dest / evb.MARKER).read_text())["exe"], "Game.exe")
+
     def test_a_top_level_marker_folder_is_refused_without_leaving_a_temporary_file(self):
         exe = self.pack(folder("%DEFAULT FOLDER%",
                                folder(evb.MARKER, stored("inside.txt", b"x")),
@@ -346,6 +359,25 @@ class DetectionTests(unittest.TestCase):
         return subprocess.run(["bash", "-c", script, "lib", *args], capture_output=True, text=True,
                               env={**os.environ, "HOME": str(self.base)}, timeout=60)
 
+    def lib_capped(self, body, *args, limit=512 << 20, timeout=5):
+        """Run BODY as the library does, in a process capped and killed whole."""
+        script = f". {shlex.quote(str(ROOT / 'sandbox-game-lib'))}\n" + body
+
+        def cap():
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+        process = subprocess.Popen(
+            ["bash", "-c", script, "lib", *args], env={**os.environ, "HOME": str(self.base)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True, preexec_fn=cap)
+        try:
+            out, err = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            self.fail(f"is_evb_nwapp did not stop within {timeout}s")
+        return subprocess.CompletedProcess(process.args, process.returncode, out, err)
+
     def engine(self, selection):
         result = self.lib('set -o pipefail\nresolve_selection "$1"\ngame_engine "$1" auto\n'
                           'printf "%s\\n" "$R_ENGINE"\n', str(selection))
@@ -407,6 +439,23 @@ class DetectionTests(unittest.TestCase):
         link = game / "Link.exe"
         link.symlink_to(exe)
         self.assertEqual(self.lib('is_evb_nwapp "$1" || echo no', str(link)).stdout, "no\n")
+
+    def test_detection_does_not_scan_a_giant_sparse_exe(self):
+        # The section name is there from the start, but the file has no
+        # section table and no EVB table: scanning its logical length would
+        # take many seconds at 100% CPU.
+        game = self.base / "Sparse"
+        game.mkdir()
+        exe = game / "Game.exe"
+        with open(exe, "wb") as out:
+            out.write(b"MZ.enigma1\n")
+            out.truncate(16 << 30)
+        started = time.monotonic()
+        result = self.lib_capped('is_evb_nwapp "$1"; echo "rc=$?"', str(exe), timeout=4)
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.stdout, "rc=1\n", result.stderr)
+        self.assertNotIn("memory", result.stderr.lower())
+        self.assertLess(elapsed, 0.5)
 
 
 class LauncherTests(unittest.TestCase):

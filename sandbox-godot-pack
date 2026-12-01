@@ -332,7 +332,7 @@ def user_dir(settings, version, system):
         # folder is made with.
         parts = [part.rstrip(". ") for part in parts]
     if not parts or any(part in ("", "..") for part in parts) \
-            or any(ord(char) < 32 or char == "\x7f" for char in path):
+            or any(not char.isprintable() for char in path):
         return None
     return "/".join(parts)
 
@@ -366,7 +366,9 @@ def shipped_files(directory, depth=4, limit=50_000):
                     except OSError:
                         continue
         except OSError:
-            continue
+            # A folder that cannot be read leaves no answer to trust: the
+            # caller counts an unknown answer as a shipped extension.
+            return None
     return names
 
 

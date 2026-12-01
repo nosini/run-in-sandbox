@@ -579,7 +579,8 @@ def fail(error):
 # Below HKCU\Software, what Wine, Proton and Windows' own parts make.
 STOCK_VENDORS = {"wine", "microsoft", "valve", "classes", "policies", "khronos",
                  "clients", "odbc", "registeredapplications", "appdatalow", "wow6432node"}
-SECTION = re.compile(r"\[(.*)\](?: \d+)?$")
+SECTION = re.compile(r"\[(.*)\](?: -?\d+)?$")
+MAX_REGISTRY = 64 << 20
 
 
 def game_registry():
@@ -590,7 +591,10 @@ def game_registry():
             if not stat.S_ISREG(os.lstat(path).st_mode):
                 continue
             with open(path, "rb") as registry:
-                text = registry.read().decode("utf-8", "replace")
+                if os.fstat(registry.fileno()).st_size > MAX_REGISTRY:
+                    # Too large to parse safely: keep it whole, unread.
+                    return (path, None)
+                text = registry.read(MAX_REGISTRY + 1).decode("utf-8", "replace")
         except FileNotFoundError:
             continue
         if not text.startswith("WINE REGISTRY Version 2"):
@@ -605,10 +609,22 @@ def game_registry():
                 continue
             if len(parts) > 2 and parts[1].casefold() == "wow6432node":
                 parts = parts[1:]
-            if len(parts) > 1 and parts[1].casefold() not in STOCK_VENDORS:
+            if len(parts) > 1 and parts[1] and parts[1].casefold() not in STOCK_VENDORS:
                 vendors.add(parts[1])
         return (path, vendors) if vendors else None
     return None
+
+
+def kept_registry_name(found):
+    """A name for the kept user.reg that no drive_c entry moved beside it has."""
+    names = {name.casefold() for name in found}
+    for name in ("user.reg", "pfx-user.reg", "compat-user.reg"):
+        if name.casefold() not in names:
+            return name
+    number = 2
+    while f"pfx-user-{number}.reg".casefold() in names:
+        number += 1
+    return f"pfx-user-{number}.reg"
 
 
 def shown(text):
@@ -616,35 +632,42 @@ def shown(text):
 
 
 found = {}
+# A missing or linked drive_c has no files to walk, but the registry beside
+# it may still hold what a game wrote.
 try:
     info = os.lstat(drive)
 except FileNotFoundError:
-    sys.exit(0)
-if not stat.S_ISDIR(info.st_mode):
-    sys.exit(0)
+    info = None
+if info is not None and stat.S_ISDIR(info.st_mode):
+    try:
+        for top in sorted(os.listdir(drive)):
+            if top.casefold() in SYSTEM:
+                continue
+            path = os.path.join(drive, top)
+            info = os.lstat(path)
+            if stat.S_ISREG(info.st_mode):
+                found.setdefault(top, set()).add(top)
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            for folder, _, files in os.walk(path, onerror=fail):
+                base = os.path.relpath(folder, drive).split(os.sep)
+                for name in files:
+                    if not stat.S_ISREG(os.lstat(os.path.join(folder, name)).st_mode):
+                        continue                  # links and the like
+                    parts = base + [name]
+                    if not disposable(parts):
+                        found.setdefault(top, set()).add(label(parts))
+    except OSError as error:
+        print(f"sandbox-game: {error}; the prefix was left alone", file=sys.stderr)
+        sys.exit(1)
 kept, moved = None, False
 try:
-    for top in sorted(os.listdir(drive)):
-        if top.casefold() in SYSTEM:
-            continue
-        path = os.path.join(drive, top)
-        info = os.lstat(path)
-        if stat.S_ISREG(info.st_mode):
-            found.setdefault(top, set()).add(top)
-            continue
-        if not stat.S_ISDIR(info.st_mode):
-            continue
-        for folder, _, files in os.walk(path, onerror=fail):
-            base = os.path.relpath(folder, drive).split(os.sep)
-            for name in files:
-                if not stat.S_ISREG(os.lstat(os.path.join(folder, name)).st_mode):
-                    continue                  # links and the like
-                parts = base + [name]
-                if not disposable(parts):
-                    found.setdefault(top, set()).add(label(parts))
     registry = game_registry()
     if not found and not registry:
         sys.exit(0)
+    # Decided before the first move, so a drive_c user.reg is never overwritten.
+    kept_registry = kept_registry_name(found) if registry else None
     for number in range(1, 1000):
         name = "prefix-userdata" + ("" if number == 1 else f"-{number}")
         try:
@@ -659,7 +682,7 @@ try:
         os.rename(os.path.join(drive, top), os.path.join(capture, kept, top))
         moved = True
     if registry:
-        os.rename(registry[0], os.path.join(capture, kept, "user.reg"))
+        os.rename(registry[0], os.path.join(capture, kept, kept_registry))
 except OSError as error:
     # A failed first move leaves the new folder empty; remove it again.
     if kept is not None and not moved:
@@ -673,9 +696,12 @@ print(f"kept other files games left in the prefix, laid out as on C:, in {shown(
 for name in sorted(set().union(set(), *found.values()), key=str.casefold):
     print(f"  {shown(name)}")
 if registry:
-    keys = ", ".join("HKCU\\Software\\" + shown(vendor)
-                     for vendor in sorted(registry[1], key=str.casefold))
-    print(f"  user.reg, the registry with the games' settings ({keys})")
+    if registry[1] is None:
+        print(f"  {kept_registry}, the registry, kept whole because it is too large to read")
+    else:
+        keys = ", ".join("HKCU\\Software\\" + shown(vendor)
+                         for vendor in sorted(registry[1], key=str.casefold))
+        print(f"  {kept_registry}, the registry with the games' settings ({keys})")
 PY
 }
 
@@ -1857,11 +1883,11 @@ if [ -n "$GODOT_SPEC" ]; then
             echo "--godot needs an executable runtime file, or a template folder holding" >&2
             echo "one: $godot_runtime_spec" >&2; exit 1; }
         GODOT_FILE="$(realpath -- "$GODOT_FILE" 2>/dev/null || true)"
-        godot_runtime_version="$(godot_runtime_version "$godot_runtime_spec" || true)"
-        # A link's own folder need not hold version.txt; the resolved runtime's
-        # folder still says which version it is.
+        # The resolved file says which version it is; a link's name need not
+        # match what it leads to.
+        godot_runtime_version="$(godot_runtime_version "$GODOT_FILE" || true)"
         [ -n "$godot_runtime_version" ] || \
-            godot_runtime_version="$(godot_runtime_version "$GODOT_FILE" || true)"
+            godot_runtime_version="$(godot_runtime_version "$godot_runtime_spec" || true)"
         if [ -n "$godot_runtime_version" ]; then
             [ "$godot_runtime_version" = "$GODOT_VERSION" ] || {
                 echo "the Godot runtime at $godot_runtime_spec is Godot $godot_runtime_version," >&2

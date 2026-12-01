@@ -3046,6 +3046,33 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertIn(["--ro-bind", str(runtime), "/game/Game.x86_64"],
                       [args[i:i + 3] for i in range(len(args))])
 
+    def test_godot_runtime_version_comes_from_the_file_not_the_link_name(self):
+        # The link's name claims 4.4.1; the 4.2.2 template it leads to does not.
+        self.godot_windows_release("4.4.1")
+        _, runtime = self.godot_runtime("4.2.2")
+        linked = self.base / "Godot_v4.4.1-stable_linux.x86_64"
+        linked.symlink_to(runtime)
+        result = self.cli("--headless", "--godot=" + str(linked), self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("4.2.2", result.stderr)
+        self.assertIn("4.4.1", result.stderr)
+        self.assertIn("must match", result.stderr)
+
+    def test_godot_takes_a_runtime_from_a_folder_templates(self):
+        self.godot_windows_release("4.2.2")
+        root = self.base / "godot-custom"
+        templates = root / "templates"
+        templates.mkdir(parents=True)
+        (templates / "version.txt").write_text("4.2.2.stable\n")
+        name = "linux_release.arm64" if os.uname().machine in ("aarch64", "arm64") \
+            else "linux_release.x86_64"
+        runtime = templates / name
+        runtime.write_text("#!/bin/sh\n")
+        runtime.chmod(0o755)
+        args = self.recorded_args("--godot=" + str(root), "--headless")
+        self.assertIn(["--ro-bind", str(runtime), "/game/Game.x86_64"],
+                      [args[i:i + 3] for i in range(len(args))])
+
     def test_godot_display_flag_follows_the_mode_and_version(self):
         self.godot_windows_release("4.2.2")
         self.godot_runtime("4.2.2")
@@ -5748,6 +5775,94 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((capture / "prefix-userdata").exists())
         self.assertEqual(outside.read_text(), game)
+
+    def test_remove_prefix_keeps_the_registry_without_a_drive_c(self):
+        # A prefix whose drive_c is gone or a link still has its registry:
+        # the game's PlayerPrefs are there to keep, not delete.
+        game = ('WINE REGISTRY Version 2\n[Software\\\\ExampleStudio\\\\MyGame] -1\n'
+                '"unlocked"=dword:00000001\n')
+        for label, make in (("missing", None), ("link", "link")):
+            with self.subTest(label):
+                capture = self.home / "game-sandboxes" / f"no-drive-{label}"
+                (capture / "compat/pfx").mkdir(parents=True)
+                (capture / "compat/pfx/user.reg").write_text(game)
+                (capture / "home").mkdir()
+                outside = self.base / f"outside-drive-{label}"
+                outside.mkdir()
+                (outside / "host-file").write_text("host\n")
+                if make:
+                    (capture / "compat/pfx/drive_c").symlink_to(
+                        outside, target_is_directory=True)
+                result = self.cli("--remove-prefix", f"no-drive-{label}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((capture / "compat").exists())
+                self.assertEqual((capture / "prefix-userdata/user.reg").read_text(), game)
+                self.assertEqual((outside / "host-file").read_text(), "host\n")
+
+    def test_remove_prefix_gives_the_registry_a_name_of_its_own(self):
+        # drive_c/user.reg is the game's own file; the prefix's registry goes
+        # beside it under another name, whether that entry is a file or a dir.
+        game = ('WINE REGISTRY Version 2\n[Software\\\\ExampleStudio\\\\MyGame] 1\n'
+                '"unlocked"=dword:00000001\n')
+        for label, kind in (("file", "file"), ("folder", "dir")):
+            with self.subTest(label):
+                capture = self.home / "game-sandboxes" / f"collision-{label}"
+                drive = capture / "compat/pfx/drive_c"
+                drive.mkdir(parents=True)
+                if kind == "file":
+                    (drive / "user.reg").write_text("the game's own file\n")
+                else:
+                    (drive / "user.reg").mkdir()
+                    (drive / "user.reg/inside").write_text("inside\n")
+                (capture / "compat/pfx/user.reg").write_text(game)
+                result = self.cli("--remove-prefix", f"collision-{label}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                kept = capture / "prefix-userdata"
+                if kind == "file":
+                    self.assertEqual((kept / "user.reg").read_text(),
+                                     "the game's own file\n")
+                else:
+                    self.assertEqual((kept / "user.reg/inside").read_text(), "inside\n")
+                self.assertEqual((kept / "pfx-user.reg").read_text(), game)
+                self.assertIn("pfx-user.reg, the registry with the games' settings "
+                              "(HKCU\\Software\\ExampleStudio)", result.stdout)
+                self.assertFalse((capture / "compat").exists())
+
+    def test_remove_prefix_keeps_a_registry_with_negative_timestamps(self):
+        # Wine can write -1 for a key it has no time for; that is still a key.
+        registry = ('WINE REGISTRY Version 2\n[Software\\\\Old Studio\\\\Novel] -1\n'
+                    '"route"="b"\n')
+        capture = self.home / "game-sandboxes" / "negative-registry"
+        (capture / "compat/pfx").mkdir(parents=True)
+        (capture / "compat/pfx/user.reg").write_text(registry)
+        (capture / "home").mkdir()
+        result = self.cli("--remove-prefix", "negative-registry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((capture / "prefix-userdata/user.reg").read_text(), registry)
+        # An empty vendor names nothing to keep.
+        empty = self.home / "game-sandboxes" / "empty-vendor"
+        (empty / "compat/pfx").mkdir(parents=True)
+        (empty / "compat/pfx/user.reg").write_text(
+            "WINE REGISTRY Version 2\n[Software\\\\] 1700000000\n")
+        result = self.cli("--remove-prefix", "empty-vendor")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((empty / "prefix-userdata").exists())
+
+    def test_remove_prefix_keeps_a_registry_too_large_to_read(self):
+        # Past the parse cap it is kept whole rather than read or dropped.
+        capture = self.home / "game-sandboxes" / "large-registry"
+        (capture / "compat/pfx").mkdir(parents=True)
+        registry = capture / "compat/pfx/user.reg"
+        with open(registry, "wb") as out:
+            out.write(b"WINE REGISTRY Version 2\n[Software\\\\Microsoft\\\\Windows] 1\n")
+            out.truncate((64 << 20) + 1)
+        (capture / "home").mkdir()
+        result = self.cli("--remove-prefix", "large-registry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kept = capture / "prefix-userdata/user.reg"
+        self.assertEqual(kept.stat().st_size, (64 << 20) + 1)
+        self.assertIn("kept whole", result.stdout)
+        self.assertFalse((capture / "compat").exists())
 
     def test_remove_prefix_refuses_a_running_sandbox(self):
         capture = self.home / "game-sandboxes" / "busy-prefix"

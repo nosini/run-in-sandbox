@@ -35,6 +35,7 @@ NOT_EVB = 3
 FILE, FOLDER, MAIN = 2, 3, 0
 DEFAULT_FOLDER = "%DEFAULT FOLDER%"
 MARKER = ".evb-unpacked"
+MAX_MARKER = 1 << 16                 # bytes; the marker is a line of JSON
 # What follows a file's name: sizes, times and padding, laid out per version.
 TABLE_FILE = "<2sI4s8s8s8s15sI"
 LEGACY_FILE = "<2sI4s8s8s8s7sI4s"
@@ -474,9 +475,14 @@ def main(arguments):
             try:
                 marker = {"exe": os.path.basename(arguments[0]), **identity(info)}
                 try:
-                    with open(MARKER, encoding="utf-8", opener=lambda path, flags: os.open(
-                            path, flags | os.O_NOFOLLOW, dir_fd=dest)) as saved:
-                        if json.load(saved) == marker:
+                    # Only a small regular file, never a FIFO the game left
+                    # behind: opening one for reading would block.
+                    with os.fdopen(os.open(
+                            MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                            | os.O_CLOEXEC, dir_fd=dest), encoding="utf-8") as saved:
+                        info = os.fstat(saved.fileno())
+                        if stat.S_ISREG(info.st_mode) and info.st_size <= MAX_MARKER \
+                                and json.load(saved) == marker:
                             return 0
                 except (OSError, ValueError):
                     pass

@@ -8,13 +8,16 @@ import hashlib
 import json
 import os
 import re
+import resource
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -807,6 +810,13 @@ class GodotPackTests(ScriptTestCase):
                          (None, None))
         self.assertEqual(self.user_dirs([("application/config/name", "Line\nBreak")]),
                          (None, None))
+        # Every character Python calls unprintable, not just ASCII's: NEL,
+        # the line and paragraph separators, and DEL.
+        for control in ("\x85", "\u2028", "\u2029", "\x7f"):
+            with self.subTest(control=repr(control)):
+                self.assertEqual(
+                    self.user_dirs([("application/config/name", "Line" + control + "Break")]),
+                    (None, None))
         folder = self.game("no-project")
         (folder / "Game.pck").write_bytes(godot_pack(files=[("res://main.tscn", 0, b"x")]))
         self.assertNotIn("user_windows", self.fields(folder))
@@ -960,6 +970,13 @@ class GodotPackTests(ScriptTestCase):
             (crowded / f"f{index}").write_bytes(b"")
         self.assertIsNone(tool.shipped_files(str(crowded), limit=20))
         self.assertIsNotNone(tool.shipped_files(str(crowded), limit=40))
+        # A folder it cannot read is no partial answer to build on.
+        locked = self.base / "locked"
+        (locked / "sub").mkdir(parents=True)
+        (locked / "sub" / "hidden").write_bytes(b"")
+        (locked / "sub").chmod(0)
+        self.addCleanup((locked / "sub").chmod, 0o755)
+        self.assertIsNone(tool.shipped_files(str(locked)))
 
     def test_a_truncated_directory_is_a_format_problem(self):
         folder = self.game("truncated")
@@ -1668,6 +1685,23 @@ class SharedLibTests(ScriptTestCase):
         result = self.lib('printf "%s\\n" "$(find_godot_runtime 4.5.0)"', env=env)
         self.assertEqual(result.stdout.strip(), str(rc / four))
 
+    def test_godot_runtime_file_and_version_look_in_templates(self):
+        home = self.base / "home"
+        directory = home / "godot-custom" / "templates"
+        directory.mkdir(parents=True)
+        (directory / "version.txt").write_text("4.2.2.stable\n")
+        name = "linux_release.arm64" if os.uname().machine in ("aarch64", "arm64") \
+            else "linux_release.x86_64"
+        runtime = directory / name
+        runtime.write_text("#!/bin/sh\n")
+        runtime.chmod(0o755)
+        env = {**os.environ, "HOME": str(home), "PATH": SAFE_PATH}
+        result = self.lib('printf "file: %s\\nversion: %s\\n" '
+                          '"$(godot_runtime_file "$1")" "$(godot_runtime_version "$1")"',
+                          str(home / "godot-custom"), env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, f"file: {runtime}\nversion: 4.2.2\n")
+
     def test_godot_library_helpers_and_a_dash_named_folder(self):
         home = self.base / "home"
         share = home / ".local" / "share"
@@ -1757,6 +1791,8 @@ class SharedLibTests(ScriptTestCase):
             "user up": good + "user_windows=Godot\nuser_linux=..\n",
             "user deep": good + "user_windows=Godot\nuser_linux=a/../../b\n",
             "user absolute": good + "user_windows=/etc\nuser_linux=x\n",
+            "empty key": good + "=value\n",
+            "key characters": good + "user-linux=x\n",
         }
         env = {**os.environ, "HOME": str(self.base / "home"), "PATH": SAFE_PATH,
                "SANDBOX_GODOT_PACK": str(fake), "GODOT_RUNTIME": str(runtime)}
@@ -1771,6 +1807,7 @@ class SharedLibTests(ScriptTestCase):
                 self.assertIn("info=1 version= pack=\n", result.stdout)
                 self.assertIn("x11-only=1", result.stdout)
                 self.assertIn("release=*.0\n", result.stdout)
+                self.assertNotIn("bad array subscript", result.stderr)
                 self.assertFalse(proof.exists())
         fake.write_text(f"import sys\nsys.stdout.write({good!r} + 'user_windows=A b/C.\\nuser_linux=a=b/C.\\n')\n")
         result = self.lib('godot_info "$1"; echo "$?|$R_GODOT_PACK|$R_GODOT_USER_LINUX"',
@@ -1804,6 +1841,80 @@ class SharedLibTests(ScriptTestCase):
         (game / "renpy").rename(game / "real")
         (game / "renpy").symlink_to("real")
         self.assertEqual(self.lib('renpy_version "$1"; echo "rc=$?"', str(game)).stdout, "rc=1\n")
+
+    def lib_capped(self, body, *args, limit=512 << 20, timeout=5):
+        """Run BODY as the library does, in a process capped and killed whole."""
+        script = f". {shlex.quote(str(ROOT / 'sandbox-game-lib'))}\n" + body
+
+        def cap():
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+        process = subprocess.Popen(
+            ["bash", "-c", script, "lib", *args], env={**os.environ, "HOME": str(self.base)},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True, preexec_fn=cap)
+        try:
+            out, err = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            self.fail(f"the library did not stop within {timeout}s")
+        return subprocess.CompletedProcess(process.args, process.returncode, out, err)
+
+    def test_renpy_without_wayland_refuses_a_linked_library_folder(self):
+        arch = f"py3-linux-{os.uname().machine}"
+        outside = self.base / "outside"
+        (outside / arch).mkdir(parents=True)
+        (outside / arch / "librenpython.so").write_bytes(b"SDL X11 video driver")
+        game = self.base / "novel"
+        (game / "renpy").mkdir(parents=True)
+        (game / "game").mkdir()
+        (game / "lib").symlink_to(outside, target_is_directory=True)
+        self.assertEqual(
+            self.lib('renpy_without_wayland "$1" && echo yes || echo no', str(game)).stdout,
+            "no\n")
+        # The arch folder itself may be the link instead.
+        (game / "lib").unlink()
+        (game / "lib").mkdir()
+        (game / "lib" / arch).symlink_to(outside / arch, target_is_directory=True)
+        self.assertEqual(
+            self.lib('renpy_without_wayland "$1" && echo yes || echo no', str(game)).stdout,
+            "no\n")
+
+    def test_renpy_without_wayland_takes_a_newline_in_a_file_name_as_a_name(self):
+        # Split at newlines, "a\n-r\n.\nfoo.so" would become grep's -r and a
+        # "." operand, scanning the working folder for the Wayland name.
+        arch = self.base / "novel" / "lib" / f"py3-linux-{os.uname().machine}"
+        arch.mkdir(parents=True)
+        (self.base / "novel" / "renpy").mkdir()
+        (arch / "a\n-r\n.\nfoo.so").write_bytes(b"SDL X11 video driver")
+        cwd = self.base / "cwd"
+        cwd.mkdir()
+        (cwd / "secret").write_bytes(b"SDL Wayland video driver")
+        self.assertEqual(
+            self.lib('renpy_without_wayland "$1" && echo yes || echo no',
+                     str(self.base / "novel"), cwd=cwd).stdout,
+            "yes\n")
+
+    def test_renpy_without_wayland_reads_only_a_budget_from_a_sparse_object(self):
+        # The X11 name sits past the per-file cap: a bounded read cannot see
+        # it, and the 2 GiB sparse file costs neither memory nor a long wait.
+        arch = self.base / "novel" / "lib" / f"py3-linux-{os.uname().machine}"
+        arch.mkdir(parents=True)
+        (self.base / "novel" / "renpy").mkdir()
+        big = arch / "big.so"
+        with open(big, "wb") as out:
+            out.write(b"x")
+            out.seek(80 << 20)
+            out.write(b"\nSDL X11 video driver\n")
+            out.truncate(2 << 30)
+        started = time.monotonic()
+        result = self.lib_capped('renpy_without_wayland "$1" && echo yes || echo no',
+                                 str(self.base / "novel"), timeout=8)
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.stdout, "no\n", result.stderr)
+        self.assertNotIn("memory", result.stderr.lower())
+        self.assertLess(elapsed, 4)
 
     def test_uid_helper_is_resolved_when_the_lib_is_sourced_by_file_name(self):
         # ${BASH_SOURCE%/*} on a slashless name is the file itself; the helper
