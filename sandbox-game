@@ -1670,6 +1670,12 @@ if [ -n "$GODOT_SPEC" ]; then
         echo "Run it with --proton instead: $GAMEDIR" >&2
         exit 1
     fi
+    # Bound into the sandbox from the host's side, where bwrap would follow a
+    # link out of the game folder.
+    if [ -L "$GAMEDIR/$R_GODOT_PACK" ] || [ ! -f "$GAMEDIR/$R_GODOT_PACK" ]; then
+        echo "--godot: $GAMEDIR/$R_GODOT_PACK is not a regular file" >&2
+        exit 1
+    fi
     GODOT_NAME="$R_GODOT_NAME"; GODOT_PACK="$R_GODOT_PACK"
     GODOT_VERSION="$R_GODOT_VERSION"
     GODOT_USER_WINDOWS="$R_GODOT_USER_WINDOWS"; GODOT_USER_LINUX="$R_GODOT_USER_LINUX"

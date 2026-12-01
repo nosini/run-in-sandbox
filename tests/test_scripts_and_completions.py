@@ -949,6 +949,29 @@ class GodotPackTests(ScriptTestCase):
         self.assertEqual(result.stdout, "")
 
 
+    def test_file_names_cannot_add_lines_of_their_own(self):
+        # One key=value line per answer: a newline in a file name must not
+        # start another, whose value would then win.
+        folder = self.game("lines")
+        (folder / "Game.pck").write_bytes(godot_pack(files=[("res://project.binary", 0)]))
+        (folder / "a\nunsupported=\npack=..\nb.dll").write_bytes(b"MZ")
+        (folder / "Evil\npack=...exe").write_bytes(b"MZ")
+        (folder / "Evil\npack=...pck").write_bytes(godot_pack())
+        result = self.run_pack(folder)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), len({line.split("=", 1)[0] for line in lines}), lines)
+        fields = dict(line.split("=", 1) for line in lines)
+        self.assertEqual(fields["pack"], "Game.pck")
+        self.assertEqual(fields["unsupported"], "dll a?unsupported=?pack=..?b.dll")
+        # Such a pair alone is not taken for an export at all.
+        alone = self.base / "alone"
+        alone.mkdir()
+        (alone / "Evil\nx.exe").write_bytes(b"MZ")
+        (alone / "Evil\nx.pck").write_bytes(godot_pack())
+        self.assertEqual(self.run_pack(alone).returncode, 3)
+
+
 class CompletionTests(ScriptTestCase):
     def setUp(self):
         super().setUp()
@@ -1664,6 +1687,50 @@ class SharedLibTests(ScriptTestCase):
         self.assertNotIn("supported=yes", result.stdout)
         self.assertIn("windows=yes", result.stdout)
         self.assertIn("engine=proton", result.stdout)
+
+    def test_godot_info_takes_only_answers_that_look_right(self):
+        # What sandbox-godot-pack says comes from the game's own files: a
+        # second line for a key, a version that is not digits, or a name or
+        # user folder that leaves its place means no answer at all -- and
+        # nothing of it is ever evaluated.
+        game = self.base / "game"
+        game.mkdir()
+        (game / "Game.exe").write_bytes(b"MZ")
+        (game / "Game.pck").write_bytes(godot_pack())
+        proof = self.base / "PROOF"
+        runtime = self.write_exec(self.base / "runtime", "#!/bin/sh\n")
+        fake = self.base / "fake-pack"
+        good = "name=Game\nexe=Game.exe\npack=Game.pck\nversion=4.2.2\nformat=2\n"
+        cases = {
+            "duplicate": good + "pack=..\n",
+            "unsupported twice": good + "unsupported=dll x.dll\nunsupported=\n",
+            "version": good.replace("4.2.2", f"4+x[$(touch {proof})].2.1"),
+            "glob": good.replace("4.2.2", "*"),
+            "pack up": good.replace("pack=Game.pck", "pack=.."),
+            "pack elsewhere": good.replace("pack=Game.pck", "pack=leak"),
+            "name": good.replace("name=Game", "name=../Game"),
+            "user up": good + "user_windows=Godot\nuser_linux=..\n",
+            "user deep": good + "user_windows=Godot\nuser_linux=a/../../b\n",
+            "user absolute": good + "user_windows=/etc\nuser_linux=x\n",
+        }
+        env = {**os.environ, "HOME": str(self.base / "home"), "PATH": SAFE_PATH,
+               "SANDBOX_GODOT_PACK": str(fake), "GODOT_RUNTIME": str(runtime)}
+        body = ('godot_info "$1"; echo "info=$? version=$R_GODOT_VERSION pack=$R_GODOT_PACK"\n'
+                'godot_without_wayland "$1"; echo "x11-only=$?"\n'
+                'printf "release=%s\\n" "$(godot_release "*")"\n')
+        for label, output in cases.items():
+            with self.subTest(label):
+                fake.write_text(f"import sys\nsys.stdout.write({output!r})\n")
+                result = self.lib(body, str(game), cwd=self.base, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("info=1 version= pack=\n", result.stdout)
+                self.assertIn("x11-only=1", result.stdout)
+                self.assertIn("release=*.0\n", result.stdout)
+                self.assertFalse(proof.exists())
+        fake.write_text(f"import sys\nsys.stdout.write({good!r} + 'user_windows=A b/C.\\nuser_linux=a=b/C.\\n')\n")
+        result = self.lib('godot_info "$1"; echo "$?|$R_GODOT_PACK|$R_GODOT_USER_LINUX"',
+                          str(game), env=env)
+        self.assertEqual(result.stdout, "0|Game.pck|a=b/C.\n", result.stderr)
 
     def test_uid_helper_is_resolved_when_the_lib_is_sourced_by_file_name(self):
         # ${BASH_SOURCE%/*} on a slashless name is the file itself; the helper

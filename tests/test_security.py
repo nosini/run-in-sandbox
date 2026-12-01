@@ -2806,6 +2806,24 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertFalse([t for t in (args[i:i + 3] for i in range(len(args)))
                           if t[:2] == ["--bind", target]])
 
+    def test_godot_file_names_cannot_name_a_pack_outside_the_game(self):
+        # A file name with newlines in it once added its own lines to what
+        # sandbox-godot-pack said: pack=leak, a link out of the game folder,
+        # bound into the sandbox from the host's side.
+        self.godot_windows_release("4.4.1", pack="embedded")
+        self.godot_runtime("4.4.1")
+        self.recorded_args("--godot", "--headless")     # bwrap now records
+        outside = self.base / "host-secrets"
+        outside.mkdir()
+        (self.game / "leak").symlink_to(outside, target_is_directory=True)
+        (self.game / "a\nunsupported=\npack=leak\nb.dll").write_bytes(b"MZ")
+        result = self.cli("--headless", "--godot", self.game, "/bin/true", check=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("--proton", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn(str(outside), result.stdout)
+        self.assertNotIn(str(self.game / "leak"), result.stdout)
+
     def test_godot_refusals(self):
         self.godot_windows_release("4.2.2")
         (self.game / "extra.dll").write_bytes(b"MZ")

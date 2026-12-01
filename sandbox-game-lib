@@ -644,8 +644,12 @@ find_renpy_sdk() {                             # $1 = version -> SDK folder
     [ -n "$release" ] || return 1
     printf '%s\n' "$release"
 }
-# shellcheck disable=SC2086  # split on the dots
-renpy_release() { local IFS=.; set -- $1; printf '%s.%s.%s\n' "$1" "${2:-0}" "${3:-0}"; }
+
+renpy_release() {
+    local major minor patch
+    IFS=. read -r major minor patch _ <<<"$1"
+    printf '%s.%s.%s\n' "$major" "${minor:-0}" "${patch:-0}"
+}
 
 # A Ren'Py game released for Windows only that can run natively: its SDK is
 # unpacked. Without one it stays a Windows game, under Proton.
@@ -702,14 +706,21 @@ godot_maybe() {                                # $1 = dir
 # otherwise); returns 1 when this is not a Godot Windows export at all.
 # shellcheck disable=SC2034  # outputs, read by whoever sourced this
 godot_info() {                                 # $1 = dir
-    R_GODOT_NAME=""; R_GODOT_EXE=""; R_GODOT_PACK=""
-    R_GODOT_VERSION=""; R_GODOT_UNSUPPORTED=""
-    R_GODOT_USER_WINDOWS=""; R_GODOT_USER_LINUX=""
+    godot_info_reset
     godot_maybe "$1" || return 1
     [ -f "$SANDBOX_GODOT_PACK" ] || return 1
-    local out key value
+    local out line key value
+    local -A got=()
     out="$(python3 -I "$SANDBOX_GODOT_PACK" "$(find_root "$1")" 2>/dev/null)" || return 1
-    while IFS='=' read -r key value; do
+    # The values come from the game's own file names and pack. The helper
+    # keeps them to one line each; a key seen twice, or a value that does
+    # not look as it must, means this is no export to trust, and with it
+    # none of the answers.
+    while IFS= read -r line; do
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"; value="${line#*=}"
+        if [ -n "${got[$key]:-}" ]; then godot_info_reset; return 1; fi
+        got[$key]=1
         case "$key" in
             name)        R_GODOT_NAME="$value" ;;
             exe)         R_GODOT_EXE="$value" ;;
@@ -720,8 +731,45 @@ godot_info() {                                 # $1 = dir
             user_linux)  R_GODOT_USER_LINUX="$value" ;;
         esac
     done <<<"$out"
-    [ -n "$R_GODOT_NAME" ] && [ -n "$R_GODOT_EXE" ] && [ -n "$R_GODOT_PACK" ] \
-        && [ -n "$R_GODOT_VERSION" ]
+    if [[ "$R_GODOT_VERSION" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] \
+       && godot_file_name "$R_GODOT_NAME" && godot_file_name "$R_GODOT_EXE" \
+       && [ "${R_GODOT_EXE,,}" = "${R_GODOT_NAME,,}.exe" ] \
+       && [ "${R_GODOT_EXE:0:${#R_GODOT_NAME}}" = "$R_GODOT_NAME" ] \
+       && { [ "$R_GODOT_PACK" = "$R_GODOT_EXE" ] \
+            || { godot_file_name "$R_GODOT_PACK" \
+                 && [ "${R_GODOT_PACK,,}" = "${R_GODOT_NAME,,}.pck" ]; }; } \
+       && [[ "$R_GODOT_UNSUPPORTED" != *[[:cntrl:]]* ]] \
+       && { [ -z "$R_GODOT_USER_WINDOWS$R_GODOT_USER_LINUX" ] \
+            || { godot_user_path "$R_GODOT_USER_WINDOWS" \
+                 && godot_user_path "$R_GODOT_USER_LINUX"; }; }; then
+        return 0
+    fi
+    godot_info_reset
+    return 1
+}
+
+godot_info_reset() {
+    R_GODOT_NAME=""; R_GODOT_EXE=""; R_GODOT_PACK=""
+    R_GODOT_VERSION=""; R_GODOT_UNSUPPORTED=""
+    R_GODOT_USER_WINDOWS=""; R_GODOT_USER_LINUX=""
+}
+
+# A file name at the top of the game folder: one name, no control character.
+godot_file_name() {                            # $1 = name
+    [ -n "$1" ] && [ "$1" != . ] && [ "$1" != .. ] \
+        && [[ "$1" != */* && "$1" != *[[:cntrl:]]* ]]
+}
+
+# A user folder below %APPDATA% or ~/.local/share: relative, with no empty,
+# . or .. component and no control character.
+godot_user_path() {                            # $1 = path
+    local part
+    local -a parts
+    [ -n "$1" ] && [[ "$1" != /* && "$1" != */ && "$1" != *[[:cntrl:]]* ]] || return 1
+    IFS=/ read -r -a parts <<<"$1"
+    for part in "${parts[@]}"; do
+        case "$part" in ""|.|..) return 1 ;; esac
+    done
 }
 
 # Whether a game keeps user:// in a folder of its own (the project's
@@ -925,18 +973,18 @@ godot_native() {                               # $1 = game dir
 godot_without_wayland() {                      # $1 = game dir
     godot_native "$1" || return 1
     local major minor
-    local IFS=.
-    read -r major minor _ <<<"$R_GODOT_VERSION"
-    (( 10#${major:-0} < 4 || (10#${major:-0} == 4 && 10#${minor:-0} < 3) ))
+    # Only digits reach the arithmetic: anything else in there would be run.
+    [[ "$R_GODOT_VERSION" =~ ^([0-9]{1,4})\.([0-9]{1,4})\. ]] || return 1
+    major="${BASH_REMATCH[1]}"; minor="${BASH_REMATCH[2]}"
+    (( 10#$major < 4 || (10#$major == 4 && 10#$minor < 3) ))
 }
 
 # The download's release name: 4.3 for 4.3.0, 4.4.1 otherwise.
-# shellcheck disable=SC2086  # split on the dots
 godot_release() {
-    local IFS=.
-    set -- $1
-    if [ "${3:-0}" = 0 ]; then printf '%s.%s\n' "$1" "${2:-0}"
-    else printf '%s.%s.%s\n' "$1" "${2:-0}" "$3"; fi
+    local major minor patch
+    IFS=. read -r major minor patch _ <<<"$1"
+    if [ "${patch:-0}" = 0 ]; then printf '%s.%s\n' "$major" "${minor:-0}"
+    else printf '%s.%s.%s\n' "$major" "${minor:-0}" "$patch"; fi
 }
 
 # The sandbox-game options the saved preferences stand for. The launcher and

@@ -9,7 +9,9 @@ needs only the pack and the matching engine version.
     sandbox-godot-pack GAMEDIR
 
 writes key=value lines for the top level of GAMEDIR: name, exe, pack, version,
-format, and unsupported=REASON when the export cannot run natively. When the
+format, and unsupported=REASON when the export cannot run natively. A value
+never holds a control character: a file whose name has one is not taken as
+the .exe or .pck, and any other name a value shows has them replaced. When the
 pack's project settings say where the game keeps user://, user_windows= names
 that folder below %APPDATA% and user_linux= below ~/.local/share, as the
 engine of the pack's version works them out on each system. Exits 0 when it
@@ -72,6 +74,18 @@ def open_file(path):
         raise
 
 
+def plain(name):
+    """Whether a file name can stand in a key=value line, and in a path built
+    from it: no control character (a newline would start a line of its own)
+    and nothing that is no name of its own."""
+    return name not in ("", ".", "..") and "/" not in name \
+        and not any(ord(char) < 32 or ord(char) == 127 for char in name)
+
+
+def printable(text):
+    return "".join(char if char.isprintable() else "?" for char in text)
+
+
 def top_level(directory):
     """Regular files and real folders at the top of DIRECTORY, sorted."""
     files, folders = [], []
@@ -115,9 +129,9 @@ def embedded_start(fd, size):
 
 def choose_pack(directory, files):
     """(exe, pack, pack start) for the first launchable pair, or None."""
-    pcks = [name for name in files if name.casefold().endswith(".pck")]
+    pcks = [name for name in files if name.casefold().endswith(".pck") and plain(name)]
     exes = [name for name in files
-            if name.casefold().endswith(".exe")
+            if name.casefold().endswith(".exe") and plain(name) and plain(name[:-4])
             and not name.casefold().endswith(".console.exe")]
     for exe in exes:
         stem = exe[:-4].casefold()
@@ -469,7 +483,7 @@ def main(arguments):
                         if file.casefold().endswith(".dll")
                         and file.casefold() not in ALLOWED_DLLS), None)
             if dll is not None:
-                unsupported = f"dll {dll}"
+                unsupported = f"dll {printable(dll)}"
     print(f"name={name}")
     print(f"exe={exe}")
     print(f"pack={pack}")
