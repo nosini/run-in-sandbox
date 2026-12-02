@@ -603,7 +603,9 @@ module["serve"].__globals__["main"]()
 GAME = r"""
 import ctypes, os, sys, time
 ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0)
-open(os.path.join(sys.argv[1], "game.pid"), "w").write(str(os.getpid()))
+pidfile = os.path.join(sys.argv[1], "game.pid")
+open(pidfile + ".new", "w").write(str(os.getpid()))
+os.rename(pidfile + ".new", pidfile)
 while not os.path.exists(os.path.join(sys.argv[1], "game-exit")):
     time.sleep(0.01)
 """
@@ -824,6 +826,30 @@ def read_until_closed(fd, timeout=5):
     return out
 
 
+def waiting_input(tty):
+    """What is typed at terminal TTY and not read yet."""
+    fd = os.open(tty, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    try:
+        return os.read(fd, 64)
+    except BlockingIOError:
+        return b""
+    finally:
+        os.close(fd)
+
+
+def gone(pid, timeout=5):
+    """Whether process PID has ended, or become a zombie, within TIMEOUT."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if "Z" in Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1][:3]:
+                return True
+        except FileNotFoundError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 class ClientRelayTests(RunningStarter):
     """sandbox-attach's client never hands a terminal of the user's in."""
 
@@ -837,9 +863,8 @@ class ClientRelayTests(RunningStarter):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         try:
-            client = self.client(LANDLOCK.WINDOWS_SOCKET, TTY_CHECK[:2] + [
-                TTY_CHECK[2] + '; test "$(readlink /proc/$$/fd/1)" = "$(readlink /proc/$$/fd/2)" '
-                '&& echo same'], stdin=subprocess.PIPE, stdout=slave, stderr=slave)
+            client = self.client(LANDLOCK.WINDOWS_SOCKET, TTY_CHECK,
+                                 stdin=subprocess.PIPE, stdout=slave, stderr=slave)
         finally:
             os.close(slave)
         client.communicate(b"piped\n", timeout=15)
@@ -875,11 +900,7 @@ class ClientRelayTests(RunningStarter):
         self.assertEqual(client.returncode, 3)
         self.assertEqual(out, b"0 pipe\n1 pipe\n2 pipe\ngot \n")
         self.assertEqual(err, b"err\n")
-        left = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
-        try:
-            self.assertEqual(os.read(left, 64), b"typed\n")
-        finally:
-            os.close(left)
+        self.assertEqual(waiting_input(name), b"typed\n")
 
     def test_a_program_that_never_reads_its_terminal_input_still_ends(self):
         master, slave = pty.openpty()
@@ -909,13 +930,51 @@ class ClientRelayTests(RunningStarter):
         self.assertEqual(client.wait(timeout=15), 0)
         self.assertLess(time.monotonic() - started, 3)
         wait_for(pidfile)
-        writer = Path("/proc", pidfile.read_text().strip())
-        for _ in range(100):
-            if not writer.exists() or "Z" in (writer / "stat").read_text().split(")")[-1][:3]:
-                break
-            time.sleep(0.05)
-        else:
+        if not gone(int(pidfile.read_text())):
             self.fail("the writer left running outlived sandbox-attach's relay")
+
+    def test_terminals_of_their_own_on_stdout_and_stderr_go_in_as_two_pipes(self):
+        out_master, out_slave = pty.openpty()
+        self.addCleanup(os.close, out_master)
+        err_master, err_slave = pty.openpty()
+        self.addCleanup(os.close, err_master)
+        try:
+            client = self.client("socket", ["/bin/sh", "-c", 'echo out; echo err >&2; '
+                                            'test "$(readlink /proc/$$/fd/1)" != '
+                                            '"$(readlink /proc/$$/fd/2)" && echo apart'],
+                                 stdin=subprocess.DEVNULL, stdout=out_slave, stderr=err_slave)
+        finally:
+            os.close(out_slave)
+            os.close(err_slave)
+        self.assertEqual(client.wait(timeout=15), 0)
+        self.assertEqual(read_until_closed(out_master).replace(b"\r\n", b"\n"), b"out\napart\n")
+        self.assertEqual(read_until_closed(err_master).replace(b"\r\n", b"\n"), b"err\n")
+
+    def test_what_is_typed_after_a_terminal_program_ends_is_left_to_the_shell(self):
+        # At a terminal, once the program has ended, sandbox-attach reads only
+        # what is left of its output -- no longer than DRAIN, even with
+        # something it left still writing, past the hangup -- and what is
+        # typed meanwhile is the shell's, not the sandbox's.
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        name = os.ttyname(slave)
+        pidfile = self.base / "program.pid"
+        try:
+            client = self.client("socket", [
+                "/bin/sh", "-c", '(trap "" HUP; while echo spam; do sleep 0.05; done) & '
+                f'echo $$ > "{pidfile}.new"; mv "{pidfile}.new" "{pidfile}"; exec sleep 0.5'],
+                stdin=slave, stdout=slave, stderr=slave)
+        finally:
+            os.close(slave)
+        self.addCleanup(lambda: client.poll() is None and client.kill())
+        started = time.monotonic()
+        wait_for(pidfile)
+        self.assertTrue(gone(int(pidfile.read_text())))
+        time.sleep(0.3)                 # for the client to hear it ended; DRAIN is 1 s
+        os.write(master, b"typed\n")
+        self.assertEqual(client.wait(timeout=15), 0)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(waiting_input(name), b"typed\n")
 
     def test_a_closed_stderr_is_neither_the_connection_nor_a_pipe(self):
         # Closed, stderr's number would be the first the connection or a pipe

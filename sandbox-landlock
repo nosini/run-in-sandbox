@@ -247,7 +247,7 @@ def start_game(cmd, listener, restrict):
     os._exit(status)
 
 
-def start_windows_starter(cmd, listener, outer, restrict):
+def start_windows_starter(cmd, listener, outer, ruleset, restrict):
     """The starter for Windows programs (see --attach at the top): forked
     into a domain of its own, below this process's, it starts the game in
     one below that and serves LISTENER. Returns its PID; it exits as the
@@ -259,7 +259,9 @@ def start_windows_starter(cmd, listener, outer, restrict):
     try:
         outer.close()
         restrict()
-        serve(listener, start_game(cmd, listener, restrict))
+        game = start_game(cmd, listener, restrict)
+        os.close(ruleset)
+        serve(listener, game)
     except SystemExit as e:
         status = e.code if isinstance(e.code, int) else 1
     except BaseException as e:
@@ -1196,7 +1198,7 @@ def main():
         fail("setting dumpable")
     # The same rules once more for the starter for Windows programs, and once
     # more for the game: a domain below this one, and one below that.
-    starter = start_windows_starter(cmd, windows, listener, restrict)
+    starter = start_windows_starter(cmd, windows, listener, ruleset, restrict)
     os.close(ruleset)
     windows.close()
     serve(listener, starter)

@@ -1594,24 +1594,29 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         # game's prefix and wineserver hand it, is a domain below.)
         name = "starter-" + self.base.name
         self.launch_named(name, "/bin/sh", "-c", "echo ready; exec sleep 30")
+        # Both starters: the one native programs come from, and the one for
+        # Windows programs it forked.
         result = self.attach(name, "--exec", "--", "python3", "-c", (
             "import ctypes, os\n"
             "me = str(os.getpid())\n"
-            "starter = next(p for p in os.listdir('/proc') if p.isdigit() and p != me and\n"
-            "               open(f'/proc/{p}/cmdline', 'rb').read().startswith(\n"
-            "                   b'python3\\0-I\\0/run/sandbox-landlock\\0'))\n"
-            "for what in ('environ', 'fd'):\n"
-            "    try:\n"
-            "        (os.listdir if what == 'fd' else lambda p: open(p, 'rb').read())(\n"
-            "            f'/proc/{starter}/{what}')\n"
-            "        print(what, 'reached')\n"
-            "    except OSError:\n"
-            "        print(what, 'refused')\n"
+            "starters = [p for p in os.listdir('/proc') if p.isdigit() and p != me and\n"
+            "            open(f'/proc/{p}/cmdline', 'rb').read().startswith(\n"
+            "                b'python3\\0-I\\0/run/sandbox-landlock\\0')]\n"
+            "print(len(starters), 'starters')\n"
             "libc = ctypes.CDLL(None, use_errno=True)\n"
-            "print('ptrace', 'refused' if libc.ptrace(16, int(starter), 0, 0) < 0 else 'reached')\n"))
+            "for starter in starters:\n"
+            "    for what in ('environ', 'fd'):\n"
+            "        try:\n"
+            "            (os.listdir if what == 'fd' else lambda p: open(p, 'rb').read())(\n"
+            "                f'/proc/{starter}/{what}')\n"
+            "            print(what, 'reached')\n"
+            "        except OSError:\n"
+            "            print(what, 'refused')\n"
+            "    print('ptrace', 'refused' if libc.ptrace(16, int(starter), 0, 0) < 0\n"
+            "          else 'reached')\n"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(),
-                         ["environ refused", "fd refused", "ptrace refused"])
+                         ["2 starters"] + ["environ refused", "fd refused", "ptrace refused"] * 2)
 
     def test_a_wineserver_environment_cannot_break_an_attach(self):
         # Proton's settings come from the sandbox's wineserver, whose
@@ -1696,6 +1701,10 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         # it reads the game's memory, as Cheat Engine does, but can neither
         # signal nor trace the starter, which serves every later attach, nor
         # a native program such as a shell the user types into.
+        abi = int(subprocess.run([sys.executable, str(ROOT / "sandbox-landlock"), "--abi"],
+                                 capture_output=True, text=True).stdout.strip() or 0)
+        if abi < 6:
+            self.skipTest("needs Landlock that scopes signals (ABI 6)")
         proton = self.base / "GE-Test"
         (proton / "files" / "bin").mkdir(parents=True)
         # Both run what they are given as a native program, where Wine

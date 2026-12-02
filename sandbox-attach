@@ -597,6 +597,8 @@ try:
         if not events:
             break
         for key, _ in events:
+            if key.fd not in sel.get_map():     # dropped earlier in this round
+                continue
             if key.data == "in":
                 data = os.read(0, 65536)
                 if data:
@@ -624,7 +626,11 @@ try:
                     pass
             else:
                 status = status_of(conn.recv(4096))
-                sel.unregister(conn)
+                # Only its output now: what is typed from here on is the
+                # shell's, and something it left running gets none of it.
+                for fd in (conn, 0, wake_read):
+                    if fd in sel.get_map():
+                        sel.unregister(fd)
                 deadline = time.monotonic() + DRAIN
     if status is None:
         status = status_of(conn.recv(4096))
