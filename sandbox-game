@@ -4555,7 +4555,7 @@ if [ "$OUTER_DISPLAY" = 1 ]; then
     # and from reaching into gamescope -- ptrace, /proc/PID/fd, pidfd_getfd --
     # to use gamescope's connections. See sandbox-landlock for both options.
     # The outer domain may write in /run/sandbox-attach, for the inner
-    # sandbox-landlock to make the socket there before restricting itself.
+    # sandbox-landlock to make the sockets there before restricting itself.
     INNER_DISPLAY_RULES=(); INNER_DISPLAY_ENV=(); GS_START=( -- "${GS_CMD[@]}" -- )
     INNER_REQUIRE=()
     ! required private-display || INNER_REQUIRE=( --require unix )

@@ -1287,10 +1287,12 @@ so gets the game nothing it did not have.
 A Windows program is the easiest of these to take over, so it runs a level
 below the native ones: still above the game, able to read its memory, but
 unable to signal or trace a `--shell`, `--exec` or `--put` running at the
-same time, or the part of the sandbox that starts every later attached
-program. Windows programs share that level with each other, as they share
-the game's Wine session. A native program can still look at everything below
-it, Windows programs included.
+same time, or the part of the sandbox that starts them. Windows programs
+share that level with each other, as they share the game's Wine session,
+and with the part that starts them: one taken over can stop or end that,
+holding up later Windows programs or ending the sandbox, which the game can
+do anyway. A native program can still look at everything below it, Windows
+programs included.
 
 It starts with the game's environment as the sandbox gave it, plus `TERM`;
 a Windows program also takes Proton's run-time settings from `wineserver`. In
@@ -1299,12 +1301,18 @@ may use as the game does.
 The `--shell` reads no `.bashrc` or profile. In a terminal, the program gets
 a terminal of the sandbox's own, which `sandbox-attach` relays, so the
 user's own terminal is never handed to it. Elsewhere it gets `sandbox-attach`'s stdin, stdout
-and stderr, except that any of them on a terminal goes in as a pipe,
-relayed the same way: a terminal handed in could still be read from once
-`sandbox-attach` had ended, taking what is typed at the shell. Input
-typed while `sandbox-attach` runs in the background is not passed on; the
-program sees the end of its input instead. `sandbox-attach` exits with the
-program's exit status. Games started before this version have nothing to
+and stderr, except that a terminal never goes in: one handed in could still
+be read from once `sandbox-attach` had ended, taking what is typed at the
+shell. Output to a terminal goes through a pipe that `sandbox-attach`
+relays, so the program sees no terminal there: many programs then hold back
+their output until they exit and leave out colours. Input from a terminal
+is not passed on at all; the program reads nothing there, and what is typed
+stays for the shell. To type input into a program whose output goes
+elsewhere, pipe it in: `cat | sandbox-attach --exec -- PROGRAM > out.txt`.
+Anything the program leaves running in the background loses its output
+once `sandbox-attach` has ended, a second at most after the program: its
+writes fail from then on, and a native program is ended by them, as by
+closing a terminal. `sandbox-attach` exits with the program's exit status. Games started before this version have nothing to
 attach to, and games started before Windows programs got a level of their
 own cannot take one; restart them.
 

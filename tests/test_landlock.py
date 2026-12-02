@@ -831,32 +831,55 @@ class ClientRelayTests(RunningStarter):
         return subprocess.Popen([sys.executable, "-I", "-c", CLIENT,
                                  str(self.base / socket_name), *argv], **streams)
 
-    def test_a_terminal_on_stdout_and_stderr_goes_in_as_pipes(self):
+    def test_a_terminal_on_stdout_and_stderr_goes_in_as_one_pipe(self):
+        # One pipe, not one each, so what the program writes to both comes
+        # out in the order it was written.
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         try:
-            client = self.client(LANDLOCK.WINDOWS_SOCKET, TTY_CHECK,
-                                 stdin=subprocess.PIPE, stdout=slave, stderr=slave)
+            client = self.client(LANDLOCK.WINDOWS_SOCKET, TTY_CHECK[:2] + [
+                TTY_CHECK[2] + '; test "$(readlink /proc/$$/fd/1)" = "$(readlink /proc/$$/fd/2)" '
+                '&& echo same'], stdin=subprocess.PIPE, stdout=slave, stderr=slave)
         finally:
             os.close(slave)
         client.communicate(b"piped\n", timeout=15)
         self.assertEqual(client.returncode, 3)
         self.assertEqual(read_until_closed(master).replace(b"\r\n", b"\n"),
                          b"0 pipe\n1 pipe\n2 pipe\ngot piped\nerr\n")
-
-    def test_a_terminal_on_stdin_goes_in_as_a_pipe(self):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
+        try:
+            client = self.client("socket", ["/bin/sh", "-c", 'echo a; echo b >&2; echo c; '
+                                            'test "$(readlink /proc/$$/fd/1)" = '
+                                            '"$(readlink /proc/$$/fd/2)" && echo same'],
+                                 stdin=subprocess.DEVNULL, stdout=slave, stderr=slave)
+        finally:
+            os.close(slave)
+        self.assertEqual(client.wait(timeout=15), 0)
+        self.assertEqual(read_until_closed(master).replace(b"\r\n", b"\n"), b"a\nb\nc\nsame\n")
+
+    def test_a_terminal_on_stdin_is_left_to_the_shell(self):
+        # Read here, input would be taken whether or not the program wanted
+        # it, and lost to the shell; in the background it would wait for a
+        # key. The program reads nothing, and what was typed stays.
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        name = os.ttyname(slave)
+        os.write(master, b"typed\n")
         try:
             client = self.client(LANDLOCK.WINDOWS_SOCKET, TTY_CHECK, stdin=slave,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         finally:
             os.close(slave)
-        os.write(master, b"typed\n")
         out, err = client.communicate(timeout=15)
         self.assertEqual(client.returncode, 3)
-        self.assertEqual(out, b"0 pipe\n1 pipe\n2 pipe\ngot typed\n")
+        self.assertEqual(out, b"0 pipe\n1 pipe\n2 pipe\ngot \n")
         self.assertEqual(err, b"err\n")
+        left = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            self.assertEqual(os.read(left, 64), b"typed\n")
+        finally:
+            os.close(left)
 
     def test_a_program_that_never_reads_its_terminal_input_still_ends(self):
         master, slave = pty.openpty()
@@ -869,21 +892,92 @@ class ClientRelayTests(RunningStarter):
         out, _ = client.communicate(timeout=15)
         self.assertEqual((client.returncode, out), (0, b"done\n"))
 
+    def test_something_left_writing_neither_keeps_the_client_nor_the_terminal(self):
+        # What the program leaves running and writing does not keep
+        # sandbox-attach from ending, and its output stops when it ends.
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        pidfile = self.base / "writer.pid"
+        try:
+            client = self.client("socket", [
+                "/bin/sh", "-c", f'(echo $(exec sh -c \'echo $PPID\') > "{pidfile}"; '
+                'while :; do echo spam; sleep 0.05; done) & exit 0'],
+                stdin=subprocess.DEVNULL, stdout=slave, stderr=slave)
+        finally:
+            os.close(slave)
+        started = time.monotonic()
+        self.assertEqual(client.wait(timeout=15), 0)
+        self.assertLess(time.monotonic() - started, 3)
+        wait_for(pidfile)
+        writer = Path("/proc", pidfile.read_text().strip())
+        for _ in range(100):
+            if not writer.exists() or "Z" in (writer / "stat").read_text().split(")")[-1][:3]:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the writer left running outlived sandbox-attach's relay")
+
     def test_a_closed_stderr_is_neither_the_connection_nor_a_pipe(self):
         # Closed, stderr's number would be the first the connection or a pipe
         # got, and go in as the program's stderr: /dev/null takes it first.
-        master, slave = pty.openpty()
-        self.addCleanup(os.close, master)
-        try:
-            client = self.client("socket", ["/bin/sh", "-c", 'test -t 0 && echo tty; '
-                                            'read line; echo "got $line"; echo lost >&2'],
-                                 stdin=slave, stdout=subprocess.PIPE,
-                                 preexec_fn=lambda: os.close(2))
-        finally:
-            os.close(slave)
-        os.write(master, b"typed\n")
-        out, _ = client.communicate(timeout=15)
+        client = self.client("socket", ["/bin/sh", "-c", 'read line; echo "got $line"; '
+                                        'echo lost >&2'],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             preexec_fn=lambda: os.close(2))
+        out, _ = client.communicate(b"typed\n", timeout=15)
         self.assertEqual((client.returncode, out), (0, b"got typed\n"))
+
+
+# As STARTER_WRAPPER, but the starter for Windows programs is sent SIGINT as
+# soon as it has started the game, before it passes signals on: as a Ctrl-C
+# at the terminal can reach it.
+EARLY_SIGNAL_WRAPPER = r"""
+import os, runpy, signal, sys
+
+module = runpy.run_path(sys.argv[1])
+g = module["serve"].__globals__
+g["external"] = lambda conn: True
+real_start_game = g["start_game"]
+
+
+def start_game(*args):
+    pid = real_start_game(*args)
+    os.kill(os.getpid(), signal.SIGINT)
+    return pid
+
+
+g["start_game"] = start_game
+sys.argv = sys.argv[1:]
+g["main"]()
+"""
+
+
+@unittest.skipIf(landlock_abi() < 6, "needs Landlock that scopes signals (ABI 6)")
+class EarlySignalTests(unittest.TestCase):
+    def test_a_signal_before_the_starter_serves_still_reaches_the_game(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            starter = subprocess.Popen(
+                [sys.executable, "-I", "-c", EARLY_SIGNAL_WRAPPER, str(ROOT / "sandbox-landlock"),
+                 "--rw", "/", "--attach", str(base), "--",
+                 sys.executable, "-I", "-c", GAME, str(base)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                _, err = starter.communicate(timeout=10)
+            finally:
+                (base / "game-exit").touch()
+                if starter.poll() is None:
+                    starter.kill()
+                    starter.communicate()
+                # A game left without its starter is no one's to end.
+                try:
+                    game = int((base / "game.pid").read_text())
+                    if str(base).encode() in Path(f"/proc/{game}/cmdline").read_bytes():
+                        os.kill(game, signal.SIGKILL)
+                except (OSError, ValueError):
+                    pass
+            self.assertEqual(starter.returncode, -signal.SIGINT, err)
+            self.assertNotIn(b"starter for Windows programs", err)
 
 
 if __name__ == "__main__":

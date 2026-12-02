@@ -107,8 +107,12 @@ Nor should it reach more than the game can through Wine, which is why its
 domain is below this one: this process, which serves every later attach,
 and native programs, such as a --shell the user types into, are above it,
 so it can neither trace nor signal them. Windows programs share their domain
-with each other, all in the game's Wine session alike. Both starters are not
-dumpable, beyond the ptrace of the programs in their own domain.
+with each other, all in the game's Wine session alike, and with their own
+starter. Both starters are not dumpable, beyond the ptrace of the programs in
+their own domain, but a Windows program can still signal its own: stop it,
+which holds up later Windows programs and the signals passed on to the game,
+or end it, and the sandbox with it. That gets it nothing the game does not
+have, since the game can ignore signals, break its Wine session, or end.
 
 Only a process outside the sandbox may ask: one inside has a PID in its PID
 namespace, and SO_PEERCRED shows anyone outside it as PID 0. A request names
@@ -199,6 +203,9 @@ def reset_signals():
     # across exec: the game would never be stopped by writing to a closed pipe.
     for sig in (signal.SIGPIPE, signal.SIGXFSZ) + FORWARDED:
         signal.signal(sig, signal.SIG_DFL)
+    # Blocked until serve() passes them on (see main), and kept blocked
+    # across exec otherwise.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, FORWARDED)
 
 
 def execute(cmd):
@@ -438,6 +445,8 @@ def serve(listener, game):
             pass
     for sig in FORWARDED:
         signal.signal(sig, forward)
+    # Any that came meanwhile, blocked (see main), go on now.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, FORWARDED)
     sel = selectors.DefaultSelector()
     sel.register(os.pidfd_open(game), selectors.EVENT_READ, ("game", game))
     sel.register(listener, selectors.EVENT_READ, ("listen", None))
@@ -1066,6 +1075,12 @@ def main():
     cmd = args[1:]
     if not cmd or sum((on_demand, x11_server is not None, attach_dir is not None)) > 1:
         sys.exit(__doc__.split("\n\n")[0])
+    if attach_dir is not None:
+        # Until each starter's serve() passes them on: a Ctrl-C or a SIGTERM
+        # before that would otherwise end a starter -- as a KeyboardInterrupt,
+        # with a status of 1 -- and leave the game without it. Unblocked for
+        # anything executed (reset_signals).
+        signal.pthread_sigmask(signal.SIG_BLOCK, FORWARDED)
     if x11_server is not None:
         def run(cmd):
             beside_x11_server(cmd, x11_server)

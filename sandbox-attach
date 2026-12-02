@@ -442,11 +442,14 @@ esac
 # stderr go in, never another descriptor of ours, and never a terminal: one of
 # those in the sandbox's session could be read from after this has ended,
 # taking what is typed at the shell, or have its settings changed. In a
-# terminal, the program gets one of the sandbox's own, relayed; with only
-# some of stdin, stdout and stderr on one, a pipe goes in for each of those,
-# relayed here.
+# terminal, the program gets one of the sandbox's own, relayed. Otherwise
+# stdout and stderr on one go in as a pipe, relayed here -- a single pipe when
+# they are the same terminal, which keeps their order -- and stdin on one as
+# /dev/null: input read from there whether or not the program wanted it
+# would be taken from the shell, and in the background it would wait for a
+# key. What is piped in goes in as it is.
 read -r -d '' CLIENT <<'EOF' || true
-import errno, fcntl, json, os, selectors, signal, socket, struct, sys, termios, tty
+import errno, fcntl, json, os, selectors, signal, socket, struct, sys, termios, time, tty
 path, argv = sys.argv[1], sys.argv[2:]
 # A closed stdin, stdout or stderr first, before anything else could take its
 # number -- the connection, or a pipe below -- and go in as that: /dev/null
@@ -471,15 +474,24 @@ else:
     for fd in (0, 1, 2):
         if not os.isatty(fd):
             stdio.append(fd)
-            continue
-        read_end, write_end = os.pipe()
-        inner, ours = (read_end, write_end) if fd == 0 else (write_end, read_end)
-        stdio.append(inner)
-        relays[ours] = fd
+        elif fd == 0:
+            stdio.append(os.open(os.devnull, os.O_RDONLY))
+        elif fd == 2 and relays and os.path.samestat(os.fstat(1), os.fstat(2)):
+            stdio.append(stdio[1])
+        else:
+            read_end, write_end = os.pipe()
+            stdio.append(write_end)
+            relays[read_end] = fd
 socket.send_fds(conn, [json.dumps(req).encode()], stdio)
-for fd in stdio:
+for fd in set(stdio):
     if fd > 2:
         os.close(fd)
+
+# Once the program has ended, what it left behind to read: until nothing has
+# come for IDLE seconds, and no longer than DRAIN, so that something it left
+# running and writing cannot keep this going. Its writes fail from then on,
+# and a native program is ended by SIGPIPE, as by a hangup in a terminal.
+IDLE, DRAIN = 0.2, 1.0
 
 
 def status_of(msg):
@@ -507,76 +519,35 @@ def write_all(fd, data):
 
 
 def relay():
-    """Between the pipes in RELAYS and the terminals they stand for, until
-    the program has ended and what it left in them is read. Returns the
-    program's status."""
+    """From the pipes in RELAYS to the terminals they stand for, until the
+    program has ended and what it left in them is read (see DRAIN). Returns
+    the program's status."""
     sel = selectors.DefaultSelector()
     sel.register(conn, selectors.EVENT_READ, "status")
-    to_program, pending, status = None, b"", None
     for ours, fd in relays.items():
-        if fd == 0:
-            # In the background a read from the terminal fails, rather than
-            # stopping this process: the program then sees the end of input.
-            signal.signal(signal.SIGTTIN, signal.SIG_IGN)
-            os.set_blocking(ours, False)
-            to_program = ours
-            sel.register(0, selectors.EVENT_READ, "in")
-        else:
-            sel.register(ours, selectors.EVENT_READ, fd)
-
-    def stop_input():
-        nonlocal to_program
-        if to_program is None:
-            return
-        for fileobj in (0, to_program):
-            try:
-                sel.unregister(fileobj)
-            except KeyError:
-                pass
-        os.close(to_program)
-        to_program = None
-
-    while True:
-        if status is not None and not any(type(k.data) is int for k in sel.get_map().values()):
-            return status
-        # Once the program has ended, only what it left behind to read.
-        events = sel.select(0.2 if status is not None else None)
+        sel.register(ours, selectors.EVENT_READ, fd)
+    status = deadline = None
+    while status is None or sel.get_map():
+        timeout = None if status is None else min(IDLE, deadline - time.monotonic())
+        if timeout is not None and timeout <= 0:
+            break
+        events = sel.select(timeout)
         if not events:
-            return status
+            break
         for key, _ in events:
             if key.data == "status":
                 status = status_of(conn.recv(4096))
                 sel.unregister(conn)
-                stop_input()
-            elif key.data == "in":
-                try:
-                    pending = os.read(0, 65536)
-                except OSError:             # EIO: in the background
-                    pending = b""
-                if not pending:
-                    stop_input()
-                else:
-                    sel.unregister(0)
-                    sel.register(to_program, selectors.EVENT_WRITE, "flush")
-            elif key.data == "flush":
-                try:
-                    pending = pending[os.write(to_program, pending):]
-                except (BlockingIOError, InterruptedError):
-                    continue
-                except OSError:             # EPIPE: the program closed its stdin
-                    stop_input()
-                    continue
-                if not pending:
-                    sel.unregister(to_program)
-                    sel.register(0, selectors.EVENT_READ, "in")
-            else:
-                try:
-                    data = os.read(key.fileobj, 65536)
-                except OSError:
-                    data = b""
-                if not data or not write_all(key.data, data):
-                    sel.unregister(key.fileobj)
-                    os.close(key.fileobj)
+                deadline = time.monotonic() + DRAIN
+                continue
+            try:
+                data = os.read(key.fileobj, 65536)
+            except OSError:
+                data = b""
+            if not data or not write_all(key.data, data):
+                sel.unregister(key.fileobj)
+                os.close(key.fileobj)
+    return status
 
 
 if not terminal:
@@ -609,7 +580,7 @@ def wake_on_winch(*_):
 signal.signal(signal.SIGWINCH, wake_on_winch)
 saved = termios.tcgetattr(0)
 tty.setraw(0, termios.TCSADRAIN)        # not TCSAFLUSH: keep what was typed ahead
-status = None
+status = deadline = None
 try:
     sel = selectors.DefaultSelector()
     sel.register(0, selectors.EVENT_READ, "in")
@@ -619,7 +590,10 @@ try:
     output = True
     while output:
         # Once the program has ended, only what it left behind to read.
-        events = sel.select(0.2 if status is not None else None)
+        timeout = None if status is None else min(IDLE, deadline - time.monotonic())
+        if timeout is not None and timeout <= 0:
+            break
+        events = sel.select(timeout)
         if not events:
             break
         for key, _ in events:
@@ -651,6 +625,7 @@ try:
             else:
                 status = status_of(conn.recv(4096))
                 sel.unregister(conn)
+                deadline = time.monotonic() + DRAIN
     if status is None:
         status = status_of(conn.recv(4096))
 finally:
