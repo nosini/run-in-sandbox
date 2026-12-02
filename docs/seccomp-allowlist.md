@@ -91,7 +91,8 @@ so that `setns` and `chroot`, needed by the attachment bootstrap, would not
 reach the workload. Every attachment path was checked:
 
 - `sandbox-attach --exec`, `--shell`, `--put` and the Wine mode all send a
-  request over `/run/sandbox-attach/socket` to the sandbox's own starter
+  request over `/run/sandbox-attach/socket` (the Wine mode over
+  `/run/sandbox-attach/wine-socket`) to one of the sandbox's own starters
   (`sandbox-landlock --attach`), which forks the program inside the sandbox.
   It inherits the filter bwrap gave the sandbox, the one the game started
   with; `SANDBOX_SECCOMP_POLICY` in `sandbox-attach`'s environment has no

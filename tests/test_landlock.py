@@ -3,8 +3,11 @@
 import array
 import errno
 import importlib.util
+import json
 from importlib.machinery import SourceFileLoader
 import os
+import pty
+import select
 from pathlib import Path
 import signal
 import socket
@@ -573,13 +576,314 @@ class WithoutLandlockTests(unittest.TestCase):
 class AttachListenerTests(unittest.TestCase):
     def test_listener_socket_is_private_and_nonblocking(self):
         with tempfile.TemporaryDirectory() as tmp:
-            listener = LANDLOCK.listen(tmp)
-            try:
-                mode = os.stat(os.path.join(tmp, "socket")).st_mode
-                self.assertEqual(stat.S_IMODE(mode), 0o600)
-                self.assertFalse(listener.getblocking())
-            finally:
-                listener.close()
+            for name in ("socket", LANDLOCK.WINDOWS_SOCKET):
+                listener = LANDLOCK.listen(tmp, name)
+                try:
+                    mode = os.stat(os.path.join(tmp, name)).st_mode
+                    self.assertEqual(stat.S_IMODE(mode), 0o600)
+                    self.assertFalse(listener.getblocking())
+                finally:
+                    listener.close()
+
+
+# The real starter, with its rules and domains, but taking requests from this
+# process: sandbox-game's PID namespace, which tells the outside apart, is not
+# here.
+STARTER_WRAPPER = r"""
+import runpy, sys
+
+module = runpy.run_path(sys.argv[1])
+module["serve"].__globals__["external"] = lambda conn: True
+sys.argv = sys.argv[1:]
+module["serve"].__globals__["main"]()
+"""
+
+# Lets anyone trace it, as Wine does, so that Yama's ptrace_scope is not
+# what decides; says where it is and waits to be told to end.
+GAME = r"""
+import ctypes, os, sys, time
+ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0)
+open(os.path.join(sys.argv[1], "game.pid"), "w").write(str(os.getpid()))
+while not os.path.exists(os.path.join(sys.argv[1], "game-exit")):
+    time.sleep(0.01)
+"""
+
+# What a program in one domain can do to the processes named in TARGETS:
+# signal it, read its /proc/PID/environ, read its memory.
+PROBE = r"""
+import ctypes, json, os, sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+class iovec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+
+def signal(pid):
+    try:
+        os.kill(pid, 0)
+        return "reached"
+    except PermissionError:
+        return "refused"
+
+
+def environ(pid):
+    try:
+        open(f"/proc/{pid}/environ", "rb").read()
+        return "reached"
+    except OSError:
+        return "refused"
+
+
+def memory(pid):
+    try:
+        start = int(open(f"/proc/{pid}/maps").readline().split("-")[0], 16)
+    except OSError:
+        return "refused"
+    buf = ctypes.create_string_buffer(4)
+    got = libc.process_vm_readv(pid, ctypes.byref(iovec(ctypes.addressof(buf), 4)), 1,
+                                ctypes.byref(iovec(start, 4)), 1, 0)
+    return "reached" if got == 4 else "refused"
+
+
+targets = json.loads(sys.argv[1])
+print(json.dumps({name: [signal(pid), environ(pid)] + ([memory(pid)] if name == "game" else [])
+                  for name, pid in targets.items()}))
+"""
+
+
+def landlock_abi():
+    result = subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-landlock"), "--abi"],
+                            capture_output=True, text=True, timeout=10)
+    return int(result.stdout.strip() or 0)
+
+
+@unittest.skipIf(landlock_abi() < 6, "needs Landlock that scopes signals (ABI 6)")
+class RunningStarter(unittest.TestCase):
+    """The starter's domains, as sandbox-game sets them up, in this process's
+    namespaces."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.starter = subprocess.Popen(
+            [sys.executable, "-I", "-c", STARTER_WRAPPER, str(ROOT / "sandbox-landlock"),
+             "--rw", "/", "--attach", str(self.base), "--",
+             sys.executable, "-I", "-c", GAME, str(self.base)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(self.stop)
+        wait_for(self.base / "game.pid")
+        self.game = int((self.base / "game.pid").read_text())
+        stat_fields = Path(f"/proc/{self.game}/stat").read_text().rsplit(")", 1)[1].split()
+        self.windows_starter = int(stat_fields[1])
+
+    def stop(self):
+        (self.base / "game-exit").touch()
+        try:
+            self.starter.wait(timeout=10)
+        finally:
+            if self.starter.poll() is None:
+                self.starter.kill()
+                self.starter.wait()
+            self.starter.stderr.close()
+
+    def request(self, socket_name, argv, stdio=None):
+        """Sends ARGV to the starter on SOCKET_NAME; returns the connection."""
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        conn.connect(str(self.base / socket_name))
+        null = os.open(os.devnull, os.O_RDWR)
+        try:
+            socket.send_fds(conn, [json.dumps({"argv": argv, "env": {}}).encode()],
+                            stdio or [null, null, null])
+        finally:
+            os.close(null)
+        return conn
+
+    def run_in(self, socket_name, code, *args):
+        """CODE run by the starter on SOCKET_NAME: (status, stdout)."""
+        read_end, write_end = os.pipe()
+        null = os.open(os.devnull, os.O_RDWR)
+        try:
+            conn = self.request(socket_name, [sys.executable, "-I", "-c", code, *args],
+                                [null, write_end, null])
+        finally:
+            os.close(null)
+            os.close(write_end)
+        with conn, os.fdopen(read_end, "rb") as output:
+            conn.settimeout(15)
+            out = output.read()
+            msg = conn.recv(4096)
+        return json.loads(msg)["status"], out.decode()
+
+    def staying(self, socket_name):
+        """A program the starter on SOCKET_NAME keeps running: its PID."""
+        pidfile = self.base / f"{socket_name}.pid"
+        conn = self.request(socket_name, ["/bin/sh", "-c", f'echo $$ > "{pidfile}.new"; '
+                                          f'mv "{pidfile}.new" "{pidfile}"; exec sleep 30'])
+        self.addCleanup(conn.close)
+        wait_for(pidfile)
+        return int(pidfile.read_text())
+
+
+class AttachDomainTests(RunningStarter):
+    def probe(self, socket_name, **targets):
+        status, out = self.run_in(socket_name, PROBE, json.dumps(targets))
+        self.assertEqual(status, 0)
+        return json.loads(out)
+
+    def test_both_sockets_are_made_and_the_game_is_two_starters_down(self):
+        for name in ("socket", LANDLOCK.WINDOWS_SOCKET):
+            self.assertTrue(stat.S_ISSOCK(os.stat(self.base / name).st_mode), name)
+        parent = Path(f"/proc/{self.windows_starter}/stat").read_text().rsplit(")", 1)[1].split()[1]
+        self.assertEqual(int(parent), self.starter.pid)
+
+    def test_a_windows_program_reaches_the_game_but_nothing_native(self):
+        # A Windows program is the game's to take over through Wine: it may
+        # read the game's memory, as Cheat Engine does, but neither signal
+        # nor trace the starter, which serves every later attach, nor a
+        # native program such as a shell the user types into.
+        native = self.staying("socket")
+        other = self.staying(LANDLOCK.WINDOWS_SOCKET)
+        seen = self.probe(LANDLOCK.WINDOWS_SOCKET, starter=self.starter.pid,
+                          windows_starter=self.windows_starter, native=native,
+                          windows=other, game=self.game)
+        self.assertEqual(seen["starter"], ["refused", "refused"])
+        self.assertEqual(seen["native"], ["refused", "refused"])
+        # Its own starter it may signal, as the game could end the game; not
+        # dumpable, the starter keeps its descriptors to itself.
+        self.assertEqual(seen["windows_starter"], ["reached", "refused"])
+        self.assertEqual(seen["windows"], ["reached", "reached"])
+        self.assertEqual(seen["game"], ["reached", "reached", "reached"])
+
+    def test_a_native_program_reaches_windows_ones_and_the_game(self):
+        windows = self.staying(LANDLOCK.WINDOWS_SOCKET)
+        seen = self.probe("socket", starter=self.starter.pid,
+                          windows_starter=self.windows_starter, windows=windows, game=self.game)
+        self.assertEqual(seen["starter"], ["reached", "refused"])
+        self.assertEqual(seen["windows_starter"], ["reached", "refused"])
+        self.assertEqual(seen["windows"], ["reached", "reached"])
+        self.assertEqual(seen["game"], ["reached", "reached", "reached"])
+
+    def test_the_game_reaches_neither_kind_of_program(self):
+        native = self.staying("socket")
+        windows = self.staying(LANDLOCK.WINDOWS_SOCKET)
+        # The game's domain, entered as the game was: once more below the
+        # Windows starter's. A probe the Windows starter starts, restricted
+        # again with the same rules, stands in for the game.
+        restricted = (
+            "import runpy, sys\n"
+            "module = runpy.run_path(sys.argv[1])\n"
+            "sys.argv = [sys.argv[1], '--rw', '/', '--', sys.executable, '-I', '-c',\n"
+            "            sys.argv[2], sys.argv[3]]\n"
+            "module['main']()\n")
+        status, out = self.run_in(LANDLOCK.WINDOWS_SOCKET, restricted,
+                                  str(ROOT / "sandbox-landlock"), PROBE,
+                                  json.dumps({"native": native, "windows": windows,
+                                              "windows_starter": self.windows_starter}))
+        self.assertEqual(status, 0)
+        seen = json.loads(out)
+        self.assertEqual(seen["native"], ["refused", "refused"])
+        self.assertEqual(seen["windows"], ["refused", "refused"])
+        self.assertEqual(seen["windows_starter"], ["refused", "refused"])
+
+    def test_the_game_exit_status_comes_through_both_starters(self):
+        (self.base / "game-exit").touch()
+        self.assertEqual(self.starter.wait(timeout=10), 0)
+
+    def test_a_signal_to_the_starter_reaches_the_game(self):
+        self.starter.send_signal(signal.SIGTERM)
+        self.assertEqual(self.starter.wait(timeout=10), -signal.SIGTERM)
+        for _ in range(100):
+            if not Path(f"/proc/{self.game}").exists():
+                break
+            time.sleep(0.05)
+        self.assertFalse(Path(f"/proc/{self.game}").exists())
+
+
+ATTACH = (ROOT / "sandbox-attach").read_text()
+CLIENT = ATTACH.split("\nread -r -d '' CLIENT <<'EOF' || true\n", 1)[1].split("\nEOF\n", 1)[0]
+# Which of stdin, stdout and stderr are a terminal, then a line from stdin.
+TTY_CHECK = ['/bin/sh', '-c', 'for f in 0 1 2; do if [ -t $f ]; then echo "$f tty"; '
+             'else echo "$f pipe"; fi; done; read line; echo "got $line"; echo err >&2; exit 3']
+
+
+def read_until_closed(fd, timeout=5):
+    out, deadline = b"", time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not select.select([fd], [], [], 0.1)[0]:
+            continue
+        try:
+            data = os.read(fd, 4096)
+        except OSError:                 # EIO: the terminal's last holder is gone
+            break
+        if not data:
+            break
+        out += data
+    return out
+
+
+class ClientRelayTests(RunningStarter):
+    """sandbox-attach's client never hands a terminal of the user's in."""
+
+    def client(self, socket_name, argv, **streams):
+        return subprocess.Popen([sys.executable, "-I", "-c", CLIENT,
+                                 str(self.base / socket_name), *argv], **streams)
+
+    def test_a_terminal_on_stdout_and_stderr_goes_in_as_pipes(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        try:
+            client = self.client(LANDLOCK.WINDOWS_SOCKET, TTY_CHECK,
+                                 stdin=subprocess.PIPE, stdout=slave, stderr=slave)
+        finally:
+            os.close(slave)
+        client.communicate(b"piped\n", timeout=15)
+        self.assertEqual(client.returncode, 3)
+        self.assertEqual(read_until_closed(master).replace(b"\r\n", b"\n"),
+                         b"0 pipe\n1 pipe\n2 pipe\ngot piped\nerr\n")
+
+    def test_a_terminal_on_stdin_goes_in_as_a_pipe(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        try:
+            client = self.client(LANDLOCK.WINDOWS_SOCKET, TTY_CHECK, stdin=slave,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        finally:
+            os.close(slave)
+        os.write(master, b"typed\n")
+        out, err = client.communicate(timeout=15)
+        self.assertEqual(client.returncode, 3)
+        self.assertEqual(out, b"0 pipe\n1 pipe\n2 pipe\ngot typed\n")
+        self.assertEqual(err, b"err\n")
+
+    def test_a_program_that_never_reads_its_terminal_input_still_ends(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        try:
+            client = self.client("socket", ["/bin/sh", "-c", "echo done"], stdin=slave,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        finally:
+            os.close(slave)
+        out, _ = client.communicate(timeout=15)
+        self.assertEqual((client.returncode, out), (0, b"done\n"))
+
+    def test_a_closed_stderr_is_neither_the_connection_nor_a_pipe(self):
+        # Closed, stderr's number would be the first the connection or a pipe
+        # got, and go in as the program's stderr: /dev/null takes it first.
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        try:
+            client = self.client("socket", ["/bin/sh", "-c", 'test -t 0 && echo tty; '
+                                            'read line; echo "got $line"; echo lost >&2'],
+                                 stdin=slave, stdout=subprocess.PIPE,
+                                 preexec_fn=lambda: os.close(2))
+        finally:
+            os.close(slave)
+        os.write(master, b"typed\n")
+        out, _ = client.communicate(timeout=15)
+        self.assertEqual((client.returncode, out), (0, b"got typed\n"))
 
 
 if __name__ == "__main__":

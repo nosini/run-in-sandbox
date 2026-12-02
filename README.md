@@ -1203,9 +1203,9 @@ to each sandbox. Same prefix, second wineserver, no contact.
 `sandbox-attach` has the running sandbox start the program instead. The
 first step of every sandbox, `sandbox-landlock`, stays behind for that and
 starts what `sandbox-attach` asks for, inside the sandbox, under the same
-Landlock rules as the game but in a domain one level above the game's: from
-there the program can read the game's memory, which is Cheat Engine's job,
-and the game cannot reach into it. No root is needed.
+Landlock rules as the game but in a domain above the game's: from there the
+program can read the game's memory, which is Cheat Engine's job, and the game
+cannot reach into it. No root is needed.
 
 ### Cheat Engine
 
@@ -1284,15 +1284,29 @@ That matters because the game can take it over: through its Wine session
 loads DLLs and settings from), or through the terminal of `--shell`. Doing
 so gets the game nothing it did not have.
 
+A Windows program is the easiest of these to take over, so it runs a level
+below the native ones: still above the game, able to read its memory, but
+unable to signal or trace a `--shell`, `--exec` or `--put` running at the
+same time, or the part of the sandbox that starts every later attached
+program. Windows programs share that level with each other, as they share
+the game's Wine session. A native program can still look at everything below
+it, Windows programs included.
+
 It starts with the game's environment as the sandbox gave it, plus `TERM`;
 a Windows program also takes Proton's run-time settings from `wineserver`. In
 split display that includes the desktop's Wayland socket, which the program
 may use as the game does.
 The `--shell` reads no `.bashrc` or profile. In a terminal, the program gets
 a terminal of the sandbox's own, which `sandbox-attach` relays, so the
-user's own terminal is never handed to it; elsewhere it gets `sandbox-attach`'s stdin, stdout
-and stderr. `sandbox-attach` exits with the program's exit status. Games
-started before this version have nothing to attach to; restart them.
+user's own terminal is never handed to it. Elsewhere it gets `sandbox-attach`'s stdin, stdout
+and stderr, except that any of them on a terminal goes in as a pipe,
+relayed the same way: a terminal handed in could still be read from once
+`sandbox-attach` had ended, taking what is typed at the shell. Input
+typed while `sandbox-attach` runs in the background is not passed on; the
+program sees the end of its input instead. `sandbox-attach` exits with the
+program's exit status. Games started before this version have nothing to
+attach to, and games started before Windows programs got a level of their
+own cannot take one; restart them.
 
 CE's kernel-mode features — DBVM, the driver — do not work under Wine;
 scanning, pointer maps and speedhack do.
@@ -1815,14 +1829,17 @@ open by whatever started `sandbox-game` never gets there at all — neither to
 be reopened nor to be read through as it is, which Landlock would not stop.
 `sandbox-attach` passes in nothing but those three either.
 
-What `sandbox-attach` brings in runs under the same rules, in a domain one
-level above the game's: `sandbox-landlock` restricts itself, starts the game,
-which restricts itself once more with the same rules, and stays behind to
-start attached programs. Landlock lets a process ptrace one in its own domain
-or below, never above, so the attached program can read the game's memory as
-Cheat Engine must, and the game cannot read or signal it. Only a process
-outside the sandbox can ask: the request comes through a socket on the
-sandbox's root that no rule lets the game remove or replace, and is turned
+What `sandbox-attach` brings in runs under the same rules, in a domain
+above the game's: `sandbox-landlock` restricts itself and stays behind to
+start native programs; a second copy, forked from it, restricts itself once
+more and stays behind to start Windows programs; and the game, started from
+that, restricts itself a third time. Landlock lets a process ptrace or signal
+one in its own domain or below, never above, so attached programs can read
+the game's memory as Cheat Engine must, and the game cannot read or signal
+them. A Windows program, which the game can take over through Wine, cannot
+reach the native programs or the starter above it either. Only a process
+outside the sandbox can ask: the request comes through one of two sockets on
+the sandbox's root that no rule lets the game remove or replace, and is turned
 away unless it comes from outside the sandbox's PID namespace.
 
 **Memory, CPU and task limits.** The sandbox runs in a transient systemd

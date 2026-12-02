@@ -4546,7 +4546,7 @@ done
 # sandbox-landlock also stays behind as the starter for what sandbox-attach
 # brings in (see --attach there), listening in /run/sandbox-attach: on the
 # sandbox's root, which no rule lets the game change, so it can neither
-# remove that socket nor put one of its own in its place.
+# remove those sockets nor put one of its own in their place.
 BWRAP+=( --ro-bind "$LANDLOCK" /run/sandbox-landlock --perms 0700 --dir /run/sandbox-attach )
 [ "$X11_BACKEND" != satellite ] || BWRAP+=( --perms 0700 --dir /run/sandbox-x11 )
 if [ "$OUTER_DISPLAY" = 1 ]; then

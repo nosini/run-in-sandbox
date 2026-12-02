@@ -1498,9 +1498,15 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.assertIn("clean", result.stdout)
 
     def launch_named(self, name, *command):
-        """A sandbox running COMMAND, once it has printed a line."""
+        """A sandbox running COMMAND, once it has printed a line. Options for
+        sandbox-game may come first, ended by --."""
+        options = []
+        if "--" in command:
+            at = command.index("--")
+            options, command = list(command[:at]), command[at + 1:]
         proc = subprocess.Popen(
-            [str(ROOT / "sandbox-game"), "--headless", "--name", name, str(self.game), *command],
+            [str(ROOT / "sandbox-game"), "--headless", "--name", name, *options, str(self.game),
+             *command],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         def stop():
             if proc.poll() is None:
@@ -1581,10 +1587,11 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.assertEqual(reader.stdout.splitlines(), ["b'\\x7fELF'", "root refused"])
 
     def test_attached_programs_cannot_reach_their_starter(self):
-        # An attached Windows program runs what the game's prefix and
-        # wineserver hand it, in the starter's own Landlock domain. The
-        # starter, which every later attach goes through, stays out of reach:
-        # no tracing it, no reading its descriptors or environment.
+        # A native program shares the starter's Landlock domain, and may run
+        # something of the game's. The starter, which every later attach goes
+        # through, stays out of reach: no tracing it, no reading its
+        # descriptors or environment. (A Windows program, which runs what the
+        # game's prefix and wineserver hand it, is a domain below.)
         name = "starter-" + self.base.name
         self.launch_named(name, "/bin/sh", "-c", "echo ready; exec sleep 30")
         result = self.attach(name, "--exec", "--", "python3", "-c", (
@@ -1657,27 +1664,104 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
 
     def test_game_cannot_use_the_attach_socket(self):
         # Only a process outside the sandbox may have something started in
-        # the domain above the game's; the game may not remove the socket
-        # either, or put one of its own in its place.
+        # a domain above the game's; the game may not remove either socket,
+        # or put one of its own in its place.
         result = self.run_guest(
             "python3 - <<'EOF'\n"
             "import json, os, socket\n"
-            "s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
-            "s.connect('/run/sandbox-attach/socket')\n"
-            "socket.send_fds(s, [json.dumps({'argv': ['touch', '/game/started']}).encode()],\n"
-            "                [0, 1, 2])\n"
-            "try:\n"
-            "    print('answer', s.recv(100))\n"
-            "except ConnectionResetError:\n"
-            "    print('answer', b'')\n"
-            "try:\n"
-            "    os.unlink('/run/sandbox-attach/socket')\n"
-            "    print('removed')\n"
-            "except OSError:\n"
-            "    print('kept')\n"
+            "for name in ('socket', 'wine-socket'):\n"
+            "    path = '/run/sandbox-attach/' + name\n"
+            "    s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
+            "    s.connect(path)\n"
+            "    socket.send_fds(s, [json.dumps({'argv': ['touch', '/game/started']}).encode()],\n"
+            "                    [0, 1, 2])\n"
+            "    try:\n"
+            "        print(name, 'answer', s.recv(100))\n"
+            "    except ConnectionResetError:\n"
+            "        print(name, 'answer', b'')\n"
+            "    try:\n"
+            "        os.unlink(path)\n"
+            "        print(name, 'removed')\n"
+            "    except OSError:\n"
+            "        print(name, 'kept')\n"
             "EOF\n"
             "sleep 0.5; test ! -e /game/started && echo 'not started'")
-        self.assertEqual(result.stdout.splitlines(), ["answer b''", "kept", "not started"])
+        self.assertEqual(result.stdout.splitlines(),
+                         ["socket answer b''", "socket kept",
+                          "wine-socket answer b''", "wine-socket kept", "not started"])
+
+    def test_windows_programs_reach_the_game_but_not_native_ones(self):
+        # A Windows program is the game's to take over through its Wine
+        # session, so it runs a level below the starter and native programs:
+        # it reads the game's memory, as Cheat Engine does, but can neither
+        # signal nor trace the starter, which serves every later attach, nor
+        # a native program such as a shell the user types into.
+        proton = self.base / "GE-Test"
+        (proton / "files" / "bin").mkdir(parents=True)
+        # Both run what they are given as a native program, where Wine
+        # would run it: `proton run` the game, `wine` an attached program.
+        (proton / "proton").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+        (proton / "files" / "bin" / "wine").write_text('#!/bin/sh\nexec "$@"\n')
+        for f in (proton / "proton", proton / "files" / "bin" / "wine"):
+            f.chmod(0o755)
+        name = "windows-" + self.base.name
+        home = self.home / "game-sandboxes" / name / "home"
+        (self.game / "probe.py").write_text(
+            "import ctypes, time\n"
+            "ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(30)\n")
+        self.launch_named(name, f"--proton={proton}", "--", "python3", "/game/probe.py")
+        listed = subprocess.run([str(ROOT / "sandbox-attach"), "--list"], env=self.env,
+                                capture_output=True, text=True, timeout=15)
+        self.assertRegex(listed.stdout, rf"(?m)^{re.escape(name)} +[0-9]+ +proton$")
+        native = subprocess.Popen(
+            [str(ROOT / "sandbox-attach"), "--name", name, "--exec", "--", "/bin/sh", "-c",
+             'echo $$ > "$HOME/native.new"; mv "$HOME/native.new" "$HOME/native"; '
+             'exec sleep 20'],
+            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        self.addCleanup(native.wait)
+        self.addCleanup(native.terminate)
+        for _ in range(100):
+            if (home / "native").exists():
+                break
+            time.sleep(0.1)
+        probe = (
+            "import ctypes, os\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "class iovec(ctypes.Structure):\n"
+            "    _fields_ = [('base', ctypes.c_void_p), ('len', ctypes.c_size_t)]\n"
+            "def cmdline(p):\n"
+            "    return open(f'/proc/{p}/cmdline', 'rb').read()\n"
+            "pids = [p for p in os.listdir('/proc') if p.isdigit()]\n"
+            "starter = str(min(int(p) for p in pids if cmdline(p).startswith(\n"
+            "    b'python3\\0-I\\0/run/sandbox-landlock\\0')))\n"
+            "game = next(p for p in pids if cmdline(p) == b'python3\\0/game/probe.py\\0')\n"
+            "native = open(os.path.expanduser('~/native')).read().strip()\n"
+            "for what, pid in (('starter', starter), ('native', native), ('game', game)):\n"
+            "    try:\n"
+            "        os.kill(int(pid), 0)\n"
+            "        signalled = 'reached'\n"
+            "    except PermissionError:\n"
+            "        signalled = 'refused'\n"
+            "    try:\n"
+            "        open(f'/proc/{pid}/environ', 'rb').read()\n"
+            "        traced = 'reached'\n"
+            "    except OSError:\n"
+            "        traced = 'refused'\n"
+            "    print(what, signalled, traced)\n"
+            "start = int(open(f'/proc/{game}/maps').readline().split('-')[0], 16)\n"
+            "buf = ctypes.create_string_buffer(4)\n"
+            "got = libc.process_vm_readv(int(game),\n"
+            "    ctypes.byref(iovec(ctypes.addressof(buf), 4)), 1,\n"
+            "    ctypes.byref(iovec(start, 4)), 1, 0)\n"
+            "print('memory', buf.raw if got == 4 else 'refused')\n")
+        result = self.attach(name, "python3", "-c", probe)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(),
+                         ["starter refused refused", "native refused refused",
+                          "game reached reached", "memory b'\\x7fELF'"])
 
     def test_attach_runs_a_terminal_and_passes_the_exit_status_on(self):
         name = "tty-" + self.base.name

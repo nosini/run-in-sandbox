@@ -82,21 +82,33 @@ Closing application windows leaves the server running; server failure ends
 the launch. Unlike --gamescope-on-demand, no X11 connections are proxied.
 
 --attach DIR: stay behind as the starter for what sandbox-attach brings in,
-listening on DIR/socket. The socket is made before anything is restricted, in
-a directory the rules give no one the right to change, so the game can
-neither remove nor replace it. Without Landlock it is not made at all, since
-the game would run with this process's uid and could replace it. Then this
-process restricts itself, starts the
-game, which restricts itself once more with the same rules, and waits for it,
-passing on the signals it gets and exiting as the game did.
+listening on DIR/socket for native programs and on DIR/wine-socket for
+Windows ones. The sockets are made before anything is restricted, in a
+directory the rules give no one the right to change, so the game can neither
+remove nor replace them. Without Landlock they are not made at all, since the
+game would run with this process's uid and could replace them. Then this
+process restricts itself and forks the starter for Windows programs, which
+restricts itself once more with the same rules and starts the game, which
+does so a third time. Each waits for the one below, passing on the signals
+it gets and exiting as it did.
 
-That puts what sandbox-attach starts -- a child of this process -- in a
-Landlock domain with the game's rules, one level above the game's own. From
-there it may ptrace the game and read its memory, which is Cheat Engine's job
-(Proton reads another process's memory with process_vm_readv, from the
-reading process), while the game cannot reach into it. And should the game
-take it over anyway -- through its Wine session, which it controls -- it gets
-nothing it did not have: the same rules, the same mounts, the same filter.
+That makes three Landlock domains with the game's rules, one inside the
+other: this process's, the Windows starter's, and the game's. What a starter
+starts for sandbox-attach is its child, in its domain. From either it may
+ptrace the game and read its memory, which is Cheat Engine's job (Proton
+reads another process's memory with process_vm_readv, from the reading
+process), while the game cannot reach into it. Landlock lets a process reach
+only into its own domain and those inside it.
+
+A Windows program is the game's to take over -- through its Wine session,
+whose wineserver and prefix the game controls -- and what it gets that way
+is nothing it did not have: the same rules, the same mounts, the same filter.
+Nor should it reach more than the game can through Wine, which is why its
+domain is below this one: this process, which serves every later attach,
+and native programs, such as a --shell the user types into, are above it,
+so it can neither trace nor signal them. Windows programs share their domain
+with each other, all in the game's Wine session alike. Both starters are not
+dumpable, beyond the ptrace of the programs in their own domain.
 
 Only a process outside the sandbox may ask: one inside has a PID in its PID
 namespace, and SO_PEERCRED shows anyone outside it as PID 0. A request names
@@ -179,6 +191,7 @@ MAX_PENDING = 16                        # attach clients with a request in fligh
 ACCEPT_BATCH = 32                       # attach connections drained per event
 ATTACH_TIMEOUT = 5                      # seconds for an attach request to arrive
 LISTEN_BACKLOG = 64
+WINDOWS_SOCKET = "wine-socket"          # beside "socket", in the --attach folder
 
 
 def reset_signals():
@@ -193,8 +206,8 @@ def execute(cmd):
     os.execvp(cmd[0], cmd)
 
 
-def listen(directory):
-    path = os.path.join(directory, "socket")
+def listen(directory, name="socket"):
+    path = os.path.join(directory, name)
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -225,6 +238,28 @@ def start_game(cmd, listener, restrict):
     except OSError as e:
         print(f"sandbox-landlock: {cmd[0]}: {e.strerror}", file=sys.stderr)
     os._exit(status)
+
+
+def start_windows_starter(cmd, listener, outer, restrict):
+    """The starter for Windows programs (see --attach at the top): forked
+    into a domain of its own, below this process's, it starts the game in
+    one below that and serves LISTENER. Returns its PID; it exits as the
+    game did."""
+    pid = os.fork()
+    if pid:
+        return pid
+    status = 1
+    try:
+        outer.close()
+        restrict()
+        serve(listener, start_game(cmd, listener, restrict))
+    except SystemExit as e:
+        status = e.code if isinstance(e.code, int) else 1
+    except BaseException as e:
+        say(f"sandbox-landlock: starter for Windows programs: {e}\n")
+    finally:
+        # Never back into the outer starter's code, whatever happened.
+        os._exit(status)
 
 
 def say(text):
@@ -1057,9 +1092,10 @@ def main():
         run(cmd)
         return
 
-    # Made while this process can still create it there, and only when the
+    # Made while this process can still create them there, and only when the
     # game runs under Landlock rather than with this process's own uid.
     listener = listen(attach_dir) if attach_dir else None
+    windows = listen(attach_dir, WINDOWS_SOCKET) if attach_dir else None
 
     handled = ABI_FS[min(abi, 5)]
     if unix and has_unix:
@@ -1136,17 +1172,19 @@ def main():
     if listener is None:
         os.close(ruleset)
         run(cmd)
-    # The same rules once more for the game: a domain below this one.
-    game = start_game(cmd, listener, restrict)
-    os.close(ruleset)
-    # Attached programs share this domain, to reach the game's memory, and a
-    # Windows one runs what the game's prefix and wineserver hand it. Not
-    # dumpable, this process is beyond their ptrace and /proc/PID/{fd,environ,
-    # mem}: in the sandbox nothing holds CAP_SYS_PTRACE. Each program it
+    # Native programs attached share this domain, to reach the game's memory.
+    # Not dumpable, this process is beyond their ptrace and /proc/PID/{fd,
+    # environ,mem} -- in the sandbox nothing holds CAP_SYS_PTRACE -- and so is
+    # the starter for Windows programs, forked from it. Each program either
     # starts is dumpable again once it executes.
     if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0:
         fail("setting dumpable")
-    serve(listener, game)
+    # The same rules once more for the starter for Windows programs, and once
+    # more for the game: a domain below this one, and one below that.
+    starter = start_windows_starter(cmd, windows, listener, restrict)
+    os.close(ruleset)
+    windows.close()
+    serve(listener, starter)
 
 
 if __name__ == "__main__":
