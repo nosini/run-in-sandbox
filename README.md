@@ -1603,10 +1603,28 @@ it refuses while a game started with `--net` is running. See
 [`selinux/`](selinux/README.md) for what the domain allows and why.
 
 The host proxy sees pasta's executable, so these process rules apply to the
-whole sandbox, including launchers and helpers. Socketowner's
-[Wine attribution experiment](https://github.com/nosini/socketowner/tree/wine-process-attribution/experiments/wine)
-documents work toward identifying individual Windows programs. It does not yet
-provide per-program mihomo rules through pasta.
+whole sandbox, including launchers and helpers. Windows programs under Proton
+can be told apart as well: socketowner's
+[Wine observer](https://github.com/nosini/socketowner/blob/main/wine/README.md)
+records which Windows program opened each connection, through the sandbox's
+pasta, without changes to Wine, and
+[this mihomo fork](https://github.com/nosini/mihomo/blob/main/docs/socketowner.md)
+matches that with `WINE-PROCESS-NAME` and `WINE-PROCESS-PATH` rules (and their
+`-REGEX` and `-WILDCARD` forms). The observer has to be running on the host
+before the game starts, by hand or through the unit in
+[hardened-proxy-service](https://github.com/nosini/hardened-proxy-service).
+For example, to let one program out and refuse the rest of the sandbox:
+
+```yaml
+rules:
+  - AND,((PROCESS-NAME-REGEX,^some-game-pasta(\.avx2)?$),(WINE-PROCESS-NAME,game.exe)),DIRECT
+  - WINE-PROCESS-NAME,updater.exe,REJECT
+  - PROCESS-NAME-REGEX,^some-game-pasta(\.avx2)?$,REJECT
+```
+
+A connection the observer cannot attribute matches no `WINE-*` rule, so it
+falls through to the sandbox-wide rule after them; a rule refusing a Windows
+program has to come before any broader rule for the same pasta.
 
 What it does not do: stop the game talking to whatever it likes on the
 internet, or sending off what it can read — its own capture folder and the
