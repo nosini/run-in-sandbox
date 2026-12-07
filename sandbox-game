@@ -3614,7 +3614,14 @@ BASE_ENV=( --clearenv --setenv PATH "$SANDBOX_PATH"
     --setenv XDG_DATA_HOME "$HOME/.local/share"
     --setenv XDG_CACHE_HOME "$HOME/.cache"
     --setenv XDG_STATE_HOME "$HOME/.local/state"
-    --setenv XDG_RUNTIME_DIR "$RT" )
+    --setenv XDG_RUNTIME_DIR "$RT"
+    # An AppImage mounts itself through FUSE, and the sandbox has neither
+    # /dev/fuse nor fusermount: its runtime gives up with "Cannot mount
+    # AppImage" and exit code 127. Told this, the runtime unpacks itself into
+    # the sandbox's private /tmp instead, runs from there and removes the copy
+    # when the program ends. Only AppImage runtimes read it, whether the game
+    # is the AppImage itself or a launcher script that starts one.
+    --setenv APPIMAGE_EXTRACT_AND_RUN 1 )
 for key in LANG LANGUAGE LC_ALL LC_CTYPE LC_MESSAGES LC_COLLATE LC_NUMERIC LC_TIME \
            LC_MONETARY LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE LC_MEASUREMENT \
            LC_IDENTIFICATION TERM TZ; do

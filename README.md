@@ -192,7 +192,11 @@ still runs, and the install stays as it is. A script runs through its
 interpreter. A program runs from a copy in the sandbox's install changes; on
 Btrfs or XFS, with the game on the same filesystem as the sandbox, that copy
 takes no extra space. The copy is replaced when the game is updated, and removed
-once the original is executable again.
+once the original is executable again. An AppImage runs the same way. The
+sandbox has no FUSE to mount it with, so the AppImage unpacks itself into the
+sandbox's private `/tmp` at each start and removes that copy when it ends:
+a large AppImage starts more slowly, and while it runs, the unpacked copy
+takes up memory.
 
 Open **Engines…** in the manager menu for the Godot runtimes and Ren'Py SDKs
 that Windows-only Godot and Ren'Py games run on natively (see

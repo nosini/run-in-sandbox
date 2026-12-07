@@ -4199,6 +4199,18 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertNotIn("STEAM_COMPAT_CONFIG", both)
         self.assertIn("WINE_GRAPHICS_DRIVER", both)
 
+    def test_appimages_unpack_instead_of_mounting(self):
+        # No FUSE in the sandbox: an AppImage's runtime is told to unpack itself.
+        def setenv(args, key):
+            return [args[i + 2] for i, a in enumerate(args) if a == "--setenv" and args[i + 1] == key]
+
+        for display in ([], ["--headless"], ["--wayland"]):
+            with self.subTest(display=display):
+                self.assertEqual(setenv(self.recorded_args(*display), "APPIMAGE_EXTRACT_AND_RUN"), ["1"])
+        # A game's own --env still wins.
+        args = self.recorded_args("--env=APPIMAGE_EXTRACT_AND_RUN=0")
+        self.assertEqual(setenv(args, "APPIMAGE_EXTRACT_AND_RUN"), ["1", "0"])
+
     def test_hdr_reaches_dxvk_and_gamescope(self):
         proton = self.base / "proton"
         proton.mkdir()
