@@ -998,7 +998,9 @@ The .NET runtime and Proton for a program that starts Wine itself are asked for
 native programs only; see [Native programs that need .NET, or run Wine
 themselves](#native-programs-that-need-net-or-run-wine-themselves).
 Turning on **Internet** shows the LAN controls, and **Private hosts file**
-the hosts entries; see [Network](#network).
+the hosts entries; see [Network](#network). **Folders** lists folders the game
+can read, one per line, with **Add folder…** to pick one; see [Folders a game
+can read](#folders-a-game-can-read).
 Choosing gamescope shows resolution and fullscreen controls inline.
 Split display also offers **Private X11 backend**: gamescope or satellite.
 Save applies all changes together; Cancel or closing the window leaves the
@@ -1054,7 +1056,7 @@ fullscreen or one that will not quit, without a terminal.
 
 ```sh
 sandbox-game [--wayland] [--name NAME] [--mangohud] [--gamescope[=ARGS]]
-             [--host-x11|--headless] [--env K=V] [--ro SRC DST]
+             [--host-x11|--headless] [--env K=V] [--ro SRC DST] [--ro-folder DIR]
              [--dotnet[=DIR]] [--with-proton[=VER]] [--net [--allow-lan LIST|--lan]]
              [--hosts] [--add-host "ADDR NAME..."] [--hosts-writable]
              [--nwjs-version=VER]
@@ -1114,6 +1116,7 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--godot[=RUNTIME]` | run a Godot game exported for Windows natively, on the official Linux runtime of its exact version; `RUNTIME` is a runtime file or a template folder, and `CMD` is optional and supplies arguments for the game; see [Godot games exported for Windows only](#godot-games-exported-for-windows-only--official-export-templates) |
 | `--env K=V` | set a variable inside the sandbox; repeatable, applied last so it wins |
 | `--ro SRC DST` | bind something else in read-only |
+| `--ro-folder DIR` | let the game read `DIR`, read-only, at the same path; repeatable; see [Folders a game can read](#folders-a-game-can-read) |
 | `--print-name` | print the sandbox name for a directory and exit |
 | `--list-proton` | list the Proton installs found, newest first |
 | `--list-nwjs` | list the NW.js builds found, newest first |
@@ -1194,6 +1197,29 @@ reaches the sandbox. Under gamescope the surface is X11, and HDR10 appears
 there only with `--hdr-enabled` while the desktop has HDR on. `DXVK_HDR=0` in
 `env` turns DXVK's part back off for one game. NW.js, mkxp-z and the PGMMV
 player draw SDR only.
+
+### Folders a game can read
+
+A game sees its own folder and nothing else of the user's files. A game
+launcher that keeps track of a library, or a game that imports something from
+elsewhere, can be given more: **Folders** in the preferences, or
+`--ro-folder DIR`, makes each listed folder readable in the sandbox at the
+same path as outside, so paths typed into the program or copied from a file
+manager mean the same thing inside.
+
+The folders are read-only. A launcher can list, scan and start what is in
+them, but it cannot install, update or unpack into them; what it writes goes
+into the sandbox's home under `~/game-sandboxes/<name>/home/` as usual.
+
+The home folder itself, `/` and the folders above the home folder cannot be
+listed: together they are what the sandbox keeps from a game. A folder inside
+the home folder can be. So can a folder on another drive, but not one in a
+place the sandbox fills with its own files: `/usr`, `/etc`, `/run` (other than
+removable drives under `/run/media`), `/tmp`, `/proc`, `/dev`, `/sys`, `/game`,
+`/tools` and the other folders the runtimes are mounted at. A folder listed
+in the preferences that is missing at launch, such as one on a drive that is
+not plugged in, stops the launch with a message. Under [a uid of its own](#a-uid-of-its-own)
+the folder also has to be readable by others, as a game library usually is.
 
 ## Attaching to a running game
 
@@ -2194,6 +2220,7 @@ lan=0|1
 mac_vendor=0|1
 lan_allow=10.0.50.105:443, 192.168.1.0/24
 private_hosts=0|1
+ro_folders=/mnt/Games/Library:/home/user/Downloads/Games
 hosts=10.0.50.105 lobby.example.com login.example.com, 255.255.221.21 telemetry.example.com
 hosts_writable=0|1
 require=landlock,scoped,private-display,limits,audio,seccomp
@@ -2250,6 +2277,9 @@ Kawariki is not installed.
 `lan` and `lan_allow` apply only with `net=1`.
 `hosts` and `hosts_writable` apply only with `private_hosts=1`; commas separate
 the entries in `hosts`.
+`ro_folders` lists [folders the game can read](#folders-a-game-can-read),
+separated by colons as in `PATH`; a folder whose path has a colon in it cannot
+be listed. A game's own list replaces the defaults' list.
 `require` lists the [required protections](#required-protections), separated by
 commas; `all` means every one, and an empty value none.
 `separate_uid`, `seccomp_policy` and `seccomp` override `SANDBOX_SEPARATE_UID`,

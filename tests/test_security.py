@@ -6778,6 +6778,83 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         _, saved = self.preferences([])                  # cancelled: still as before
         self.assertEqual(saved["lan_allow"], "10.0.50.105:443")
 
+    def test_launcher_passes_the_folders_a_game_can_read(self):
+        recorded = self.stub_launcher()
+        (self.game / "run.sh").write_text("#!/bin/sh\n")
+        args = self.launch_with(recorded, self.game, "ro_folders=/mnt/Games/Library: /mnt/My Games ::\n")
+        self.assertEqual([a for a in args if a.startswith("--ro-folder")],
+                         ["--ro-folder=/mnt/Games/Library", "--ro-folder=/mnt/My Games"])
+        args = self.launch_with(recorded, self.game, "ro_folders=\n")
+        self.assertFalse([a for a in args if a.startswith("--ro-folder")], args)
+
+    def test_preferences_save_the_folders_a_game_can_read(self):
+        (self.game / "run.sh").write_text("#!/bin/sh\n")
+        inside = self.home / "Games" / "Library"
+        self.env["TEST_VALUES"] = json.dumps({"ro_folders": f" /mnt/Games/Library \n\n{inside}\n"})
+        _, saved = self.preferences(["Native Wayland", "Off", "Off", "This game only"])
+        self.assertEqual(saved["ro_folders"], f"/mnt/Games/Library:{inside}")
+        # The window gets them back as saved.
+        self.preferences([])
+        request = json.loads(Path(self.env["DIALOG_RECORD"]).read_text())
+        self.assertEqual(request["values"]["ro_folders"], f"/mnt/Games/Library:{inside}")
+        # A folder sandbox-game would refuse is not saved however it arrives.
+        for folder in (self.home, "/run/user"):
+            self.env["TEST_VALUES"] = json.dumps({"ro_folders": f"/mnt/Games/Library\n{folder}"})
+            with self.assertRaises(subprocess.CalledProcessError) as refused:
+                self.preferences(["Native Wayland", "Off", "Off", "This game only"])
+            self.assertIn(str(folder).encode(), refused.exception.stderr)
+        _, saved = self.preferences([])
+        self.assertEqual(saved["ro_folders"], f"/mnt/Games/Library:{inside}")
+
+    def test_folders_a_game_can_read_keep_out_of_the_home_and_the_sandbox(self):
+        link = self.home / "Library" / "run"
+        link.parent.mkdir()
+        link.symlink_to("/run")
+        for folder in (self.home, self.home / "Library" / ".." / "..", self.base, "/", "/usr/share/games",
+                       "/etc", "/run/user", "/var/run/user", link / "user", "/tmp/x", "/game",
+                       "/game/sub", "/tools", "/proton", "Library", ""):
+            result = self.cli("--ro-folder", folder, "--print-name", self.game, check=False)
+            self.assertNotEqual(result.returncode, 0, folder)
+            self.assertIn("--ro-folder", result.stderr)
+        for folder in (self.home / "Library", self.home / "Downloads" / "Games",
+                       "/mnt/Games/Library", "/run/media/user/Drive/Games", "/srv/games/"):
+            self.cli("--ro-folder", folder, "--print-name", self.game)
+        # Only a launch needs it to be there.
+        result = self.cli("--headless", f"--ro-folder={self.home / 'Missing'}", self.game, "/bin/true",
+                          check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no such folder", result.stderr)
+
+    def test_folders_a_game_can_read_are_read_only_at_their_own_paths(self):
+        library = self.home / "Games" / "Library"
+        (library / "Some Game").mkdir(parents=True)
+        (library / "Some Game" / "game.txt").write_text("in the library")
+        (self.home / "host-secret").write_text("secret")
+        result = self.run_guest(
+            f'test "$(cat "{library}/Some Game/game.txt")" = "in the library"\n'
+            f'! touch "{library}/planted" 2>/dev/null\n'
+            f'! touch "{library}/Some Game/game.txt" 2>/dev/null\n'
+            f'test ! -e "{self.home}/host-secret"\n'
+            # The rest of the home is still the sandbox's own, and writable.
+            f'echo saved > "{self.home}/save.txt"\n',
+            "--ro-folder", library)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((library / "planted").exists())
+        self.assertEqual((library / "Some Game" / "game.txt").read_text(), "in the library")
+        self.assertEqual(self.home.joinpath("save.txt").exists(), False)
+        name = self.cli("--print-name", self.game).stdout.strip()
+        self.assertEqual((self.home / "game-sandboxes" / name / "home" / "save.txt").read_text(), "saved\n")
+
+    def test_read_only_binds_reach_into_the_home(self):
+        # --ro used to come before the home, which then covered anything
+        # bound inside it.
+        source = self.base / "extra"
+        source.mkdir()
+        (source / "file").write_text("extra")
+        result = self.run_guest(f'test "$(cat "{self.home}/.config/extra/file")" = extra',
+                                "--ro", source, self.home / ".config" / "extra")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_game_settings_leave_hidden_defaults_alone(self):
         # Hidden behind the Internet switch, the LAN settings are not the
         # game's to save: written with built-in values, they would override

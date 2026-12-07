@@ -1478,6 +1478,8 @@ Access
   --add-host "ADDR NAME..."  an entry in it (implies --hosts)
   --hosts-writable      the game may edit it too; kept in the capture folder
   --ro SRC DST          bind SRC in read-only at DST
+  --ro-folder DIR       let the game read DIR, read-only, at the same path
+                        (repeatable; not the home folder or a system folder)
 
 Protections
   --require LIST        refuse to start unless these hold, on top of the saved
@@ -1551,6 +1553,7 @@ WAYLAND=0; NAME=""; EXTRA_RO=(); PROTON_SPEC=""; MKXP_SPEC=""; NWJS_SPEC=""; PGM
 GS=0; GS_ARGS=(); ENV_ARGS=(); HOST_X11=0; HEADLESS=0; NET=0; MODS=0; STEAM=0; HIDE_TRAY=0; MAC_VENDOR=0
 WAYLAND_X11=0; X11_EXE=""; HDR=0; X11_BACKEND=gamescope; X11_BACKEND_SET=0; GS_SET=0
 DOTNET_SPEC=""; WITH_PROTON_SPEC=""; LAN_ALLOW=(); LAN_ALL=0; HOSTS=0; HOSTS_RW=0; HOSTS_ADD=()
+RO_FOLDERS=()
 REQUIRE_CLI=""
 [ "${MANGOHUD:-0}" = 1 ] && MHUD=1        # an inherited MANGOHUD=1 opts in too
 while [ "$#" -gt 0 ]; do
@@ -1638,6 +1641,9 @@ while [ "$#" -gt 0 ]; do
         --hosts-writable) HOSTS=1; HOSTS_RW=1; shift ;;
         --ro)        need_args "$#" 3 "--ro needs SRC and DST"
                      EXTRA_RO+=( --ro-bind "$2" "$3" ); shift 3 ;;
+        --ro-folder) need_args "$#" 2 "--ro-folder needs a folder"
+                     RO_FOLDERS+=( "$2" ); shift 2 ;;
+        --ro-folder=*) RO_FOLDERS+=( "${1#--ro-folder=}" ); shift ;;
         --require)   need_args "$#" 2 "--require needs a list"
                      if [ -z "$2" ]; then echo "--require needs a list" >&2; exit 1; fi
                      REQUIRE_CLI+="$2 "; shift 2 ;;
@@ -1762,6 +1768,49 @@ PY
 LAN_RULES="[]"; HOSTS_LINES=""
 [ "${#LAN_ALLOW[@]}" = 0 ] || LAN_RULES="$(python3 -I -c "$PREF_CHECK" lan "${LAN_ALLOW[@]}")" || exit 1
 [ "${#HOSTS_ADD[@]}" = 0 ] || HOSTS_LINES="$(python3 -I -c "$PREF_CHECK" hosts "${HOSTS_ADD[@]}")" || exit 1
+
+# Why FOLDER ($1, normalised) cannot be given, beside HOME ($2, the same way):
+# home, system, or nothing when it can. Inside the home folder anything goes,
+# even where the home folder itself is somewhere unusual.
+ro_folder_refused() {
+    case "$1/" in "$2"/?*) return 1 ;; esac
+    if [ "$1" = / ] || [[ "$2/" == "$1/"* ]]; then echo home; return 0; fi
+    case "$1/" in
+        /run/media/?*) return 1 ;;
+        /usr/*|/bin/*|/sbin/*|/lib/*|/lib32/*|/lib64/*|/libx32/*|/etc/*|/proc/*|/dev/*|/sys/*|/run/*|/tmp/*|\
+        /game/*|/tools/*|/proton/*|/dotnet/*|/mkxp/*|/pgmmv/*|/kawariki/*|/compat/*|/steamclient/*|\
+        /installer/*|/nwjs*|/sandbox-*)
+            echo system; return 0 ;;
+    esac
+    return 1
+}
+# Folders the game may read, such as a game library a launcher keeps track
+# of: each read-only at its own path, so a path the user knows means the same
+# inside. Not the home folder or anything holding it -- that is what the
+# sandbox keeps from a game -- nor a folder the sandbox fills with its own:
+# mounted over /usr or /run it would change what the game runs on, and over
+# /game or /tools hide what the sandbox put there. Checked with --print-name
+# too, which the preferences window asks before it saves; that a folder is
+# there only at the launch, as a drive may be plugged in later.
+RO_FOLDER_ARGS=()
+for f in ${RO_FOLDERS[@]+"${RO_FOLDERS[@]}"}; do
+    [[ "$f" == /* ]] || { echo "--ro-folder needs an absolute path: $f" >&2; exit 1; }
+    [[ "$f" != *[[:cntrl:]]* ]] || {
+        echo "--ro-folder: the path holds a line break or another control character" >&2; exit 1; }
+    # As written, and with symbolic links followed, since that is what gets
+    # mounted: /var/run/... is /run/... all the same.
+    f="$(realpath -ms -- "$f")"
+    why="$(ro_folder_refused "$f" "$(realpath -ms -- "$HOME")")" \
+        || why="$(ro_folder_refused "$(realpath -m -- "$f")" "$(realpath -m -- "$HOME")")" || why=""
+    case "$why" in
+        home)   echo "--ro-folder: $f holds the home folder, which the sandbox keeps from the game;" \
+                     "choose a folder inside it" >&2; exit 1 ;;
+        system) echo "--ro-folder: $f is where the sandbox keeps its own files; choose another folder" >&2
+                exit 1 ;;
+    esac
+    [ "$PRINT_NAME" = 1 ] || [ -d "$f" ] || { echo "--ro-folder: no such folder: $f" >&2; exit 1; }
+    RO_FOLDER_ARGS+=( --ro-bind "$f" "$f" )
+done
 [ "$#" -ge 1 ] || { echo "usage: sandbox-game [OPTIONS] GAMEDIR CMD... (see --help)" >&2; exit 1; }
 GAMEDIR="$(realpath -- "$1")"
 # bwrap's overlay only takes a folder, and its error for anything else ("Can't
@@ -4464,10 +4513,12 @@ BWRAP=( "${SCOPE[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwra
     "${SATELLITE_ARGS[@]}"
     "${AUDIO_ARGS[@]}"
     "${TOOLS_ARGS[@]}"
-    "${EXTRA_RO[@]}"
     --bind "$CAP/home" "$HOME"
     --setenv HOME "$HOME"
     "${GSET_ARGS[@]}"                 # inside the home just bound
+    # After the home, which would otherwise cover what goes inside it.
+    "${EXTRA_RO[@]}"
+    "${RO_FOLDER_ARGS[@]}"
     "${VIDEO_ENV[@]}"
     "${OVERLAY_ARGS[@]}"
     "${PROTON_ARGS[@]}"

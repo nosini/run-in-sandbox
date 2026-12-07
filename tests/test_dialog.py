@@ -566,6 +566,31 @@ class PreferencePolicyTests(unittest.TestCase):
         state.values["lan_allow"] = "10.0.50.105:443, 127.0.0.1"
         self.assertIn("127.0.0.1", state.error())
 
+    def test_folders_are_edited_one_per_line_and_saved_as_in_path(self):
+        game = {"ro_folders": "/mnt/Games/Library:/home/user/Downloads/My Games"}
+        defaults = {"ro_folders": "/mnt/Shared"}
+        state = Preferences({"engine": "native", "values": {**defaults, **game},
+                             "security": {"game": game, "all": defaults}})
+        self.assertEqual(state.values["ro_folders"], "/mnt/Games/Library\n/home/user/Downloads/My Games")
+        self.assertEqual(state.result()["ro_folders"], game["ro_folders"])
+        state.set_scope("all")
+        self.assertEqual(state.result()["ro_folders"], "/mnt/Shared")
+        state.set_scope("game")
+        state.values["ro_folders"] = "  /mnt/Games/Library  \n\n/mnt/Other\n"
+        self.assertIsNone(state.error())
+        self.assertEqual(state.result()["ro_folders"], "/mnt/Games/Library:/mnt/Other")
+        # Only what the window can tell by itself; sandbox-game refuses the rest.
+        for text, why in (("Games/Library", "full path"), ("/mnt/a:b", "colon"),
+                          ("/mnt/a\x7fb", "control character")):
+            state.values["ro_folders"] = text
+            self.assertIn(why, state.error())
+        # An emptied list is kept in the game's file while the defaults have one.
+        state.values["ro_folders"] = ""
+        result = state.result()
+        self.assertEqual(result["ro_folders"], "")
+        state.mark_saved(result)
+        self.assertEqual(state.files["game"]["ro_folders"], "")
+
     def test_hosts_entries_and_writing_follow_the_private_hosts_switch(self):
         state = Preferences({"engine": "proton", "values": {
             "private_hosts": "0", "hosts": "10.0.50.105 a.example b.example", "hosts_writable": "1"}})
@@ -964,6 +989,21 @@ class GtkDialogTests(unittest.TestCase):
         dialog.save_preferences()
         saved = self.responses[0][1]
         self.assertEqual((saved["net"], saved["lan"], saved["lan_allow"]), ("1", "0", "10.0.50.105:443"))
+
+    def test_folders_are_listed_and_bad_ones_block_saving(self):
+        dialog = self.create("preferences", {"engine": "native",
+                                             "values": {"ro_folders": "/mnt/Games/Library"}})
+        self.assertTrue(dialog.rows["ro_folders"].get_visible())
+        buffer = dialog.widgets["ro_folders"].get_buffer()
+        self.assertEqual(buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False),
+                         "/mnt/Games/Library")
+        buffer.set_text("/mnt/Games/Library\nDownloads")
+        dialog.save_preferences()
+        self.assertEqual(self.responses, [])
+        self.assertIn("Downloads", dialog.error_note.get_label())
+        buffer.set_text("/mnt/Games/Library\n/mnt/More Games\n")
+        dialog.save_preferences()
+        self.assertEqual(self.responses[0][1]["ro_folders"], "/mnt/Games/Library:/mnt/More Games")
 
     def test_hosts_entries_appear_with_their_switch_and_bad_entries_block_saving(self):
         dialog = self.create("preferences", {"engine": "native"})

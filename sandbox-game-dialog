@@ -63,10 +63,12 @@ PLAIN = {
     "hosts": "hosts_controls",
     "hosts_writable": "hosts_controls",
     "x11_exe": "split_controls",
+    "ro_folders": None,
 }
 
-# The plain settings whose file value is 0 or 1.
-PLAIN_BOOLEAN = tuple(key for key in PLAIN if key not in ("lan_allow", "hosts", "x11_exe"))
+# The plain settings that hold text; the others' file value is 0 or 1.
+PLAIN_TEXT = ("lan_allow", "hosts", "x11_exe", "ro_folders")
+PLAIN_BOOLEAN = tuple(key for key in PLAIN if key not in PLAIN_TEXT)
 
 
 def display_of(values):
@@ -248,9 +250,35 @@ def hosts_value(text):
     return ", ".join(" ".join(line.split()) for line in re.split(r"[,\n]", text) if line.strip())
 
 
+def folders_lines(value):
+    """The saved form, DIR:DIR..., as PATH has it, as one folder per line."""
+    return "\n".join(folder.strip() for folder in value.split(":") if folder.strip())
+
+
+def folders_value(text):
+    return ":".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def folders_error(text):
+    """Why a list of folders, one per line, cannot be saved, or None."""
+    for line in text.splitlines():
+        folder = line.strip()
+        if not folder:
+            continue
+        if not folder.startswith("/"):
+            return f"Give the folder's full path, starting with /: {folder}"
+        if ":" in folder:
+            return f"A folder whose path has a colon (:) cannot be listed: {folder}"
+        if any(c < " " or c == "\x7f" for c in folder):
+            return f"The folder's path holds a control character: {folder!r}"
+    return None
+
+
 def plain_settings(values):
-    """One settings file's plain values, with the built-in value for absent keys."""
+    """One settings file's plain values, with the built-in value for absent keys.
+    Folders are kept one per line, as they are edited."""
     return {key: ("1" if values.get(key) == "1" else "0") if key in PLAIN_BOOLEAN
+            else folders_lines(values.get(key, "")) if key == "ro_folders"
             else values.get(key, "") for key in PLAIN}
 
 
@@ -262,6 +290,8 @@ def plain_value(key, value):
         return hosts_value(value)
     if key == "x11_exe":
         return value.strip()
+    if key == "ro_folders":
+        return folders_value(value)
     return value
 
 
@@ -556,7 +586,7 @@ class Preferences:
         # inheriting, and an empty optional value stays in the file only
         # where the defaults' own one would keep it there.
         for key in PLAIN:
-            if key in result and key not in ("lan_allow", "hosts", "x11_exe"):
+            if key in result and key not in PLAIN_TEXT:
                 own[key] = result[key]
         for key in SECURITY_CHOICES:
             if key in result:
@@ -564,7 +594,7 @@ class Preferences:
                     own[key] = result[key]
                 else:
                     own.pop(key, None)
-        for key in ("lan_allow", "hosts", "x11_exe", "require"):
+        for key in (*PLAIN_TEXT, "require"):
             if key not in result:
                 continue
             if result[key] or (self.scope == "game" and self.files.get("all", {}).get(key)):
@@ -620,6 +650,8 @@ class Preferences:
             return lan_error(self.values["lan_allow"])
         if self.hosts_controls and hosts_error(self.values["hosts"]):
             return hosts_error(self.values["hosts"])
+        if folders_error(self.values["ro_folders"]):
+            return folders_error(self.values["ro_folders"])
         if "private-display" in self.values["require"].split(",") and self.display in (
                 "host-x11", "wayland", "wayland-x11"):
             return "A private display is required, which the chosen display does not give."
@@ -1024,6 +1056,13 @@ class Dialog:
         self.switch("hosts_writable", "The game may edit its hosts file too",
                     self.state.values["hosts_writable"] == "1",
                     lambda widget, *_: self.set_value("hosts_writable", "1" if widget.get_active() else "0"))
+        self.section("Folders")
+        self.text_area("ro_folders", "Folders the game can read, one per line. Each one appears at the same "
+                       "path inside, read-only; the home folder as a whole cannot be listed.",
+                       self.state.values["ro_folders"])
+        add = Gtk.Button(label="Add folder…", halign=Gtk.Align.START)
+        add.connect("clicked", self.add_folder)
+        self.rows["ro_folders"].get_child().append(add)
         self.security_group = self.section("Sandbox protections", "Saved choices override environment variables. "
                      "Unset game choices use the defaults, then the environment. "
                      "Without a uid choice, an existing sandbox keeps its previous backend. "
@@ -1051,6 +1090,25 @@ class Dialog:
         self.error_note.set_visible(False)
         self.body.append(self.error_note)
         self.refresh()
+
+    def add_folder(self, *_):
+        """Pick a folder and add it as a line of its own."""
+        chooser = self.Gtk.FileDialog(title="Folder the game can read")
+
+        def chosen(dialog, answer):
+            try:
+                folder = dialog.select_folder_finish(answer)
+            except Exception:  # dismissed, or the picker failed: nothing to add
+                return
+            path = folder.get_path() if folder is not None else None
+            if not path:
+                return
+            buffer = self.widgets["ro_folders"].get_buffer()
+            text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
+            if path not in [line.strip() for line in text.splitlines()]:
+                buffer.set_text(text.rstrip("\n") + ("\n" if text.strip() else "") + path)
+
+        chooser.select_folder(self.body.get_root(), None, chosen)
 
     def require_changed(self, key, wanted):
         if not self.updating:
@@ -1105,6 +1163,8 @@ class Dialog:
             widget = self.widgets[key]
             if key == "hosts":
                 widget.get_buffer().set_text(hosts_lines(self.state.values[key]))
+            elif key == "ro_folders":
+                widget.get_buffer().set_text(self.state.values[key])
             elif key in ("lan_allow", "x11_exe"):
                 widget.set_text(self.state.values[key])
             else:

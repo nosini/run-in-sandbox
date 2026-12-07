@@ -1248,7 +1248,7 @@ class CompletionTests(ScriptTestCase):
                           "--mod-loaders", "--steam", "--hide-tray", "--mkxp",
                           "--nwjs-version", "--pgmmv", "--renpy", "--godot", "--dotnet", "--with-proton",
                           "--net", "--allow-lan", "--lan", "--mac-vendor", "--hosts",
-                          "--add-host", "--hosts-writable", "--ro", "--require",
+                          "--add-host", "--hosts-writable", "--ro", "--ro-folder", "--require",
                           "--name", "--env", "--mangohud", "--hdr", "--list", "--stop",
                           "--stop-all", "--reset-install", "--remove-prefix", "--delete", "--print-name",
                           "--list-proton", "--list-nwjs", "--check", "--help"])
