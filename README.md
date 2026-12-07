@@ -1211,15 +1211,33 @@ The folders are read-only. A launcher can list, scan and start what is in
 them, but it cannot install, update or unpack into them; what it writes goes
 into the sandbox's home under `~/game-sandboxes/<name>/home/` as usual.
 
-The home folder itself, `/` and the folders above the home folder cannot be
-listed: together they are what the sandbox keeps from a game. A folder inside
-the home folder can be. So can a folder on another drive, but not one in a
-place the sandbox fills with its own files: `/usr`, `/etc`, `/run` (other than
-removable drives under `/run/media`), `/tmp`, `/proc`, `/dev`, `/sys`, `/game`,
-`/tools` and the other folders the runtimes are mounted at. A folder listed
-in the preferences that is missing at launch, such as one on a drive that is
-not plugged in, stops the launch with a message. Under [a uid of its own](#a-uid-of-its-own)
-the folder also has to be readable by others, as a game library usually is.
+Some folders cannot be listed:
+
+- the home folder itself, `/` and the folders above the home folder: together
+  they are what the sandbox keeps from a game. A folder inside the home folder
+  can be listed.
+- a hidden folder of the home folder, such as `~/.config`, `~/.local` or
+  `~/.ssh`, or anything inside one. That is where programs keep their
+  settings, keys and the sockets their agents listen on, and a read-only
+  mount does not stop a program from connecting to a socket or writing into
+  a named pipe.
+- the sandboxes' own files: `~/game-sandboxes`, the preferences and the tools
+  folder. One game could otherwise read another's saves and logins.
+- a place the sandbox fills with its own files: `/usr`, `/etc`, `/run` (other
+  than removable drives under `/run/media`), `/tmp`, `/proc`, `/dev`, `/sys`,
+  `/game`, `/tools` and the other folders the runtimes are mounted at.
+
+These rules apply to the path both as written and with symbolic links
+followed. A listed folder that is missing at launch, such as one on a drive
+that is not plugged in, stops the launch with a message.
+
+The same reasoning applies to what the listed folders contain: a socket or
+named pipe in one stays usable from inside the sandbox. Folders of game files
+hold none.
+
+Under [a uid of its own](#a-uid-of-its-own) a folder also has to be readable
+by others, as a game library usually is. Under its systemd backend a drive
+mounted inside a listed folder shows up empty; list the drive's folder as well.
 
 ## Attaching to a running game
 
@@ -2278,8 +2296,11 @@ Kawariki is not installed.
 `hosts` and `hosts_writable` apply only with `private_hosts=1`; commas separate
 the entries in `hosts`.
 `ro_folders` lists [folders the game can read](#folders-a-game-can-read),
-separated by colons as in `PATH`; a folder whose path has a colon in it cannot
-be listed. A game's own list replaces the defaults' list.
+separated by colons as in `PATH`; a folder whose path has a colon in it, or
+whose name ends with a space, cannot be listed. A game without a list of its
+own gets the defaults' list, and the preferences show which folders that is;
+a list of its own replaces it. As with `env`, an empty `ro_folders=` written by
+hand in a game's file gives it none.
 `require` lists the [required protections](#required-protections), separated by
 commas; `all` means every one, and an empty value none.
 `separate_uid`, `seccomp_policy` and `seccomp` override `SANDBOX_SEPARATE_UID`,

@@ -576,20 +576,44 @@ class PreferencePolicyTests(unittest.TestCase):
         state.set_scope("all")
         self.assertEqual(state.result()["ro_folders"], "/mnt/Shared")
         state.set_scope("game")
-        state.values["ro_folders"] = "  /mnt/Games/Library  \n\n/mnt/Other\n"
+        # Names as they are: a space inside, or at the start of a name, stays.
+        state.values["ro_folders"] = "/mnt/Games/Library\n\n/mnt/ Spaced/Games\n"
         self.assertIsNone(state.error())
-        self.assertEqual(state.result()["ro_folders"], "/mnt/Games/Library:/mnt/Other")
+        self.assertEqual(state.result()["ro_folders"], "/mnt/Games/Library:/mnt/ Spaced/Games")
         # Only what the window can tell by itself; sandbox-game refuses the rest.
-        for text, why in (("Games/Library", "full path"), ("/mnt/a:b", "colon"),
+        for text, why in (("Games/Library", "full path"), ("  /mnt/Games", "full path"),
+                          ("/mnt/a:b", "colon"), ("/mnt/Games ", "ends with a space"),
                           ("/mnt/a\x7fb", "control character")):
             state.values["ro_folders"] = text
             self.assertIn(why, state.error())
-        # An emptied list is kept in the game's file while the defaults have one.
-        state.values["ro_folders"] = ""
+
+    def test_a_game_without_folders_of_its_own_follows_the_defaults(self):
+        defaults = {"ro_folders": "/mnt/Shared:/mnt/Library"}
+        # The window gets the merged view; the game's file has no list.
+        state = Preferences({"engine": "native", "values": dict(defaults),
+                             "security": {"game": {}, "all": defaults}})
+        self.assertEqual(state.values["ro_folders"], "")
+        self.assertEqual(state.inherited_folders, "/mnt/Shared\n/mnt/Library")
         result = state.result()
         self.assertEqual(result["ro_folders"], "")
         state.mark_saved(result)
+        self.assertNotIn("ro_folders", state.files["game"])
+        # A list of its own replaces the defaults', and emptied goes back to them.
+        state.values["ro_folders"] = "/mnt/Own"
+        state.mark_saved(state.result())
+        self.assertEqual(state.files["game"]["ro_folders"], "/mnt/Own")
+        state.values["ro_folders"] = ""
+        state.mark_saved(state.result())
+        self.assertNotIn("ro_folders", state.files["game"])
+        # A hand-written empty list says "none", and stays.
+        state = Preferences({"engine": "native", "values": {"ro_folders": ""},
+                             "security": {"game": {"ro_folders": ""}, "all": defaults}})
+        state.mark_saved(state.result())
         self.assertEqual(state.files["game"]["ro_folders"], "")
+        # The defaults' own window has no inherited list to show.
+        state.set_scope("all")
+        self.assertEqual(state.inherited_folders, "")
+        self.assertEqual(state.values["ro_folders"], "/mnt/Shared\n/mnt/Library")
 
     def test_hosts_entries_and_writing_follow_the_private_hosts_switch(self):
         state = Preferences({"engine": "proton", "values": {
@@ -1004,6 +1028,14 @@ class GtkDialogTests(unittest.TestCase):
         buffer.set_text("/mnt/Games/Library\n/mnt/More Games\n")
         dialog.save_preferences()
         self.assertEqual(self.responses[0][1]["ro_folders"], "/mnt/Games/Library:/mnt/More Games")
+        self.assertFalse(dialog.folders_note.get_visible())
+        # A game with no list of its own is told what the defaults give it.
+        dialog = self.create("preferences", {"engine": "native", "values": {"ro_folders": "/mnt/Shared"},
+                                             "security": {"game": {}, "all": {"ro_folders": "/mnt/Shared"}}})
+        buffer = dialog.widgets["ro_folders"].get_buffer()
+        self.assertEqual(buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False), "")
+        self.assertTrue(dialog.folders_note.get_visible())
+        self.assertIn("/mnt/Shared", dialog.folders_note.get_label())
 
     def test_hosts_entries_appear_with_their_switch_and_bad_entries_block_saving(self):
         dialog = self.create("preferences", {"engine": "native"})

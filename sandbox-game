@@ -1769,14 +1769,18 @@ LAN_RULES="[]"; HOSTS_LINES=""
 [ "${#LAN_ALLOW[@]}" = 0 ] || LAN_RULES="$(python3 -I -c "$PREF_CHECK" lan "${LAN_ALLOW[@]}")" || exit 1
 [ "${#HOSTS_ADD[@]}" = 0 ] || HOSTS_LINES="$(python3 -I -c "$PREF_CHECK" hosts "${HOSTS_ADD[@]}")" || exit 1
 
-# Why FOLDER ($1, normalised) cannot be given, beside HOME ($2, the same way):
-# home, system, or nothing when it can. Inside the home folder anything goes,
-# even where the home folder itself is somewhere unusual.
+# Why FOLDER ($1, normalised) cannot be given, beside HOME ($2) and the
+# sandbox's own folders (RO_OWN), normalised the same way: home, hidden, own,
+# system, or nothing when it can.
 ro_folder_refused() {
-    case "$1/" in "$2"/?*) return 1 ;; esac
+    local own
     if [ "$1" = / ] || [[ "$2/" == "$1/"* ]]; then echo home; return 0; fi
+    for own in "${RO_OWN[@]}"; do
+        if [[ "$1/" == "$own/"* || "$own/" == "$1/"* ]]; then echo own; return 0; fi
+    done
     case "$1/" in
-        /run/media/?*) return 1 ;;
+        "$2"/.*|"$2"/*/.*) echo hidden; return 0 ;;
+        "$2"/?*|/run/media/?*) return 1 ;;
         /usr/*|/bin/*|/sbin/*|/lib/*|/lib32/*|/lib64/*|/libx32/*|/etc/*|/proc/*|/dev/*|/sys/*|/run/*|/tmp/*|\
         /game/*|/tools/*|/proton/*|/dotnet/*|/mkxp/*|/pgmmv/*|/kawariki/*|/compat/*|/steamclient/*|\
         /installer/*|/nwjs*|/sandbox-*)
@@ -1786,31 +1790,58 @@ ro_folder_refused() {
 }
 # Folders the game may read, such as a game library a launcher keeps track
 # of: each read-only at its own path, so a path the user knows means the same
-# inside. Not the home folder or anything holding it -- that is what the
-# sandbox keeps from a game -- nor a folder the sandbox fills with its own:
-# mounted over /usr or /run it would change what the game runs on, and over
-# /game or /tools hide what the sandbox put there. Checked with --print-name
-# too, which the preferences window asks before it saves; that a folder is
-# there only at the launch, as a drive may be plugged in later.
-RO_FOLDER_ARGS=()
+# inside. Refused, before anything starts:
+# - the home folder or anything holding it, which is what the sandbox keeps
+#   from a game;
+# - a hidden folder in it, or anything inside one: that is where programs
+#   keep their settings, keys and agents' sockets, and a read-only mount
+#   stops none of connecting to a socket or writing into a named pipe;
+# - the sandbox's own files on this side -- every game's capture, the
+#   preferences, the shared tools -- which one game must not read of another;
+# - a folder the sandbox fills inside with its own: mounted over /usr or /run
+#   it would change what the game runs on, and over /game or /tools hide
+#   what the sandbox put there.
+# Each as written and with links followed, as what is mounted is where a
+# link leads: /var/run/... is /run/.... Checked with --print-name too, which
+# the preferences window asks before it saves; that a folder is there only at
+# the launch, as a drive may be plugged in later.
+RO_OWN=()
+for f in "$HOME/game-sandboxes" "$CFGDIR" \
+         "${SANDBOX_TOOLS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/sandbox-game/tools}"; do
+    RO_OWN+=( "$(realpath -ms -- "$f")" "$(realpath -m -- "$f")" )
+done
+RO_FOLDER_LIST=()
 for f in ${RO_FOLDERS[@]+"${RO_FOLDERS[@]}"}; do
-    [[ "$f" == /* ]] || { echo "--ro-folder needs an absolute path: $f" >&2; exit 1; }
+    [[ "$f" == /* ]] || { echo "--ro-folder needs an absolute path: '$f'" >&2; exit 1; }
     [[ "$f" != *[[:cntrl:]]* ]] || {
         echo "--ro-folder: the path holds a line break or another control character" >&2; exit 1; }
-    # As written, and with symbolic links followed, since that is what gets
-    # mounted: /var/run/... is /run/... all the same.
     f="$(realpath -ms -- "$f")"
     why="$(ro_folder_refused "$f" "$(realpath -ms -- "$HOME")")" \
         || why="$(ro_folder_refused "$(realpath -m -- "$f")" "$(realpath -m -- "$HOME")")" || why=""
     case "$why" in
         home)   echo "--ro-folder: $f holds the home folder, which the sandbox keeps from the game;" \
                      "choose a folder inside it" >&2; exit 1 ;;
+        hidden) echo "--ro-folder: $f is a hidden folder of the home folder, or inside one, where" \
+                     "programs keep their settings, keys and sockets; choose a folder of files" >&2
+                exit 1 ;;
+        own)    echo "--ro-folder: $f holds or is inside the sandboxes' own files (their captures," \
+                     "preferences or tools), which one game must not read of another" >&2; exit 1 ;;
         system) echo "--ro-folder: $f is where the sandbox keeps its own files; choose another folder" >&2
                 exit 1 ;;
     esac
-    [ "$PRINT_NAME" = 1 ] || [ -d "$f" ] || { echo "--ro-folder: no such folder: $f" >&2; exit 1; }
-    RO_FOLDER_ARGS+=( --ro-bind "$f" "$f" )
+    [ "$PRINT_NAME" = 1 ] || [ -d "$f" ] || { echo "--ro-folder: no such folder: '$f'" >&2; exit 1; }
+    RO_FOLDER_LIST+=( "$f" )
 done
+# Parents before what is inside them, or a folder listed first would be
+# covered by one holding it -- a drive mounted inside a listed folder, say,
+# listed again for the systemd backend, which passes on a folder without what
+# is mounted below it.
+RO_FOLDER_ARGS=()
+if [ "${#RO_FOLDER_LIST[@]}" -gt 0 ]; then
+    while IFS= read -r f; do
+        RO_FOLDER_ARGS+=( --ro-bind "$f" "$f" )
+    done < <(printf '%s\n' "${RO_FOLDER_LIST[@]}" | LC_ALL=C sort -u)
+fi
 [ "$#" -ge 1 ] || { echo "usage: sandbox-game [OPTIONS] GAMEDIR CMD... (see --help)" >&2; exit 1; }
 GAMEDIR="$(realpath -- "$1")"
 # bwrap's overlay only takes a folder, and its error for anything else ("Can't
@@ -4537,6 +4568,25 @@ BWRAP=( "${SCOPE[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwra
 )
 # Last, once everything bound into /etc has its place there.
 BWRAP+=( --remount-ro /etc )
+
+# Read-only binds inside the home land in the capture's home, which the game
+# could write to on an earlier run: reached through a link it left there,
+# the mount would go anywhere in the sandbox (see bind_target_safe). (The
+# sandbox's own binds into the home -- settings, MangoHud's, saves -- are all
+# in hidden folders, which --ro-folder refuses, so no listed folder covers
+# them or leaves them no room.)
+HOME_N="$(realpath -ms -- "$HOME")"
+for ((i = 0; i + 2 < ${#EXTRA_RO[@]} + ${#RO_FOLDER_ARGS[@]}; i += 3)); do
+    if [ "$i" -lt "${#EXTRA_RO[@]}" ]; then
+        ro_dest="$(realpath -ms -- "${EXTRA_RO[i+2]}")"; ro_opt=--ro
+    else
+        ro_dest="${RO_FOLDER_ARGS[i - ${#EXTRA_RO[@]} + 2]}"; ro_opt=--ro-folder
+    fi
+    [[ "$ro_dest/" == "$HOME_N"/?* ]] || continue
+    bind_target_safe "${ro_dest#"$HOME_N"/}" "$CAP/home" || {
+        echo "$ro_opt: not binding $ro_dest: a symbolic link is on the way there in the sandbox's home" >&2
+        exit 1; }
+done
 
 # ---- landlock --------------------------------------------------------------
 # The mounts above decide what the game can reach; Landlock then holds it to

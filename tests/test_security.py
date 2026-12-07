@@ -6781,16 +6781,17 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
     def test_launcher_passes_the_folders_a_game_can_read(self):
         recorded = self.stub_launcher()
         (self.game / "run.sh").write_text("#!/bin/sh\n")
-        args = self.launch_with(recorded, self.game, "ro_folders=/mnt/Games/Library: /mnt/My Games ::\n")
+        args = self.launch_with(recorded, self.game, "ro_folders=/mnt/Games/Library:/mnt/ Spaced :: :\n")
+        # Names as written, blanks at either end too; empty entries skipped.
         self.assertEqual([a for a in args if a.startswith("--ro-folder")],
-                         ["--ro-folder=/mnt/Games/Library", "--ro-folder=/mnt/My Games"])
+                         ["--ro-folder=/mnt/Games/Library", "--ro-folder=/mnt/ Spaced "])
         args = self.launch_with(recorded, self.game, "ro_folders=\n")
         self.assertFalse([a for a in args if a.startswith("--ro-folder")], args)
 
     def test_preferences_save_the_folders_a_game_can_read(self):
         (self.game / "run.sh").write_text("#!/bin/sh\n")
         inside = self.home / "Games" / "Library"
-        self.env["TEST_VALUES"] = json.dumps({"ro_folders": f" /mnt/Games/Library \n\n{inside}\n"})
+        self.env["TEST_VALUES"] = json.dumps({"ro_folders": f"/mnt/Games/Library\n\n{inside}\n"})
         _, saved = self.preferences(["Native Wayland", "Off", "Off", "This game only"])
         self.assertEqual(saved["ro_folders"], f"/mnt/Games/Library:{inside}")
         # The window gets them back as saved.
@@ -6798,7 +6799,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         request = json.loads(Path(self.env["DIALOG_RECORD"]).read_text())
         self.assertEqual(request["values"]["ro_folders"], f"/mnt/Games/Library:{inside}")
         # A folder sandbox-game would refuse is not saved however it arrives.
-        for folder in (self.home, "/run/user"):
+        for folder in (self.home, "/run/user", self.home / ".config"):
             self.env["TEST_VALUES"] = json.dumps({"ro_folders": f"/mnt/Games/Library\n{folder}"})
             with self.assertRaises(subprocess.CalledProcessError) as refused:
                 self.preferences(["Native Wayland", "Off", "Off", "This game only"])
@@ -6806,17 +6807,40 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         _, saved = self.preferences([])
         self.assertEqual(saved["ro_folders"], f"/mnt/Games/Library:{inside}")
 
+    def test_saving_a_game_leaves_it_with_the_defaults_folders(self):
+        (self.game / "run.sh").write_text("#!/bin/sh\n")
+        config = self.home / ".config" / "sandbox-game"
+        config.mkdir(parents=True)
+        (config / "defaults").write_text("ro_folders=/mnt/Shared\n")
+        _, saved = self.preferences(["Native Wayland", "On", "Off", "This game only"])
+        self.assertEqual(saved["mangohud"], "1")
+        self.assertNotIn("ro_folders", saved)       # not copied: the game follows the defaults
+        request = json.loads(Path(self.env["DIALOG_RECORD"]).read_text())
+        self.assertEqual(request["security"]["all"]["ro_folders"], "/mnt/Shared")
+        (config / "defaults").write_text("ro_folders=/mnt/Shared:/mnt/Library\n")
+        recorded = self.stub_launcher()
+        self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(self.game)
+        subprocess.run([str(ROOT / "Sandbox game")], env=self.env, capture_output=True, timeout=15, check=True)
+        self.assertEqual([a for a in recorded.read_text().splitlines() if a.startswith("--ro-folder")],
+                         ["--ro-folder=/mnt/Shared", "--ro-folder=/mnt/Library"])
+
     def test_folders_a_game_can_read_keep_out_of_the_home_and_the_sandbox(self):
         link = self.home / "Library" / "run"
         link.parent.mkdir()
         link.symlink_to("/run")
         for folder in (self.home, self.home / "Library" / ".." / "..", self.base, "/", "/usr/share/games",
                        "/etc", "/run/user", "/var/run/user", link / "user", "/tmp/x", "/game",
-                       "/game/sub", "/tools", "/proton", "Library", ""):
+                       "/game/sub", "/tools", "/proton", "Library", "",
+                       # Hidden: settings, keys, agents' sockets.
+                       self.home / ".config", self.home / ".ssh", self.home / ".local/share/Steam",
+                       self.home / "Games" / ".cache" / "x",
+                       # The sandboxes' own: captures, preferences, tools.
+                       self.home / "game-sandboxes", self.home / "game-sandboxes" / "other" / "home",
+                       self.tools, self.tools / "Cheat Engine"):
             result = self.cli("--ro-folder", folder, "--print-name", self.game, check=False)
             self.assertNotEqual(result.returncode, 0, folder)
             self.assertIn("--ro-folder", result.stderr)
-        for folder in (self.home / "Library", self.home / "Downloads" / "Games",
+        for folder in (self.home / "Library", self.home / "Downloads" / "Games", self.home / "Games.d",
                        "/mnt/Games/Library", "/run/media/user/Drive/Games", "/srv/games/"):
             self.cli("--ro-folder", folder, "--print-name", self.game)
         # Only a launch needs it to be there.
@@ -6844,6 +6868,31 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.assertEqual(self.home.joinpath("save.txt").exists(), False)
         name = self.cli("--print-name", self.game).stdout.strip()
         self.assertEqual((self.home / "game-sandboxes" / name / "home" / "save.txt").read_text(), "saved\n")
+
+    def test_folders_inside_folders_are_both_shown_whatever_their_order(self):
+        library = self.home / "Games" / "Library"
+        (library / "Drive").mkdir(parents=True)
+        (library / "Drive" / "game.txt").write_text("on the drive")
+        (library / "top.txt").write_text("top")
+        result = self.run_guest(f'test "$(cat "{library}/Drive/game.txt")" = "on the drive"\n'
+                                f'test "$(cat "{library}/top.txt")" = top',
+                                "--ro-folder", library / "Drive", "--ro-folder", library)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_binds_into_the_home_refuse_a_link_the_game_left_there(self):
+        library = self.home / "Games" / "Library"
+        library.mkdir(parents=True)
+        extra = self.base / "extra"
+        extra.mkdir()
+        name = self.cli("--print-name", self.game).stdout.strip()
+        captured = self.home / "game-sandboxes" / name / "home"
+        captured.mkdir(parents=True)
+        # Left by the game on an earlier run: the mount would follow it.
+        (captured / "Games").symlink_to("../../../../run")
+        for options in (("--ro-folder", library), ("--ro", extra, library)):
+            result = self.cli("--headless", *options, self.game, "/bin/true", check=False)
+            self.assertNotEqual(result.returncode, 0, options)
+            self.assertIn("symbolic link", result.stderr)
 
     def test_read_only_binds_reach_into_the_home(self):
         # --ro used to come before the home, which then covered anything

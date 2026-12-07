@@ -251,24 +251,28 @@ def hosts_value(text):
 
 
 def folders_lines(value):
-    """The saved form, DIR:DIR..., as PATH has it, as one folder per line."""
-    return "\n".join(folder.strip() for folder in value.split(":") if folder.strip())
+    """The saved form, DIR:DIR..., as PATH has it, as one folder per line.
+    Names are kept as they are, spaces at either end too: a folder picked
+    may have them, and another folder must not be shown in its place."""
+    return "\n".join(folder for folder in value.split(":") if folder.strip())
 
 
 def folders_value(text):
-    return ":".join(line.strip() for line in text.splitlines() if line.strip())
+    return ":".join(line for line in text.splitlines() if line.strip())
 
 
 def folders_error(text):
     """Why a list of folders, one per line, cannot be saved, or None."""
-    for line in text.splitlines():
-        folder = line.strip()
-        if not folder:
+    for folder in text.splitlines():
+        if not folder.strip():
             continue
         if not folder.startswith("/"):
             return f"Give the folder's full path, starting with /: {folder}"
         if ":" in folder:
             return f"A folder whose path has a colon (:) cannot be listed: {folder}"
+        if folder != folder.rstrip():
+            # The settings file keeps no blanks at the end of a line.
+            return f"A folder whose name ends with a space cannot be listed: {folder!r}"
         if any(c < " " or c == "\x7f" for c in folder):
             return f"The folder's path holds a control character: {folder!r}"
     return None
@@ -346,6 +350,13 @@ class Preferences:
         self.files = {scope: dict(values) for scope, values in scopes.items()}
         self.plain_values = {"game": {key: self.values[key] for key in PLAIN},
                              "all": plain_settings(self.files.get("all", self.values))}
+        # A game's own folders, never the merged view: saved, that would copy
+        # the defaults' list into the game, which then no longer follows them.
+        # Left empty, a game has the defaults' list, as with env.
+        if "game" in self.files:
+            self.plain_values["game"]["ro_folders"] = folders_lines(self.files["game"].get("ro_folders", ""))
+            if self.scope == "game":
+                self.values["ro_folders"] = self.plain_values["game"]["ro_folders"]
         self.security_values = {scope: {key: scopes.get(scope, {}).get(key, "") for key in SECURITY_CHOICES}
                                 for scope in ("game", "all")}
         self.values.update(self.security_values[self.scope])
@@ -568,6 +579,7 @@ class Preferences:
         if self.scope == "clear":
             self.files["game"] = {}
             self.plain_values["game"] = plain_settings(self.files.get("all", {}))
+            self.plain_values["game"]["ro_folders"] = ""
             self.security_values["game"] = {key: "" for key in SECURITY_CHOICES}
             self.require_values["game"] = requirements_value(
                 self.files.get("all", {}).get("require", ""))
@@ -594,18 +606,19 @@ class Preferences:
                     own[key] = result[key]
                 else:
                     own.pop(key, None)
-        for key in (*PLAIN_TEXT, "require"):
+        for key in (*(key for key in PLAIN_TEXT if key != "ro_folders"), "require"):
             if key not in result:
                 continue
             if result[key] or (self.scope == "game" and self.files.get("all", {}).get(key)):
                 own[key] = result[key]
             else:
                 own.pop(key, None)
-        if "env" in result:
-            if result["env"] or own.get("env") == "":
-                own["env"] = result["env"]
-            else:
-                own.pop("env", None)
+        for key in ("env", "ro_folders"):
+            if key in result:
+                if result[key] or own.get(key) == "":
+                    own[key] = result[key]
+                else:
+                    own.pop(key, None)
         if "gamescope_resolution" in result and "resolution" not in result.get("inherit", "").split(","):
             width, _, height = result["gamescope_resolution"].partition("x")
             own["gamescope_args"] = " ".join(
@@ -658,6 +671,13 @@ class Preferences:
         if self.split_controls and any(c < " " or c == "\x7f" for c in self.values.get("x11_exe", "")):
             return "The X11 executable cannot contain tabs, line breaks or other control characters."
         return None
+
+    @property
+    def inherited_folders(self):
+        """The defaults' folders, which a game with none of its own gets."""
+        if self.scope != "game" or "all" not in self.files:
+            return ""
+        return folders_lines(self.files["all"].get("ro_folders", ""))
 
     @property
     def split_controls(self):
@@ -1063,6 +1083,9 @@ class Dialog:
         add = Gtk.Button(label="Add folder…", halign=Gtk.Align.START)
         add.connect("clicked", self.add_folder)
         self.rows["ro_folders"].get_child().append(add)
+        self.folders_note = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        self.folders_note.add_css_class("dim-label")
+        self.rows["ro_folders"].get_child().append(self.folders_note)
         self.security_group = self.section("Sandbox protections", "Saved choices override environment variables. "
                      "Unset game choices use the defaults, then the environment. "
                      "Without a uid choice, an existing sandbox keeps its previous backend. "
@@ -1093,22 +1116,37 @@ class Dialog:
 
     def add_folder(self, *_):
         """Pick a folder and add it as a line of its own."""
-        chooser = self.Gtk.FileDialog(title="Folder the game can read")
+        Gtk, title = self.Gtk, "Folder the game can read"
 
-        def chosen(dialog, answer):
-            try:
-                folder = dialog.select_folder_finish(answer)
-            except Exception:  # dismissed, or the picker failed: nothing to add
-                return
+        def add(folder):
             path = folder.get_path() if folder is not None else None
             if not path:
                 return
             buffer = self.widgets["ro_folders"].get_buffer()
             text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), False)
-            if path not in [line.strip() for line in text.splitlines()]:
+            if path not in text.splitlines():
                 buffer.set_text(text.rstrip("\n") + ("\n" if text.strip() else "") + path)
 
-        chooser.select_folder(self.body.get_root(), None, chosen)
+        if hasattr(Gtk, "FileDialog"):        # GTK 4.10 and newer
+            def chosen(dialog, answer):
+                try:
+                    folder = dialog.select_folder_finish(answer)
+                except Exception:  # dismissed, or the picker failed: nothing to add
+                    return
+                add(folder)
+            Gtk.FileDialog(title=title).select_folder(self.body.get_root(), None, chosen)
+            return
+
+        def response(dialog, code):
+            folder = dialog.get_file() if code == Gtk.ResponseType.ACCEPT else None
+            dialog.destroy()
+            self.folder_chooser = None
+            add(folder)
+        # Kept, or it is collected before the answer comes.
+        self.folder_chooser = Gtk.FileChooserNative.new(
+            title, self.body.get_root(), Gtk.FileChooserAction.SELECT_FOLDER, "Select", "Cancel")
+        self.folder_chooser.connect("response", response)
+        self.folder_chooser.show()
 
     def require_changed(self, key, wanted):
         if not self.updating:
@@ -1198,6 +1236,10 @@ class Dialog:
         self.rows["mac_vendor"].set_visible(self.state.lan_controls)
         for key in ("hosts", "hosts_writable"):
             self.rows[key].set_visible(self.state.hosts_controls)
+        inherited = self.state.inherited_folders
+        self.folders_note.set_label("Left empty, the game gets the defaults' folders:\n" + inherited
+                                    if inherited else "")
+        self.folders_note.set_visible(bool(inherited))
         self.note.set_label("MangoHud is unavailable with NW.js." if self.state.engine == "nwjs" else "")
         self.note.set_visible(self.state.engine == "nwjs")
 

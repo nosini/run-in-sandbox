@@ -1309,10 +1309,10 @@ pref_flags() {
         [ "$(cfg_get hosts_writable 0)" = 1 ] && FLAG+=( --hosts-writable )
     fi
     # ro_folders=DIR:DIR... -- one --ro-folder each, separated as in PATH.
+    # Names as written: a folder's may begin or end with a space.
     IFS=: read -r -a folders <<<"$(cfg_get ro_folders "")"
     for e in ${folders[@]+"${folders[@]}"}; do
-        e="${e#"${e%%[![:space:]]*}"}"; e="${e%"${e##*[![:space:]]}"}"
-        [ -z "$e" ] || FLAG+=( "--ro-folder=$e" )
+        [ -z "${e//[[:space:]]/}" ] || FLAG+=( "--ro-folder=$e" )
     done
     # Native programs only. The .NET runtime is opt-in, and only for a program
     # recognised as needing it.
@@ -1493,7 +1493,7 @@ PY
 
     bools="wayland wayland_x11 host_x11 mangohud hdr gamescope net launch_with mod_loaders steam hide_tray nwjs casefold webgl save_slots text_hook kawariki proton
            dotnet lan mac_vendor private_hosts hosts_writable"
-    optional="with_proton lan_allow hosts x11_exe x11_backend require ro_folders"
+    optional="with_proton lan_allow hosts x11_exe x11_backend require"
     security="$SECURITY_PREF_KEYS"
     mkdir -p "$(dirname "$TARGET")" || { echo "Cannot create $(dirname "$TARGET")" >&2; exit 1; }
     tmp="$(mktemp "$(dirname "$TARGET")/.$(basename "$TARGET").tmp.XXXXXX")" \
@@ -1531,25 +1531,28 @@ PY
             fi
             printf '%s=%s\n' "$key" "$value"
         done
-        # The manager edits this file's own variables; an empty list leaves a
-        # game with the defaults' ones, unless the file already said "none".
-        if [ "${RESULT[env]+set}" ]; then
-            env_out="${RESULT[env]}"
-            if [ -n "$env_out" ] || { v="$(file_get "$TARGET" env)" && [ -z "$v" ]; }; then
-                printf 'env=%s\n' "$env_out"
+        # The windows edit this file's own variables and folders; an empty
+        # list leaves a game with the defaults' ones, unless the file already
+        # said "none".
+        for key in env ro_folders; do
+            if [ "${RESULT[$key]+set}" ]; then
+                env_out="${RESULT[$key]}"
+                if [ -n "$env_out" ] || { v="$(file_get "$TARGET" "$key")" && [ -z "$v" ]; }; then
+                    printf '%s=%s\n' "$key" "$env_out"
+                fi
+            else
+                # An explicit empty one in the file says "none", and must stay
+                # that way; a key that is absent stays absent.
+                if env_out="$(file_get "$TARGET" "$key")"; then printf '%s=%s\n' "$key" "$env_out"; fi
             fi
-        else
-            # An explicit empty env= in the file says "none", and must stay
-            # that way; a key that is absent stays absent.
-            if env_out="$(file_get "$TARGET" env)"; then printf 'env=%s\n' "$env_out"; fi
-        fi
+        done
         # Keys this window does not know -- hand-written, or newer -- stay.
         if [ -f "$TARGET" ]; then
             while IFS= read -r line || [ -n "$line" ]; do
                 [[ "$line" == *=* ]] || continue
                 key="${line%%=*}"; key="${key//[[:space:]]/}"
                 [[ "$key" =~ ^[a-z][a-z_0-9]*$ ]] || continue
-                [[ " $bools $optional $security gamescope_args env " == *[[:space:]]"$key"[[:space:]]* ]] && continue
+                [[ " $bools $optional $security gamescope_args env ro_folders " == *[[:space:]]"$key"[[:space:]]* ]] && continue
                 printf '%s\n' "$line"
             done < "$TARGET"
         fi
