@@ -55,6 +55,7 @@ PLAIN = {
     "mod_loaders": "proton_controls",
     "steam": "proton_controls",
     "hide_tray": "proton_controls",
+    "gamescope_frames": "gamescope_frames_controls",
     "dotnet": "dotnet_controls",
     "lan": "lan_controls",
     "mac_vendor": "lan_controls",
@@ -693,6 +694,11 @@ class Preferences:
         return self.display in ("x11", "wayland-gamescope") or (
             self.display == "wayland-x11" and self.values["x11_backend"] == "gamescope")
 
+    @property
+    def gamescope_frames_controls(self):
+        """Only Proton under gamescope drops window frames."""
+        return self.proton_controls and self.uses_gamescope
+
     def set_runtime(self, runtime):
         inherited = self.inherits("display")
         self.runtime = runtime
@@ -1032,6 +1038,10 @@ class Dialog:
                     lambda widget, *_: self.set_value("steam", "1" if widget.get_active() else "0"))
         self.switch("hide_tray", "Hide Wine's tray icon window", self.state.values.get("hide_tray") == "1",
                     lambda widget, *_: self.set_value("hide_tray", "1" if widget.get_active() else "0"))
+        self.switch("gamescope_frames",
+                    "Keep menu bars under gamescope (not with the Steam stand-in)",
+                    self.state.values.get("gamescope_frames") == "1",
+                    lambda widget, *_: self.set_value("gamescope_frames", "1" if widget.get_active() else "0"))
         nwjs = list(dict.fromkeys(["auto", *request.get("nwjs_versions", [])]))
         pinned = self.state.values["nwjs"]
         if pinned not in nwjs:
@@ -1223,6 +1233,7 @@ class Dialog:
         self.rows["mod_loaders"].set_visible(self.state.proton_controls)
         self.rows["steam"].set_visible(self.state.proton_controls)
         self.rows["hide_tray"].set_visible(self.state.proton_controls)
+        self.rows["gamescope_frames"].set_visible(self.state.gamescope_frames_controls)
         for key in ("nwjs", "casefold", "webgl", "save_slots", "text_hook"):
             self.rows[key].set_visible(self.state.nwjs_controls)
         self.rows["kawariki"].set_visible(self.state.mkxp_controls)

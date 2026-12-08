@@ -1245,7 +1245,7 @@ class CompletionTests(ScriptTestCase):
                                        "sandbox-game", "--name=foo", "--"),
                          ["--wayland", "--wayland-x11", "--x11-backend", "--x11-exe",
                           "--gamescope", "--host-x11", "--headless", "--proton",
-                          "--mod-loaders", "--steam", "--hide-tray", "--mkxp",
+                          "--mod-loaders", "--steam", "--hide-tray", "--gamescope-frames", "--mkxp",
                           "--nwjs-version", "--pgmmv", "--renpy", "--godot", "--dotnet", "--with-proton",
                           "--net", "--allow-lan", "--lan", "--mac-vendor", "--hosts",
                           "--add-host", "--hosts-writable", "--ro", "--ro-folder", "--require",

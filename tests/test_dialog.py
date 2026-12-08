@@ -512,6 +512,22 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertNotIn("hdr", state.result())
         self.assertEqual(Preferences({"engine": "native", "values": {}}).result()["hdr"], "0")
 
+    def test_gamescope_frames_is_offered_for_proton_under_gamescope(self):
+        state = Preferences({"engine": "proton", "values": {"gamescope_frames": "1"}})
+        self.assertEqual(state.display, "x11")
+        self.assertEqual(state.result()["gamescope_frames"], "1")
+        state.display = "wayland-x11"
+        self.assertEqual(state.result()["gamescope_frames"], "1")
+        # Without gamescope it is hidden, and the saved value left alone.
+        state.values["x11_backend"] = "satellite"
+        self.assertNotIn("gamescope_frames", state.result())
+        for display in ("wayland", "host-x11"):
+            state.display = display
+            self.assertNotIn("gamescope_frames", state.result())
+        # Other engines never run Proton's Wine.
+        state = Preferences({"engine": "nwjs", "values": {"gamescope_frames": "1"}})
+        self.assertNotIn("gamescope_frames", state.result())
+
     def test_switching_runtime_preserves_edits_and_omits_hidden_settings(self):
         state = Preferences({"engine": "nwjs", "can_proton": True, "values": {
             "mangohud": "1", "proton": "GE-Test", "casefold": "0", "webgl": "vulkan", "steam": "1",

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # sandbox-game [--wayland] [--name NAME] [--mangohud] [--gamescope[=ARGS]]
-#              [--hdr] [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]|--mkxp[=DIR]|--pgmmv[=DIR]
+#              [--hdr] [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]
+#              [--gamescope-frames]|--mkxp[=DIR]|--pgmmv[=DIR]
 #              |--renpy[=SDK]|--godot[=RUNTIME]] GAMEDIR CMD...
 #   Runs CMD inside an isolated bwrap sandbox:
 #     - no network (--unshare-all includes the net namespace), unless --net
@@ -78,6 +79,13 @@
 #               builds with umu's non-Steam mode start CMD with plain Wine.
 #   --hide-tray with --proton: hide the window Wine opens for tray icons when
 #               it has no tray to put them in (ShowSystray=0 in the prefix).
+#   --gamescope-frames  with --proton: keep windows' menu bars under
+#               gamescope. Proton's Wine drops every window's frame there, a
+#               game's menu bar (File, System, Quick Save...) with it, unless
+#               SteamGameId names one of the few games it spares; this names
+#               one (see "proton"). Not with --steam, where that ID would also
+#               tell steam.exe which Steam game this is, and only where
+#               gamescope is the X server -- elsewhere nothing drops frames.
 #   --mkxp      run an RPG Maker XP/VX/VX Ace game natively under mkxp-z, no
 #               Wine involved. CMD is optional and normally omitted: the
 #               runtime is the program. =DIR names the mkxp-z install, else
@@ -1453,6 +1461,7 @@ Runtimes
   --steam               with --proton: start it through Proton's steam.exe,
                         as Steam does, rather than as a non-Steam program
   --hide-tray           with --proton: hide Wine's window for tray icons
+  --gamescope-frames    with --proton: keep windows' menu bars under gamescope
   --mkxp[=DIR]          RPG Maker XP/VX/VX Ace under mkxp-z; CMD optional
   --nwjs-version=VER    the NW.js build for an MV/MZ game, by version
                         ($NWJS_DIR wins); used by "Sandbox game"
@@ -1550,7 +1559,7 @@ need_value() {                        # $1 = value, $2 = message
 # MHUD, not MANGOHUD: that name belongs to MangoHud's own env var, and writing
 # to it here would switch the overlay off for anyone who exports MANGOHUD=1.
 WAYLAND=0; NAME=""; EXTRA_RO=(); PROTON_SPEC=""; MKXP_SPEC=""; NWJS_SPEC=""; PGMMV_SPEC=""; RENPY_SPEC=""; GODOT_SPEC=""; MHUD=0; PRINT_NAME=0
-GS=0; GS_ARGS=(); ENV_ARGS=(); HOST_X11=0; HEADLESS=0; NET=0; MODS=0; STEAM=0; HIDE_TRAY=0; MAC_VENDOR=0
+GS=0; GS_ARGS=(); ENV_ARGS=(); HOST_X11=0; HEADLESS=0; NET=0; MODS=0; STEAM=0; HIDE_TRAY=0; GS_FRAMES=0; MAC_VENDOR=0
 WAYLAND_X11=0; X11_EXE=""; HDR=0; X11_BACKEND=gamescope; X11_BACKEND_SET=0; GS_SET=0
 DOTNET_SPEC=""; WITH_PROTON_SPEC=""; LAN_ALLOW=(); LAN_ALL=0; HOSTS=0; HOSTS_RW=0; HOSTS_ADD=()
 RO_FOLDERS=()
@@ -1610,6 +1619,7 @@ while [ "$#" -gt 0 ]; do
         --mod-loaders) MODS=1; shift ;;
         --steam)     STEAM=1; shift ;;
         --hide-tray) HIDE_TRAY=1; shift ;;
+        --gamescope-frames) GS_FRAMES=1; shift ;;
         --mkxp)      MKXP_SPEC="auto"; shift ;;
         --mkxp=*)    MKXP_SPEC="${1#--mkxp=}"; MKXP_SPEC="${MKXP_SPEC:-auto}"; shift ;;
         --nwjs-version) need_args "$#" 2 "--nwjs-version needs a version (--nwjs-version=VERSION for one starting with -)"
@@ -1686,6 +1696,8 @@ case "$X11_BACKEND" in gamescope|satellite) ;; *)
     echo "--steam is for Windows games: it needs --proton" >&2; exit 1; }
 [ "$HIDE_TRAY" = 0 ] || [ -n "$PROTON_SPEC" ] || {
     echo "--hide-tray is for Windows games: it needs --proton" >&2; exit 1; }
+[ "$GS_FRAMES" = 0 ] || [ -n "$PROTON_SPEC" ] || {
+    echo "--gamescope-frames is for Windows games: it needs --proton" >&2; exit 1; }
 [ -z "$WITH_PROTON_SPEC" ] || [ -z "$PROTON_SPEC" ] || {
     echo "--with-proton is for native programs; --proton already brings Proton along" >&2; exit 1; }
 [ "$NET" = 1 ] || { [ "${#LAN_ALLOW[@]}" = 0 ] && [ "$LAN_ALL" = 0 ]; } || {
@@ -2035,6 +2047,18 @@ OUTER_DISPLAY="$GS"
 if [ "$HDR" = 1 ] && [ "$HOST_X11" = 1 ]; then
     echo "sandbox-game: note: X11 has no HDR; --hdr does nothing with --host-x11" >&2
     HDR=0
+fi
+# Only gamescope makes Proton drop window frames, and with --steam the ID that
+# stops it would also tell steam.exe which Steam game this is (see "proton").
+# A note, not a refusal: a default asking for it must not stop other games.
+if [ "$GS_FRAMES" = 1 ] && [ "$STEAM" = 1 ]; then
+    echo "sandbox-game: note: --gamescope-frames does nothing with --steam: its SteamGameId" \
+         "would also tell Proton's steam.exe which Steam game this is" >&2
+    GS_FRAMES=0
+elif [ "$GS_FRAMES" = 1 ] && [ "$GS" = 0 ]; then
+    echo "sandbox-game: note: --gamescope-frames does nothing without gamescope:" \
+         "only there does Proton drop window frames" >&2
+    GS_FRAMES=0
 fi
 
 # Only stdin, stdout and stderr go into the sandbox. bwrap passes on every
@@ -2672,6 +2696,18 @@ if [ -n "$PROTON_SPEC" ]; then
     # With WINE_WMCLASS it is steam_app_ and that; the manager's shortcuts
     # name steam_app_NAME as their StartupWMClass. --env still wins.
     PROTON_ARGS+=( --setenv WINE_WMCLASS "$NAME" )
+    # Under gamescope (window manager "steamcompmgr") Proton's Wine makes every
+    # window's frame zero -- win32u's adjust_window_rect and WM_NCCALCSIZE
+    # handling, its "gamescope undecorated windows hack" -- so the window is
+    # the client area alone: no title bar, and no menu bar either, which some
+    # games keep commands in. There is no switch for it, only a list of
+    # SteamGameIds spared. 613830 (CHRONO TRIGGER, Proton bug 25747) is in
+    # both places in Valve's Proton 10 and in the CachyOS Wine that DWProton
+    # 11.0-16 builds on, where nothing else reads that ID, nor does Proton's
+    # script. ProtonFixes goes by UMU_ID first, which non-Steam mode sets, and
+    # has no fix for it anyway. Proton's log becomes steam-613830.log.
+    # --env still wins.
+    [ "$GS_FRAMES" = 0 ] || PROTON_ARGS+=( --setenv SteamGameId 613830 )
     # Mod loaders get into a game through a DLL named after a system one,
     # dropped beside the .exe: BepInEx's winhttp.dll, MelonLoader's
     # version.dll, UE4SS's dwmapi.dll, an ASI loader's dinput8.dll. Windows

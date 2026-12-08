@@ -504,6 +504,20 @@ setting applies from the first launch after the prefix exists. Turning it off
 removes that value again, but one set by hand, for example with
 `regedit`, stays.
 
+Under gamescope, Proton removes every window's frame: a Windows game's window
+is shown without its title bar and also without its menu bar. Some games,
+visual novels in particular, keep commands such as saving and loading in that
+menu bar. Turn on **Keep menu bars under gamescope**
+(`gamescope_frames=1`, or `--gamescope-frames`) to keep it. Gamescope draws no
+title bars of its own, so only the menu bar comes back. Proton has no setting
+for this and spares only a short list of Steam games, by their app ID. The
+option gives the game the app ID of one of them (`SteamGameId=613830`); in the
+Proton builds checked, nothing else reads that ID. Proton's log, when enabled,
+is then named `steam-613830.log`. The option applies only where gamescope is
+the X server, and not together with **Start through Proton's Steam stand-in**,
+where the ID would also name the Steam game that `steam.exe` stands in for. A
+`SteamGameId` set in the game's environment still takes precedence.
+
 Proton's Wine gives every game's windows the same app ID, `steam_proton`, so
 the desktop cannot tell which game a window belongs to. The sandbox sets
 `WINE_WMCLASS` to the sandbox name, which builds that read it, such as
@@ -1060,7 +1074,8 @@ sandbox-game [--wayland] [--name NAME] [--mangohud] [--gamescope[=ARGS]]
              [--dotnet[=DIR]] [--with-proton[=VER]] [--net [--allow-lan LIST|--lan]]
              [--hosts] [--add-host "ADDR NAME..."] [--hosts-writable]
              [--nwjs-version=VER]
-             [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]|--mkxp[=DIR]|--pgmmv[=DIR]|--renpy[=SDK]|--godot[=RUNTIME]]
+             [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray] [--gamescope-frames]
+              |--mkxp[=DIR]|--pgmmv[=DIR]|--renpy[=SDK]|--godot[=RUNTIME]]
              GAMEDIR CMD...
 sandbox-game --stop NAME | --stop-all
 sandbox-game --list | --reset-install NAME | --remove-prefix NAME | --delete NAME | --list-nwjs
@@ -1109,6 +1124,7 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--mod-loaders` | with `--proton`: load the mod loader a game ships, such as BepInEx; see [Mods](#mods-bepinex-melonloader-and-other-dll-loaders) |
 | `--steam` | with `--proton`: start the program through Proton's `steam.exe`, as Steam does, instead of as a non-Steam program; see [Windows games — Proton](#windows-games--proton) |
 | `--hide-tray` | with `--proton`: keep closed the window Wine shows tray icons in; see [Windows games — Proton](#windows-games--proton) |
+| `--gamescope-frames` | with `--proton`: keep windows' menu bars under gamescope, which Proton otherwise removes; see [Windows games — Proton](#windows-games--proton) |
 | `--mkxp[=DIR]` | run an RGSS game natively under mkxp-z; Kawariki is used when installed and `kawariki=1` |
 | `--nwjs-version=VER` | the NW.js build for an RPG Maker MV/MZ game, by the version in its directory name; `NWJS_DIR` still wins |
 | `--pgmmv[=DIR]` | run a Pixel Game Maker MV game natively; `CMD` is optional and supplies extra player arguments |
@@ -2220,6 +2236,7 @@ net=0|1
 mod_loaders=0|1
 steam=0|1
 hide_tray=0|1
+gamescope_frames=0|1
 launch_with=auto|proton
 nwjs=auto|<version>
 casefold=0|1

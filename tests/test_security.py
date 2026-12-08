@@ -1927,6 +1927,12 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--hide-tray", recorded.read_text().splitlines())
+        self.assertNotIn("--gamescope-frames", recorded.read_text().splitlines())
+        (config / name).write_text("gamescope_frames=1\n")
+        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--gamescope-frames", recorded.read_text().splitlines())
 
     def test_nwjs_runs_under_the_games_name_without_a_copy(self):
         # The runtime's nw, under the game's name beside links to the rest of
@@ -4248,6 +4254,44 @@ main().catch((error) => { console.error(error); process.exit(1); });
         # X11 has none: said, and left out.
         self.assertEqual(setenv(self.recorded_args("--hdr", "--host-x11"), "DXVK_HDR"), [])
         self.assertIn("X11 has no HDR", self.cli("--hdr", "--host-x11", self.game, "/bin/true").stderr)
+
+    def test_gamescope_frames_spares_menu_bars_only_under_gamescope(self):
+        # Under gamescope Proton's Wine drops every window's frame, menu bar
+        # included, except for a few SteamGameIds; the option names one of them.
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        use = "--proton=" + str(proton)
+
+        def game_ids(*options):
+            args = self.recorded_args(use, *options)
+            return [args[i + 2] for i, a in enumerate(args)
+                    if a == "--setenv" and args[i + 1] == "SteamGameId"]
+
+        self.assertEqual(game_ids("--gamescope-frames"), ["613830"])
+        self.assertEqual(game_ids("--gamescope-frames", "--gamescope=-f -W 1920 -H 1080"), ["613830"])
+        # Split display: the launchers' X11 windows are in gamescope.
+        self.assertEqual(game_ids("--gamescope-frames", "--wayland-x11"), ["613830"])
+        self.assertEqual(game_ids(), [])
+        # A game's own --env still wins.
+        self.assertEqual(game_ids("--gamescope-frames", "--env=SteamGameId=1"), ["613830", "1"])
+        # Nothing drops frames without gamescope: said, and left out.
+        self.assertEqual(game_ids("--gamescope-frames", "--wayland"), [])
+        self.assertIn("without gamescope",
+                      self.cli(use, "--gamescope-frames", "--wayland", self.game, "/bin/true").stderr)
+        for name in ("xwayland-satellite", "Xwayland"):
+            executable = self.base / "bin" / name
+            executable.write_text("#!/bin/sh\nexit 99\n")
+            executable.chmod(0o755)
+        self.assertEqual(game_ids("--gamescope-frames", "--wayland-x11", "--x11-backend=satellite"), [])
+        # With steam.exe the ID would also say which Steam game this is.
+        self.assertEqual(game_ids("--gamescope-frames", "--steam"), [])
+        self.assertIn("does nothing with --steam",
+                      self.cli(use, "--gamescope-frames", "--steam", self.game, "/bin/true").stderr)
+        result = self.cli("--headless", "--gamescope-frames", self.game, "/bin/true", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("needs --proton", result.stderr)
 
     def test_split_display_keeps_gamescope_windowed(self):
         proton = self.base / "proton"
