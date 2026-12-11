@@ -461,6 +461,10 @@ class KiriKiriPrepTests(unittest.TestCase):
 
     def test_saves_in_a_folder_overlayfs_cannot_rename_are_moved_piece_by_piece(self):
         write_xp3(self.game / "data.xp3", {"startup.tjs": STARTUP}, xor=True)
+        proton = self.game / "savedata"
+        (proton / "slot1").mkdir(parents=True)
+        (proton / "slot1" / "data0.bmp").write_bytes(b"old proton")
+        os.utime(proton / "slot1", ns=(1, 1))
         native = self.game / "data" / "savedata"
         (native / "slot1").mkdir(parents=True)
         (native / "slot1" / "data0.bmp").write_bytes(b"save")
@@ -473,6 +477,8 @@ class KiriKiriPrepTests(unittest.TestCase):
         with patch.object(prep.os, "rename", lower_layer):
             self.prepare()
         self.assertEqual((self.game / "savedata" / "slot1" / "data0.bmp").read_bytes(), b"save")
+        self.assertEqual((self.game / "savedata" / "slot1.proton" / "data0.bmp").read_bytes(),
+                         b"old proton")
         self.assertTrue(native.is_symlink())
 
     def test_install_option_reaches_the_command_line(self):

@@ -1168,6 +1168,14 @@ class GetRuntimeTests(unittest.TestCase):
                 lines = [line.split("\t") for line in self.run_tool("--list").stdout.splitlines()]
                 self.assertIn(["kirikiri", "local", "ready", "binary", str(elsewhere.parent), "0"], lines)
                 self.env = env
+        # Relative bare filename in KRKRSDL3 still reports its folder path.
+        env = dict(self.env, KRKRSDL3="krkrsdl3")
+        result = subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), "--list"],
+                                env=env, capture_output=True, text=True, timeout=60,
+                                cwd=elsewhere.parent)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = [line.split("\t") for line in result.stdout.splitlines()]
+        self.assertIn(["kirikiri", "local", "ready", "binary", str(elsewhere.parent), "0"], lines)
         # Installed here: removable.
         self.assertEqual(self.run_tool("kirikiri", str(self.kirikiri_binary())).returncode, 0)
         lines = [line.split("\t") for line in self.run_tool("--list").stdout.splitlines()]

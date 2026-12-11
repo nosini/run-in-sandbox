@@ -755,8 +755,7 @@ def share_saves(game_fd):
                             theirs = None
                         if theirs is not None:
                             if mine.st_mtime_ns > theirs.st_mtime_ns:
-                                os.rename(name, spare_name(shared, name, "proton"),
-                                          src_dir_fd=shared, dst_dir_fd=shared)
+                                move(shared, name, shared, spare_name(shared, name, "proton"))
                             else:
                                 move(native, name, shared, spare_name(shared, name, "native"))
                                 continue

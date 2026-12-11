@@ -1004,7 +1004,7 @@ def installed():
     _, out = lib("find_kirikiri_runtime || true")
     runtime = out.strip()
     if runtime:
-        folder = os.path.dirname(runtime)
+        folder = os.path.dirname(os.path.abspath(runtime))
         found.append(dict(engine="kirikiri", version="local", status="ready",
                           kind="binary", folder=folder,
                           removable=removable(folder) and os.path.basename(runtime) == "krkrsdl3"
