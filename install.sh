@@ -63,6 +63,7 @@ each() {
     "$@" 644 nwjs-save-slots.js       "$HELPERS"
     "$@" 644 nwjs-text-hook.js        "$HELPERS"
     "$@" 644 sandbox-evb-unpack       "$HELPERS"
+    "$@" 644 sandbox-kirikiri-prep    "$HELPERS"
     "$@" 644 sandbox-godot-pack       "$HELPERS"
     "$@" 644 renpy-release-key.asc    "$HELPERS"
     "$@" 755 "Sandbox game"             "$SCRIPTS"

@@ -2025,13 +2025,15 @@ fi
 # match: only where the runtime is and which directory under /game holds the
 # data. Packed games keep startup.tjs inside data.xp3, which the engine reads
 # in place; loose trees keep it at the top or in data/.
-KIRI_FILE=""; KIRI_DATA=""
+KIRI_FILE=""; KIRI_PREP=""
 if [ -n "$KIRI_SPEC" ]; then
     is_kirikiri "$GAMEDIR" || {
         echo "--kiri is for a KiriKiri game: data.xp3, any .xp3, or a loose" >&2
         echo "startup.tjs at the top or in data/: $GAMEDIR" >&2
         exit 1; }
-    if [ -f "$GAMEDIR/data/startup.tjs" ]; then KIRI_DATA=data; else KIRI_DATA=.; fi
+    KIRI_PREP="$(helper sandbox-kirikiri-prep)"
+    [ -n "$KIRI_PREP" ] || {
+        echo "sandbox-kirikiri-prep not found; run install.sh" >&2; exit 1; }
     if [ "$KIRI_SPEC" != auto ]; then
         KIRI_FILE=$KIRI_SPEC
     else
@@ -3265,16 +3267,23 @@ fi
 # ---- KiriKiri --------------------------------------------------------------
 KIRI_ARGS=()
 if [ -n "$KIRI_SPEC" ]; then
-    KIRI_ARGS+=( --ro-bind "$KIRI_FILE" /game/krkrsdl3 )
+    KIRI_ARGS+=( --ro-bind "$KIRI_FILE" /game/krkrsdl3
+                 --ro-bind "$KIRI_PREP" /game/.sandbox-kirikiri-prep )
     for ((i = 2; i < ${#KIRI_ARGS[@]}; i += 3)); do
         bind_target_safe "${KIRI_ARGS[i]#/game/}" "$CAP/overlay/rw" "$GAMEDIR" || {
             echo "--kiri: /game/krkrsdl3 is reached through a symbolic link in the" >&2
             echo "game folder or in what the game wrote ($CAP/overlay/rw); not starting it" >&2
             exit 1; }
     done
-    kiri_data=/game
-    [ "$KIRI_DATA" = data ] && kiri_data=/game/data
-    set -- /game/krkrsdl3 "$kiri_data" "$@"
+    # Prepare inside the sandbox first: unpacking, the adler-XOR repacks and
+    # the .cf/default.ttf workarounds all land in the capture's overlay, never
+    # in the game folder. The marker it writes makes later runs do nothing.
+    set -- /bin/sh -c '
+        prep=/game/.sandbox-kirikiri-prep
+        if [ -x "$prep" ]; then python3 -I "$prep" /game || exit $?; fi
+        if [ -f /game/data/startup.tjs ]; then dir=/game/data; else dir=/game; fi
+        exec /game/krkrsdl3 "$dir" "$@"
+    ' sh "$@"
 fi
 
 # What PATH the game gets; .NET and the pkexec stand-in add to it below.
