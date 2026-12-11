@@ -301,6 +301,21 @@ esac
         with self.assertRaisesRegex(RuntimeError, "^sandbox-game-lib not found$"):
             need("Broken")
 
+    def test_games_that_may_need_a_downloadable_runtime(self):
+        library = self.library
+        games = self.home / "games"
+        (games / "Visual" / "data").mkdir(parents=True)
+        (games / "Visual" / "data.xp3").write_bytes(b"XP3")
+        (games / "Plain").mkdir()
+        kiri, plain = dict(directory=str(games / "Visual")), dict(directory=str(games / "Plain"))
+        for runtime in (library.RENPY_PROTON, library.GODOT_PROTON):
+            self.assertTrue(library.may_need_runtime(plain, runtime))
+        # A KiriKiri game under Proton: krkrsdl3 would run it.
+        self.assertTrue(library.may_need_runtime(kiri, library.RUNTIMES["proton"]))
+        self.assertFalse(library.may_need_runtime(plain, library.RUNTIMES["proton"]))
+        self.assertFalse(library.may_need_runtime(kiri, library.RUNTIMES["kiri"]))
+        self.assertFalse(library.may_need_runtime(dict(directory=""), library.RUNTIMES["proton"]))
+
     def test_runtime_downloads_of_one_version_share_a_key(self):
         key = core.Library.runtime_key
         self.assertEqual({key("godot", version) for version in
@@ -321,6 +336,8 @@ esac
         self.assertEqual(key("godot", "4.3-STABLE"), ("godot", "4.3"))
         self.assertEqual(key("godot", "٤.٣"), ("godot", "٤.٣"))
         self.assertEqual(key("renpy", "nonsense"), ("renpy", "nonsense"))
+        # krkrsdl3 has one download, its latest release, however it is named.
+        self.assertEqual({key("kirikiri", version) for version in ("-", "", "v1")}, {("kirikiri", "-")})
 
     def test_runtime_downloads_report_progress_and_failures(self):
         library = self.fake_runtime_tool()
@@ -332,6 +349,11 @@ esac
             library.download_runtime("godot", "9.9")
         with self.assertRaises(ValueError):
             library.download_runtime("unity", "6")
+        # krkrsdl3's latest release: no version goes to the tool.
+        seen.clear()
+        library.download_runtime("kirikiri", "-", lambda *args: seen.append(args))
+        self.assertEqual(seen[-1], (None, None, "Installed it"))
+        self.assertIn(f"{self.home / 'data'}|--progress kirikiri\n", (self.home / "calls").read_text())
         library.remove_runtime("/x/ok")
         with self.assertRaisesRegex(RuntimeError, "not a runtime this can remove"):
             library.remove_runtime("/x/other")

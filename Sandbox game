@@ -566,7 +566,7 @@ elif [ -n "$GODOT_MISSING" ]; then
 elif [ "$KIRI_MISSING" = 1 ]; then
     # A KiriKiri game runs on krkrsdl3 once it is installed; until then,
     # Proton runs its Windows .exe.
-    msg "Launching ${BASE} under Proton. To run it natively instead, install the KiriKiri engine krkrsdl3 with: sandbox-get-runtime kirikiri FILE_OR_URL"
+    msg "Launching ${BASE} under Proton. To run it natively instead, install the KiriKiri engine krkrsdl3 with: sandbox-get-runtime kirikiri"
 else
     msg "Launching ${BASE}…"
 fi

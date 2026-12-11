@@ -2044,7 +2044,7 @@ if [ -n "$KIRI_SPEC" ]; then
         KIRI_FILE="$(find_kirikiri_runtime || true)"
     fi
     if [ -z "$KIRI_FILE" ] || [ ! -f "$KIRI_FILE" ] || [ ! -x "$KIRI_FILE" ]; then
-        echo "no krkrsdl3 runtime found. Install it with: sandbox-get-runtime kirikiri FILE_OR_URL," >&2
+        echo "no krkrsdl3 runtime found. Install it with: sandbox-get-runtime kirikiri," >&2
         echo "put it on PATH, or set KRKRSDL3=/path/to/krkrsdl3" >&2
         exit 1
     fi

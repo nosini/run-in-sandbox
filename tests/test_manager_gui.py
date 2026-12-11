@@ -1132,6 +1132,140 @@ sys.exit(code)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Engine runtimes passed", result.stdout)
 
+    def test_krkrsdl3_from_a_kirikiri_games_page_then_update_in_engines(self):
+        try:
+            import gi
+            gi.require_version("Gtk", "4.0")
+            gi.require_version("Adw", "1")
+        except (ImportError, ValueError):
+            self.skipTest("GTK 4 and libadwaita are not installed")
+        import hashlib
+        import json
+        import threading
+        sys.path.insert(0, str(ROOT / "tests"))
+        from test_get_runtime import Site
+        from test_kirikiri_prep import STARTUP, write_xp3
+        site = Site()
+        url = f"http://127.0.0.1:{site.server_address[1]}"
+        engine = b"\x7fELF" + b"\1" * 60
+        name = f"krkrsdl3-linux-{os.uname().machine}"
+        site.files["/kiri/latest"] = json.dumps({"tag_name": "v1", "assets": [{
+            "name": name, "browser_download_url": f"{url}/kiri/download/v1/{name}",
+            "digest": "sha256:" + hashlib.sha256(engine).hexdigest()}]}).encode()
+        site.files[f"/kiri/download/v1/{name}"] = engine
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        script = r"""
+import os, runpy, sys, traceback
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk
+module = runpy.run_path(sys.argv[1])
+NATIVE, PROTON = "KiriKiri · krkrsdl3", "Windows program · Proton"
+stage = 0
+failure = []
+
+def children(widget):
+    yield widget
+    child = widget.get_first_child()
+    while child:
+        yield from children(child)
+        child = child.get_next_sibling()
+
+def row(widget, title):
+    return next((w for w in children(widget) if isinstance(w, Adw.ActionRow)
+                 and w.get_title() == title and w.get_visible()), None)
+
+def button(widget, label):
+    return next((w for w in children(widget) if isinstance(w, Gtk.Button)
+                 and w.get_label() == label), None)
+
+def tick():
+    global stage
+    app = Gio.Application.get_default()
+    if not app or not hasattr(app, "manager"):
+        return True
+    manager = app.manager
+    try:
+        if stage == 0:
+            entry = manager.library.add_existing(os.environ["NOVEL"])
+            manager.novel = entry["name"]
+            manager.reload(entry["name"])
+        elif stage == 1:
+            # Under Proton, the game's page offers krkrsdl3.
+            native = manager.selected and row(manager.overview, "Native Linux runtime")
+            if not native or "krkrsdl3" not in (native.get_subtitle() or ""):
+                return True
+            assert manager.rows[manager.novel].runtime == PROTON
+            button(native, "Download").emit("clicked")
+        elif stage == 2:
+            # Once it is in, the game runs on it and the offer is gone.
+            if manager.rows[manager.novel].runtime != NATIVE or manager.downloads:
+                return True
+            if row(manager.overview, "Native Linux runtime"):
+                return True
+            manager.engines()
+        elif stage == 3:
+            # Engines names the release, with Remove, and offers an update.
+            installed = manager.engines_body and row(manager.engines_body, "krkrsdl3 v1")
+            if not installed:
+                return True
+            assert button(installed, "Remove"), "no Remove"
+            latest = row(manager.engines_body, "Latest release")
+            assert latest and button(latest, "Update"), "no Update"
+            assert not row(manager.engines_body, "KiriKiri engine krkrsdl3"), "still listed as needed"
+            manager.engines_window.close()
+            manager.window.close()
+            print("KiriKiri runtime passed", flush=True)
+            return False
+        stage += 1
+        return True
+    except BaseException:
+        failure.append(traceback.format_exc())
+        app.quit()
+        return False
+
+def expired():
+    failure.append("Timed out at KiriKiri stage " + str(stage))
+    app = Gio.Application.get_default()
+    manager = getattr(app, "manager", None)
+    if manager is not None and getattr(manager, "novel", None):
+        failure.append("runtime: " + str(manager.rows[manager.novel].runtime))
+        if manager.engines_body is not None:
+            failure.append("engines: " + repr([(w.get_title(), w.get_subtitle())
+                                               for w in children(manager.engines_body)
+                                               if isinstance(w, Adw.ActionRow)]))
+    if app:
+        app.quit()
+    return False
+GLib.timeout_add(100, tick)
+GLib.timeout_add_seconds(40, expired)
+code = module["main"]()
+if failure:
+    print("\n".join(failure), file=sys.stderr)
+    sys.exit(1)
+sys.exit(code)
+"""
+        with tempfile.TemporaryDirectory(prefix="manager-kirikiri-") as temporary:
+            home = Path(temporary)
+            novel = home / "Games" / "Novel"
+            novel.mkdir(parents=True)
+            (novel / "Game.exe").write_bytes(b"MZ")
+            write_xp3(novel / "data.xp3", {"startup.tjs": STARTUP})
+            env = {**os.environ, "HOME": temporary, "XDG_CONFIG_HOME": str(home / ".config"),
+                   "XDG_DATA_HOME": str(home / ".local/share"), "NOVEL": str(novel),
+                   "SANDBOX_KIRIKIRI_RELEASES": f"{url}/kiri"}
+            for name in ("PROTON_DIR", "KRKRSDL3", "KRKRSDL3_URL", "no_proxy", "NO_PROXY",
+                         "http_proxy", "HTTP_PROXY"):
+                env.pop(name, None)
+            env["no_proxy"] = "127.0.0.1"
+            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+                                    env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("KiriKiri runtime passed", result.stdout)
+
     def test_download_shows_remove_windows_prefix_right_away(self):
         try:
             import gi

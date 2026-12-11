@@ -289,6 +289,7 @@ class GetRuntimeTests(unittest.TestCase):
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home),
                     "SANDBOX_GODOT_DOWNLOADS": f"{url}/godot",
                     "SANDBOX_RENPY_DOWNLOADS": f"{url}/renpy",
+                    "SANDBOX_KIRIKIRI_RELEASES": f"{url}/kiri",
                     "SANDBOX_RENPY_KEY": str(KEYS["renpy"]),
                     "SANDBOX_GODOT_PACK": str(ROOT / "sandbox-godot-pack")}
 
@@ -1101,6 +1102,90 @@ class GetRuntimeTests(unittest.TestCase):
         path = self.base / name
         path.write_bytes(b"\x7fELF" + b"\0" * 60)
         return path
+
+    def serve_kirikiri(self, tag, data, digest=True, machine=ARCH, listing=None):
+        """A release listing as GitHub's API gives it, and its engine."""
+        import json
+        url = f"http://127.0.0.1:{self.site.server_address[1]}"
+        name = f"krkrsdl3-linux-{machine}"
+        asset = {"name": name, "browser_download_url": f"{url}/kiri/download/{tag}/{name}"}
+        if digest is True:
+            asset["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+        elif digest:
+            asset["digest"] = digest
+        other = {"name": "SHA256SUMS", "browser_download_url": f"{url}/kiri/download/{tag}/SHA256SUMS"}
+        self.site.files["/kiri/latest"] = listing if listing is not None else \
+            json.dumps({"tag_name": tag, "assets": [other, asset]}).encode()
+        self.site.files[f"/kiri/download/{tag}/{name}"] = data
+
+    def downloads(self):
+        return [path for path, _ in self.site.requests if path.startswith("/kiri/download/")]
+
+    def test_kirikiri_latest_release_is_installed_once(self):
+        engine = b"\x7fELF" + b"\1" * 60
+        self.serve_kirikiri("v1", engine)
+        result = self.run_tool("--progress", "kirikiri")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Installed krkrsdl3 v1", result.stdout)
+        installed = self.data / "kirikiri" / "krkrsdl3"
+        self.assertEqual(installed.read_bytes(), engine)
+        self.assertTrue(os.access(installed, os.X_OK))
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), ["kirikiri"])
+        lines = [line.split("\t") for line in self.run_tool("--list").stdout.splitlines()]
+        self.assertIn(["kirikiri", "v1", "ready", "binary", str(self.data / "kirikiri"), "1"], lines)
+        # The same release again: nothing downloaded.
+        result = self.run_tool("kirikiri")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("v1, the latest release, is already installed", result.stdout)
+        self.assertEqual(len(self.downloads()), 1)
+        # A newer one replaces it.
+        self.serve_kirikiri("v2", engine + b"2")
+        result = self.run_tool("kirikiri")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(installed.read_bytes(), engine + b"2")
+        self.assertEqual((self.data / "kirikiri" / "release").read_text(), "v2\n")
+        # A game that needs it gets the release too, once.
+        game = self.base / "game"
+        game.mkdir()
+        (game / "startup.tjs").write_text("// start\r\n")
+        shutil.rmtree(self.data / "kirikiri")
+        result = self.run_tool(str(game))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Installed krkrsdl3 v2", result.stdout)
+        # A file of its own is no release: --list says local again.
+        self.assertEqual(self.run_tool("kirikiri", str(self.kirikiri_binary())).returncode, 0)
+        self.assertFalse((self.data / "kirikiri" / "release").exists())
+        lines = [line.split("\t") for line in self.run_tool("--list").stdout.splitlines()]
+        self.assertIn(["kirikiri", "local", "ready", "binary", str(self.data / "kirikiri"), "1"], lines)
+
+    def test_kirikiri_releases_that_do_not_check_out_install_nothing(self):
+        engine = b"\x7fELF" + b"\1" * 60
+        cases = {
+            "the SHA-256 GitHub lists": dict(digest="sha256:" + "0" * 64),
+            "no SHA-256 is listed": dict(digest=None),
+            "no build for this machine": dict(machine="sparc"),
+            "not a release listing": dict(listing=b"<html>"),
+            "not a usable release tag": dict(listing=b'{"tag_name": "../x", "assets": []}'),
+        }
+        for message, kwargs in cases.items():
+            with self.subTest(message):
+                self.site.files.clear()
+                self.serve_kirikiri("v1", engine, **kwargs)
+                result = self.run_tool("kirikiri")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(list(self.data.iterdir()), [])
+        # Not an ELF file, though its digest matches.
+        self.site.files.clear()
+        self.serve_kirikiri("v1", b"#!/bin/sh\n")
+        result = self.run_tool("kirikiri")
+        self.assertIn("not an ELF executable", result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+        # Nothing published yet.
+        self.site.files.clear()
+        result = self.run_tool("kirikiri")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no krkrsdl3 release has been published yet", result.stderr)
 
     def test_kirikiri_is_installed_only_from_a_file_or_over_https(self):
         self.site.files["/krkrsdl3"] = b"\x7fELF" + b"\0" * 60

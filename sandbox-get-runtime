@@ -4,7 +4,8 @@
   sandbox-get-runtime GAME_FOLDER       the runtime that game needs
   sandbox-get-runtime godot VERSION     Godot's official Linux runtime (4.3, 3.6, 4.4.1)
   sandbox-get-runtime renpy VERSION     the Ren'Py SDK (8.3.7, 7.3.5)
-  sandbox-get-runtime kirikiri FILE|URL  the native KiriKiri engine (krkrsdl3)
+  sandbox-get-runtime kirikiri          the native KiriKiri engine (krkrsdl3)
+  sandbox-get-runtime kirikiri FILE|URL  ... from that file or URL instead
 
 Each goes where sandbox-game looks for it, so the game runs natively from its
 next start; Refresh library updates its label in the manager.
@@ -18,9 +19,14 @@ next start; Refresh library updates its label in the manager.
   download, not a forged one: that rests on HTTPS to GitHub alone. The
   release's SHA512-SUMS.txt covers the whole zip only, and comes from the
   same GitHub release over the same HTTPS, so it would add no assurance.
-- KiriKiri: one engine serves every game, and it has no official release to
-  fetch, so the krkrsdl3 file or URL is named (or KRKRSDL3_URL holds it). It is
-  installed as ~/.local/share/kirikiri/krkrsdl3, where sandbox-game finds it.
+- KiriKiri: one engine serves every game: krkrsdl3, built from source by
+  kirikiri-native's GitHub workflow. The latest release's build for this
+  machine is downloaded and checked against the SHA-256 GitHub lists for it,
+  which catches a damaged download; that it is that workflow's build rests on
+  HTTPS to GitHub, as for Godot. A file or URL named instead (or held in
+  KRKRSDL3_URL) is installed as it is. Either way it goes to
+  ~/.local/share/kirikiri/krkrsdl3, where sandbox-game finds it; a release
+  already installed is not downloaded again.
 - Ren'Py: the release's checksums.txt must carry a valid signature from
   Ren'Py's release key (renpy-release-key.asc; every release since 6.99.12
   has one; checked with gpgv). The SDK archive is then downloaded, checked
@@ -42,17 +48,20 @@ For Sandbox Manager, and anything else that wants to ask:
   sandbox-get-runtime --progress ...    also print "progress DONE TOTAL" lines
                                         (bytes; TOTAL 0 while unknown)
 
-Nothing is run from what is downloaded. SANDBOX_GODOT_DOWNLOADS and
-SANDBOX_RENPY_DOWNLOADS replace the download sites (godot-builds' release
-download URL and renpy.org/dl), for a mirror. SANDBOX_RENPY_KEY names another
+Nothing is run from what is downloaded. SANDBOX_GODOT_DOWNLOADS,
+SANDBOX_RENPY_DOWNLOADS and SANDBOX_KIRIKIRI_RELEASES replace the download
+sites (godot-builds' release download URL, renpy.org/dl and kirikiri-native's
+releases in the GitHub API), for a mirror. SANDBOX_RENPY_KEY names another
 key file to check Ren'Py's checksums.txt against, whichever key it holds.
 """
 import base64
 import bz2
+import contextlib
 import errno
 import hashlib
 import http.client
 import io
+import json
 import os
 import platform
 import re
@@ -75,6 +84,8 @@ GODOT_DOWNLOADS = "https://github.com/godotengine/godot-builds/releases/download
 RENPY_KEY_FINGERPRINT = "FAFD149844CD47EA464BA5C810B3CD3B7EB31D66"
 RENPY_SIGNED_SINCE = (6, 99, 12)
 RENPY_DOWNLOADS = "https://www.renpy.org/dl"
+# krkrsdl3's releases, built by the repository's own workflow.
+KIRIKIRI_RELEASES = "https://api.github.com/repos/nosini/kirikiri-native/releases"
 USER_AGENT = "sandbox-get-runtime"
 CHUNK = 4 << 20
 TIMEOUT = 60
@@ -855,24 +866,81 @@ def get_renpy(text):
 
 
 # ---- KiriKiri ---------------------------------------------------------------
-# One native engine for every KiriKiri game. There is no official release to
-# download: the file or URL is named on the command line, or KRKRSDL3_URL holds
-# it. A URL must be HTTPS and is only checked to be an ELF executable; there is
-# no signature to check against, so HTTPS (or a local file) is the assurance
-# there is.
+# One native engine for every KiriKiri game: krkrsdl3, which kirikiri-native's
+# workflow builds and publishes as a GitHub release, one file per machine
+# (krkrsdl3-linux-x86_64). The release's tag is kept beside it, so that the
+# same release is not downloaded twice and --list can name it. A file or URL
+# given instead is only checked to be an ELF executable: there is nothing to
+# check it against, so HTTPS (or a local file) is the assurance there is.
 
 def kirikiri_home():
     return data_home() / "kirikiri"
 
 
+def kirikiri_release_file():
+    return kirikiri_home() / "release"
+
+
+def installed_kirikiri_release():
+    """The release tag the installed krkrsdl3 came from, or "" for one from a
+    file or URL, or none at all."""
+    try:
+        if not (kirikiri_home() / "krkrsdl3").is_file():
+            return ""
+        with open(kirikiri_release_file(), "rb") as f:
+            tag = f.read(256).decode("ascii", "replace").strip()
+    except OSError:
+        return ""
+    return tag if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}", tag) else ""
+
+
+def latest_kirikiri():
+    """The latest krkrsdl3 release for this machine: (tag, URL, SHA-256)."""
+    base = (os.environ.get("SANDBOX_KIRIKIRI_RELEASES") or KIRIKIRI_RELEASES).rstrip("/")
+    url = f"{base}/latest"
+    try:
+        with request(url, {"Accept": "application/vnd.github+json"}) as response:
+            body = read_capped(response, MAX_TEXT, url)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise Failure(f"no krkrsdl3 release has been published yet: {url}") from None
+        if e.code in (403, 429):
+            raise Failure(f"GitHub refused to list the krkrsdl3 releases for now (HTTP {e.code}, "
+                          "probably its hourly limit); try again later") from None
+        raise
+    try:
+        release = json.loads(body)
+        tag = release["tag_name"]
+        assets = release["assets"]
+        if not isinstance(tag, str) or not isinstance(assets, list):
+            raise TypeError
+    except (ValueError, KeyError, TypeError):
+        raise Failure(f"{url}: not a release listing") from None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}", tag):
+        raise Failure(f"{url}: not a usable release tag: {tag[:100]!r}")
+    name = f"krkrsdl3-linux-{platform.machine()}"
+    asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == name), None)
+    if asset is None:
+        raise Failure(f"krkrsdl3 {tag} has no build for this machine ({name})")
+    link, digest = asset.get("browser_download_url"), asset.get("digest")
+    if not isinstance(link, str) or scheme(link) not in ("https", scheme(base)):
+        raise Failure(f"{url}: {name} has no usable download address")
+    match = re.fullmatch(r"sha256:([0-9a-f]{64})", digest if isinstance(digest, str) else "")
+    if not match:
+        raise Failure(f"{url}: no SHA-256 is listed for {name}; not downloading it")
+    return tag, link, match.group(1)
+
+
 def get_kirikiri(source):
     source = source or os.environ.get("KRKRSDL3_URL", "")
+    release = None
     if not source:
-        raise Failure("needs the krkrsdl3 file to install:\n"
-                      "  sandbox-get-runtime kirikiri /path/to/krkrsdl3\n"
-                      "  sandbox-get-runtime kirikiri https://host/krkrsdl3\n"
-                      "(or set KRKRSDL3_URL)")
-    if scheme(source) not in ("", "https"):
+        tag, source, sha256 = latest_kirikiri()
+        if tag == installed_kirikiri_release():
+            print(f"krkrsdl3 {tag}, the latest release, is already installed in {kirikiri_home()}")
+            return
+        release = tag
+    elif scheme(source) not in ("", "https"):
         raise Failure(f"only an https:// URL or a local file will do: {source}")
     given = None if scheme(source) else Path(source).expanduser()
     if given is not None and not given.is_file():
@@ -884,19 +952,31 @@ def get_kirikiri(source):
     try:
         staged = stage / "krkrsdl3"
         if given is None:
-            if download(source, staged, "krkrsdl3") is None:
+            got = download(source, staged, "krkrsdl3")
+            if got is None:
                 raise Failure(f"not found: {source}")
+            if release is not None and got != sha256:
+                raise Failure(f"{source} does not match the SHA-256 GitHub lists for it; "
+                              "not installing it")
         else:
             shutil.copy2(given, staged)
         with open(staged, "rb") as f:
             if f.read(4) != b"\x7fELF":
                 raise Failure(f"not an ELF executable: {source}")
         os.chmod(staged, 0o755)
+        if release is not None:
+            (stage / "release").write_text(release + "\n")
         target.mkdir(parents=True, exist_ok=True)
         os.replace(staged, target / "krkrsdl3")
+        # The tag of what is there now; none for a file or URL of its own.
+        if release is not None:
+            os.replace(stage / "release", kirikiri_release_file())
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                kirikiri_release_file().unlink()
     finally:
         clear_away(stage)
-    print(f"Installed krkrsdl3 in {target}")
+    print(f"Installed krkrsdl3{' ' + release if release else ''} in {target}")
 
 
 # ---- a game folder ----------------------------------------------------------
@@ -1005,10 +1085,12 @@ def installed():
     runtime = out.strip()
     if runtime:
         folder = os.path.dirname(os.path.abspath(runtime))
-        found.append(dict(engine="kirikiri", version="local", status="ready",
-                          kind="binary", folder=folder,
-                          removable=removable(folder) and os.path.basename(runtime) == "krkrsdl3"
-                          and os.path.realpath(folder) == os.path.realpath(kirikiri_home())))
+        ours = os.path.basename(runtime) == "krkrsdl3" \
+            and os.path.realpath(folder) == os.path.realpath(kirikiri_home())
+        # The release it came from when this installed it from one.
+        found.append(dict(engine="kirikiri", version=ours and installed_kirikiri_release() or "local",
+                          status="ready", kind="binary", folder=folder,
+                          removable=removable(folder) and ours))
     return found
 
 

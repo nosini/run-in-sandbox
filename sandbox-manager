@@ -714,7 +714,7 @@ def main():
             location = row.location if row and row.entry is entry else self.library.installation(entry)
             runtime = row.runtime if row and row.entry is entry else ""
             self.info(files, "Runs with", runtime or "Not known until the game folder is found")
-            if runtime in (self.library.RENPY_PROTON, self.library.GODOT_PROTON):
+            if self.library.may_need_runtime(entry, runtime):
                 self.native_runtime_row(files, entry)
             self.info(files, "Installation", {"sandbox": "Inside this sandbox", "external": "External game folder",
                                             "unknown": "Installation location unknown"}[location])
@@ -1508,8 +1508,8 @@ def main():
             self.refresh_runtimes(relabelled)
 
         def native_runtime_row(self, rows, entry):
-            """For a Windows-only Ren'Py or Godot game under Proton: the runtime
-            that would run it natively, and a button to get it."""
+            """For a Windows-only Ren'Py or Godot game, or a KiriKiri game, under
+            Proton: the runtime that would run it natively, and a button to get it."""
             row = Adw.ActionRow(title="Native Linux runtime", subtitle="Checking what this game needs…",
                                 use_markup=False, title_lines=0, subtitle_lines=0)
             rows.append(row)
@@ -1574,7 +1574,7 @@ def main():
                 installed = self.library.engine_runtimes()
                 needs = {}
                 for entry, runtime in games:
-                    if runtime not in (self.library.RENPY_PROTON, self.library.GODOT_PROTON):
+                    if not self.library.may_need_runtime(entry, runtime):
                         continue
                     try:
                         need = self.library.runtime_need(entry)
@@ -1666,14 +1666,15 @@ def main():
                 row.add_suffix(entry)
                 row.add_suffix(get)
                 rows.append(row)
-            # One engine for every KiriKiri game, installed from a file or URL
-            # given to sandbox-get-runtime: there is no release to download here.
+            # One engine for every KiriKiri game, downloaded from its latest
+            # release; downloading again updates it.
             rows = self.section(body, "KiriKiri", "krkrsdl3, the native engine for every KiriKiri "
-                                "game. Install it with: sandbox-get-runtime kirikiri FILE_OR_URL")
+                                "game, from the latest kirikiri-native release.")
             found = [item for item in data["installed"] if item["engine"] == "kirikiri"]
             for item in found:
                 where = item["folder"] + ("" if item["removable"] else "\nInstalled outside the manager")
-                row = Adw.ActionRow(title="krkrsdl3", subtitle=where, use_markup=False,
+                title = "krkrsdl3" + (f" {item['version']}" if item["version"] != "local" else "")
+                row = Adw.ActionRow(title=title, subtitle=where, use_markup=False,
                                     title_lines=0, subtitle_lines=0, subtitle_selectable=True)
                 if item["removable"]:
                     button = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER)
@@ -1683,6 +1684,13 @@ def main():
                 rows.append(row)
             if not found:
                 self.info(rows, "None installed", "No krkrsdl3 was found.")
+            ours = any(item["removable"] for item in found)
+            row = Adw.ActionRow(title="Latest release",
+                                subtitle="Checks for a newer build and installs it." if ours else
+                                "Games use it unless KRKRSDL3 names another krkrsdl3.",
+                                use_markup=False, title_lines=0, subtitle_lines=0)
+            row.add_suffix(self.download_control("kirikiri", "-", "Update" if ours else "Download"))
+            rows.append(row)
             rows = self.section(body, "Other engines", "Found where the games' launcher looks for them.")
             for title, lines in data["others"].items():
                 found = [line.split("\t") for line in lines if line.strip()]

@@ -40,7 +40,8 @@ via mkxp-z — no Wine), Pixel Game Maker MV (natively, including encrypted
 games), and Windows `.exe` games via Proton. Ren'Py games released for Windows
 only run natively too, once the Ren'Py SDK of their version is unpacked, and
 so do Godot games exported for Windows only, once the official Linux runtime
-of their exact version is installed. `sandbox-get-runtime` downloads either.
+of their exact version is installed, and KiriKiri visual novels once the
+krkrsdl3 engine is. `sandbox-get-runtime` downloads each of these.
 
 ## Install
 
@@ -918,6 +919,41 @@ launch notes that the Proton run's were left out. A project with a user folder o
 `AppData\Roaming\<folder>` on Windows and `~/.local/share/<folder>` on Linux;
 the folder's name comes from the game's pack, as the engine of its version
 works it out on each system, and that folder is bound the same way.
+
+#### KiriKiri games — krkrsdl3
+
+KiriKiri (KAG3) visual novels are recognised by `data.xp3`, any other `.xp3`
+archive at the top of the game folder, or a loose `startup.tjs` at the top or
+in `data/`. One engine runs all of them natively: krkrsdl3, an SDL3 port of
+KiriKiriZ, built from source with a menu bar for the game's own menus by the
+[kirikiri-native](https://github.com/nosini/kirikiri-native) project's GitHub
+workflow and published as its releases.
+
+In Sandbox Manager, **Engines…** in the menu downloads it with one click, and a
+KiriKiri game's page offers it while the game still runs under Proton.
+Downloading again installs a newer release when there is one. From the shell:
+
+```sh
+sandbox-get-runtime kirikiri                  # the latest release
+sandbox-get-runtime kirikiri ~/krkrsdl3       # or a krkrsdl3 built elsewhere
+```
+
+The download is checked against the SHA-256 GitHub lists for the release
+file, which catches a damaged download; that it is the workflow's build rests
+on HTTPS to GitHub. Each release also carries a build provenance attestation,
+which `gh attestation verify krkrsdl3-linux-x86_64 --repo nosini/kirikiri-native`
+checks. The engine goes to `~/.local/share/kirikiri/krkrsdl3`;
+`KRKRSDL3=/path/to/krkrsdl3` or `--kiri=RUNTIME` picks another one, and one on
+`PATH` is used when neither is set and nothing is installed there.
+
+With krkrsdl3 installed, the game starts natively and the library lists it
+as **KiriKiri · krkrsdl3**. Archives the engine cannot read, such as encrypted
+ones, keep the game on Proton, as does a missing engine. Saves are shared
+between the two, so a game can move to krkrsdl3 and back. From the shell:
+
+```sh
+sandbox-game --kiri ~/Games/SomeKiriKiriGame
+```
 
 #### Native programs that need .NET, or run Wine themselves
 

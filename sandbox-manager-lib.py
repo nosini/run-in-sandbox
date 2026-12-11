@@ -1029,10 +1029,20 @@ PY
                                   folder=folder, removable=removable == "1"))
         return found
 
+    def may_need_runtime(self, entry, runtime):
+        """Whether a game shown as running with RUNTIME could run natively on a
+        runtime sandbox-get-runtime downloads: a Windows-only Ren'Py or Godot
+        game, or a KiriKiri game under Proton. runtime_need tells for sure."""
+        if runtime in (self.RENPY_PROTON, self.GODOT_PROTON):
+            return True
+        return runtime == self.RUNTIMES["proton"] and bool(entry.get("directory")) \
+            and self.is_kirikiri(entry["directory"])
+
     def runtime_need(self, entry):
-        """For a Windows-only Ren'Py or Godot game: {engine, version, reason,
-        installed}, where reason says why it cannot run natively and installed
-        is the runtime found. None for any other game, or one not found."""
+        """For a Windows-only Ren'Py or Godot game, or a KiriKiri game krkrsdl3
+        can read: {engine, version, reason, installed}, where reason says why it
+        cannot run natively and installed is the runtime found. None for any
+        other game, or one not found."""
         directory = entry.get("directory")
         if not directory or not Path(directory).is_dir():
             return None
@@ -1065,20 +1075,25 @@ PY
                     + (f"-{status}" if status != "stable" else "")
         elif engine == "renpy" and re.fullmatch(r"[0-9]{1,9}(\.[0-9]{1,9}){1,3}", version):
             version = ".".join((version.split(".") + ["0", "0"])[:3])
+        elif engine == "kirikiri":
+            # One engine, and only ever its latest release: one download.
+            version = "-"
         return engine, version
 
     def download_runtime(self, engine, version, progress=None):
-        """Download a Godot runtime or Ren'Py SDK. PROGRESS(done, total, text)
-        is called from this thread: with byte counts (total 0 while unknown),
-        or with what the download is doing now."""
-        if engine not in ("godot", "renpy"):
+        """Download a Godot runtime, a Ren'Py SDK or krkrsdl3's latest release
+        (VERSION is not used). PROGRESS(done, total, text) is called from this
+        thread: with byte counts (total 0 while unknown), or with what the
+        download is doing now."""
+        if engine not in ("godot", "renpy", "kirikiri"):
             raise ValueError(f"unknown engine: {engine}")
+        what = [engine] if engine == "kirikiri" else [engine, version]
         env = dict(os.environ, HOME=str(self.home), XDG_DATA_HOME=str(self.data))
         with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as errors:
             with self.download_lock:
                 if self.downloads_stopped:
                     raise RuntimeError("the manager is closing")
-                process = subprocess.Popen([str(self.runtime_tool()), "--progress", engine, version],
+                process = subprocess.Popen([str(self.runtime_tool()), "--progress", *what],
                                            stdout=subprocess.PIPE, stderr=errors, text=True,
                                            errors="replace", env=env)
                 self.download_processes.add(process)
