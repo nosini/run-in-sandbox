@@ -69,8 +69,14 @@ TEXT_CONTROLS = frozenset((9, 10, 12, 13, 26))
 BAD_BYTES = bytes(b for b in range(32) if b not in TEXT_CONTROLS)
 
 # Fonts with Japanese glyphs, best first; any other font is the last resort.
-CJK_FONTS = ("notosanscjk", "notosansjp", "sourcehansans", "ipaexg", "ipag",
-             "vl-gothic", "takaogothic", "droidsansfallback", "wqy")
+# KiriKiri games are laid out for MS (P)Gothic, so the fonts made to its
+# metrics come first, proportional before fixed-width. Noto Sans CJK and
+# Source Han Sans have taller lines: a dialogue box sized for MS Gothic
+# cuts the bottom of the text off, so they are used only when nothing
+# else has the glyphs.
+CJK_FONTS = ("vl-pgothic", "ipaexg", "ipagp", "takaopgothic", "vl-gothic", "ipag",
+             "takaogothic", "droidsansfallback", "wqy", "notosanscjk", "notosansjp",
+             "sourcehansans")
 
 
 class Failure(Exception):

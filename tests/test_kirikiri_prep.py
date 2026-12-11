@@ -258,16 +258,21 @@ class KiriKiriPrepTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.game / "data" / "startup.tjs").read_bytes(), STARTUP)
 
-    def test_font_prefers_japanese_glyphs_and_does_not_depend_on_folder_order(self):
-        for folder, name in (("a-symbols", "OpenSymbol.ttf"), ("b-dejavu", "DejaVuSans.ttf"),
-                             ("noto", "NotoSansCJK-Regular.ttc"), ("z-ipa", "ipaexg.ttf")):
+    def test_font_has_msgothic_metrics_where_there_is_one(self):
+        # Noto Sans CJK's taller lines cut subtitles off at the bottom of a
+        # dialogue box sized for MS Gothic: a font made to its metrics wins.
+        for folder, name in (("a-symbols", "OpenSymbol.ttf"), ("b-serif", "C059-BdIta.otf"),
+                             ("noto", "NotoSansCJKjp-VF.otf"), ("noto2", "NotoSansCJK-Regular.ttc"),
+                             ("vl", "VL-Gothic-Regular.ttf"), ("vl2", "VL-PGothic-Regular.ttf")):
             (self.fonts / folder).mkdir()
             (self.fonts / folder / name).write_bytes(b"font")
-        self.assertEqual(prep.find_font(), str(self.fonts / "z-ipa" / "ipaexg.ttf"))
-        (self.fonts / "z-ipa" / "ipaexg.ttf").unlink()
-        self.assertEqual(prep.find_font(), str(self.fonts / "noto" / "NotoSansCJK-Regular.ttc"))
-        (self.fonts / "noto" / "NotoSansCJK-Regular.ttc").unlink()
-        self.assertEqual(prep.find_font(), str(self.fonts / "a-symbols" / "OpenSymbol.ttf"))
+        expected = ("vl2/VL-PGothic-Regular.ttf", "vl/VL-Gothic-Regular.ttf",
+                    "noto/NotoSansCJKjp-VF.otf", "noto2/NotoSansCJK-Regular.ttc",
+                    "a-symbols/OpenSymbol.ttf")
+        for found in expected:
+            with self.subTest(found=found):
+                self.assertEqual(prep.find_font(), str(self.fonts / found))
+                (self.fonts / found).unlink()
 
 
 if __name__ == "__main__":
