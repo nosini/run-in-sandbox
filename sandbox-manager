@@ -1398,6 +1398,8 @@ def main():
 
         @staticmethod
         def runtime_name(engine, version):
+            if engine == "kirikiri":
+                return "KiriKiri engine krkrsdl3"
             return f"Godot {version} runtime" if engine == "godot" else f"Ren'Py {version} SDK"
 
         @staticmethod
@@ -1664,6 +1666,23 @@ def main():
                 row.add_suffix(entry)
                 row.add_suffix(get)
                 rows.append(row)
+            # One engine for every KiriKiri game, installed from a file or URL
+            # given to sandbox-get-runtime: there is no release to download here.
+            rows = self.section(body, "KiriKiri", "krkrsdl3, the native engine for every KiriKiri "
+                                "game. Install it with: sandbox-get-runtime kirikiri FILE_OR_URL")
+            found = [item for item in data["installed"] if item["engine"] == "kirikiri"]
+            for item in found:
+                where = item["folder"] + ("" if item["removable"] else "\nInstalled outside the manager")
+                row = Adw.ActionRow(title="krkrsdl3", subtitle=where, use_markup=False,
+                                    title_lines=0, subtitle_lines=0, subtitle_selectable=True)
+                if item["removable"]:
+                    button = Gtk.Button(label="Remove", valign=Gtk.Align.CENTER)
+                    button.connect("clicked", lambda *_, item=item:
+                                   self.confirm_remove_runtime(item, item["version"]))
+                    row.add_suffix(button)
+                rows.append(row)
+            if not found:
+                self.info(rows, "None installed", "No krkrsdl3 was found.")
             rows = self.section(body, "Other engines", "Found where the games' launcher looks for them.")
             for title, lines in data["others"].items():
                 found = [line.split("\t") for line in lines if line.strip()]

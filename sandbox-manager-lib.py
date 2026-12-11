@@ -1234,7 +1234,7 @@ PY
     # MV and MZ to NW.js, without the launcher telling them apart.
     RUNTIMES = {"nwjs": "RPG Maker MV/MZ · NW.js", "mkxp": "RPG Maker XP/VX/VX Ace · mkxp-z",
                 "pgmmv": "Pixel Game Maker MV · Linux player", "native": "Linux program",
-                "proton": "Windows program · Proton"}
+                "proton": "Windows program · Proton", "kiri": "KiriKiri · krkrsdl3"}
     # A native game that is Ren'Py runs its own Linux build through its .sh.
     # Told apart here rather than as an engine of its own: the launcher runs it
     # like any other native game. One released for Windows only runs natively
@@ -1264,6 +1264,21 @@ PY
             return cls.is_renpy(folder) and not any(
                 path.is_dir() for path in (folder / "lib").glob(f"*linux-{os.uname().machine}")) \
                 and not any(path.is_file() for path in folder.glob("*.sh"))
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def is_kirikiri(directory):
+        """A KiriKiri game, as sandbox-game-lib's is_kirikiri finds one: an
+        .xp3 archive at the top, or a loose startup.tjs at the top or in data/.
+        Whether krkrsdl3 runs it or Proton depends on what is installed."""
+        try:
+            folder = Path(directory)
+            if (folder / "startup.tjs").is_file() or (folder / "data" / "startup.tjs").is_file():
+                return True
+            with os.scandir(folder) as entries:
+                return any(entry.name.lower().endswith(".xp3") and entry.is_file(follow_symlinks=False)
+                           for entry in entries)
         except (OSError, ValueError):
             return False
 
@@ -1383,7 +1398,10 @@ PY
         windows_renpy = bool(entry.get("directory")) and self.is_renpy_windows_only(entry["directory"])
         # A Godot one follows its official runtime the same way.
         windows_godot = bool(entry.get("directory")) and self.is_godot_windows_only(entry["directory"])
-        if (not engine or windows_renpy or windows_godot) and selection:
+        # A KiriKiri game too, on krkrsdl3 once that is installed.
+        kirikiri = engine in ("kiri", "proton") and bool(entry.get("directory")) \
+            and self.is_kirikiri(entry["directory"])
+        if (not engine or windows_renpy or windows_godot or kirikiri) and selection:
             try:
                 if Path(selection).exists():
                     detected = self.describe(selection, entry["name"]).get("engine", "")

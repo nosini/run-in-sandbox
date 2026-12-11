@@ -214,6 +214,31 @@ class LibraryTests(unittest.TestCase):
         with patch.object(self.library, "describe", side_effect=AssertionError("Already detected")):
             self.assertEqual(self.library.runtime(native), "Ren'Py · Linux build")
 
+    def test_kirikiri_game_follows_whether_krkrsdl3_is_there(self):
+        game = self.home / "Games/Visual"
+        game.mkdir(parents=True)
+        (game / "Visual.exe").write_bytes(b"MZ")
+        (game / "data.xp3").write_bytes(b"XP3")
+        entry = dict(name="visual", title="Visual", kind="existing", directory=str(game),
+                     selection=str(game), program="", arguments="", engine="proton")
+        self.library.capture("visual").mkdir(parents=True)
+        self.library.save_entry(entry)
+        with patch.object(self.library, "describe", return_value={"engine": "kiri"}):
+            runtime = self.library.runtime(entry)
+        self.assertEqual(runtime, "KiriKiri · krkrsdl3")
+        self.assertEqual(self.library.entry("visual")["engine"], "kiri")
+        # Removed again: Proton, detected afresh rather than remembered.
+        with patch.object(self.library, "describe", return_value={"engine": "proton"}):
+            self.assertEqual(self.library.runtime(self.library.entry("visual")),
+                             "Windows program · Proton")
+        # An .xp3 a folder down is no KiriKiri game: not looked at again.
+        (game / "data.xp3").rename(game / "extra.bin")
+        (game / "Extras").mkdir()
+        (game / "Extras" / "data.xp3").write_bytes(b"XP3")
+        with patch.object(self.library, "describe", side_effect=AssertionError("Already detected")):
+            self.assertEqual(self.library.runtime(self.library.entry("visual")),
+                             "Windows program · Proton")
+
     def fake_runtime_tool(self):
         """A Library whose sandbox-get-runtime answers from a script here."""
         bin_dir = self.home / "bin"
