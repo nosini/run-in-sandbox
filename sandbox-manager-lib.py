@@ -1405,7 +1405,9 @@ PY
             try:
                 if Path(selection).exists():
                     detected = self.describe(selection, entry["name"]).get("engine", "")
-                    if detected and detected != engine:
+                    # A KiriKiri game without an .exe has no engine once
+                    # krkrsdl3 is gone: the saved "kiri" goes with it.
+                    if (detected or (kirikiri and engine == "kiri")) and detected != engine:
                         engine = detected
                         with self.lock:
                             self.update_entry(entry["name"], engine=engine)

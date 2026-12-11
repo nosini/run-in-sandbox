@@ -239,6 +239,18 @@ class LibraryTests(unittest.TestCase):
             self.assertEqual(self.library.runtime(self.library.entry("visual")),
                              "Windows program · Proton")
 
+    def test_kirikiri_game_without_an_exe_loses_its_label_with_krkrsdl3(self):
+        game = self.home / "Games/Loose"
+        game.mkdir(parents=True)
+        (game / "startup.tjs").write_text("// start\r\n")
+        entry = dict(name="loose", title="Loose", kind="existing", directory=str(game),
+                     selection=str(game), program="", arguments="", engine="kiri")
+        self.library.capture("loose").mkdir(parents=True)
+        self.library.save_entry(entry)
+        with patch.object(self.library, "describe", return_value={"engine": ""}):
+            self.assertEqual(self.library.runtime(self.library.entry("loose")), "")
+        self.assertEqual(self.library.entry("loose")["engine"], "")
+
     def fake_runtime_tool(self):
         """A Library whose sandbox-get-runtime answers from a script here."""
         bin_dir = self.home / "bin"
