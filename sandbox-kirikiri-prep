@@ -90,6 +90,18 @@ def text_score(data):
     return max(zero_high, ascii_bytes / len(sample))
 
 
+def script_like(raw):
+    """A TJS/KAG script: UTF-16 text or ASCII, with no control characters
+    other than tab, CR and LF. A two-byte marker such as 01 00 is not."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16", "replace")
+    elif raw and sum(1 for b in raw[1::2] if b == 0) / max(1, len(raw[1::2])) > 0.8:
+        text = raw.decode("utf-16-le", "replace")
+    else:
+        text = raw.decode("latin-1")
+    return all(ch.isprintable() or ch in "\r\n\t" for ch in text)
+
+
 def plausible(name, data):
     ext = os.path.splitext(name)[1].lower()
     magic = MAGICS.get(ext)
@@ -302,6 +314,18 @@ def prepare(game):
             os.path.join(game, "data", "startup.tjs")) else game
     else:
         data = game       # plain archives, read in place
+
+    # Some releases ship system/AfterInit.tjs as a two-byte marker instead of
+    # a script. KiriKiri2 ignores it; the TJS parser here stops on its 0x01
+    # byte. An empty script keeps the hook doing nothing.
+    after = os.path.join(data, "system", "AfterInit.tjs")
+    if os.path.isfile(after):
+        with open(after, "rb") as handle:
+            raw = handle.read()
+        if not script_like(raw):
+            with open(after, "wb") as handle:
+                handle.write(b"\xff\xfe/\x00/\x00\r\x00\n\x00")
+            print("replaced the binary system/AfterInit.tjs marker with a no-op script")
 
     # The .cf check resolves against the directory the engine runs on.
     cf = next((name for name in sorted(os.listdir(game))
