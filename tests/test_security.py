@@ -3054,6 +3054,129 @@ main().catch((error) => { console.error(error); process.exit(1); });
         runtime.chmod(0o755)
         return folder, runtime
 
+    # ---- KiriKiri ----------------------------------------------------------
+
+    def kirikiri_game(self, xor=False, cipher=False, folder=None):
+        """A KiriKiri release: Game.exe beside data.xp3 holding startup.tjs,
+        plain, XORed, or in a cipher only its .exe reads."""
+        sys.path.insert(0, str(ROOT / "tests"))
+        try:
+            from test_kirikiri_prep import STARTUP, write_xp3
+        finally:
+            sys.path.pop(0)
+        folder = folder or self.game
+        (folder / "Game.exe").write_bytes(b"MZ")
+        startup = bytes((i * 167 + 13) % 256 for i in range(4000)) if cipher else STARTUP
+        write_xp3(folder / "data.xp3", {"startup.tjs": startup}, xor=xor)
+
+    def kirikiri_runtime(self):
+        runtime = self.home / ".local" / "share" / "kirikiri" / "krkrsdl3"
+        runtime.parent.mkdir(parents=True, exist_ok=True)
+        runtime.write_text("#!/bin/sh\n")
+        runtime.chmod(0o755)
+        return runtime
+
+    def test_kirikiri_game_runs_on_krkrsdl3_with_its_install_beside(self):
+        self.kirikiri_game()
+        runtime = self.kirikiri_runtime()
+        args = self.recorded_args("--kiri", "--headless")
+        triples = [args[i:i + 3] for i in range(len(args))]
+        self.assertIn(["--ro-bind", str(runtime), "/game/krkrsdl3"], triples)
+        self.assertIn(["--ro-bind", str(ROOT / "sandbox-kirikiri-prep"),
+                       "/game/.sandbox-kirikiri-prep"], triples)
+        # The install, outside the overlay, for the prep to see updates.
+        self.assertIn(["--ro-bind", str(self.game), "/kirikiri-install"], triples)
+        script = next(a for a in args if "sandbox-kirikiri-prep" in a and "exec" in a)
+        self.assertIn("--install /kirikiri-install /game", script)
+        # A command given after GAMEDIR goes to the engine as it is: no
+        # interpreter or executable copy is put in front of it.
+        (self.game / "start.sh").write_text("echo\n")
+        args = json.loads(self.cli("--kiri", "--headless", self.game, "/game/start.sh").stdout)
+        tail = args[len(args) - 1 - args[::-1].index(script):]
+        self.assertEqual(tail, [script, "sh", "/game/start.sh"])
+
+    def test_kirikiri_runtime_named_on_the_command_line_is_reported_by_name(self):
+        self.kirikiri_game()
+        result = self.cli("--headless", f"--kiri={self.base}/no-such-krkrsdl3", self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{self.base}/no-such-krkrsdl3", result.stderr)
+
+    def test_kirikiri_game_launches_natively_only_when_krkrsdl3_can_run_it(self):
+        bindir = self.home / ".local" / "bin"
+        bindir.mkdir(parents=True)
+        helpers = self.home / ".local" / "lib" / "sandbox-game"
+        helpers.mkdir(parents=True)
+        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        recorded = self.base / "launched"
+        notes = self.base / "notes"
+        stub = bindir / "sandbox-game"
+        stub.write_text('#!/bin/sh\n'
+                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'printf "%s\\n" "$@" > "{recorded}"\n')
+        stub.chmod(0o755)
+        notify = bindir / "notify-send"
+        notify.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{notes}"\n')
+        notify.chmod(0o755)
+        self.env["PATH"] = f"{bindir}:/usr/bin:/bin"
+        self.env["SANDBOX_KIRIKIRI_PREP"] = str(ROOT / "sandbox-kirikiri-prep")
+        def launch(selection):
+            notes.unlink(missing_ok=True)
+            self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(selection)
+            result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return recorded.read_text().splitlines(), notes.read_text()
+        def engine(selection):
+            return subprocess.run(
+                ["bash", "-c", '. "$1"; resolve_selection "$2"; game_engine "$2" auto; echo "$R_ENGINE"',
+                 "bash", str(ROOT / "sandbox-game-lib"), str(selection)],
+                env=self.env, capture_output=True, text=True, timeout=15).stdout.strip()
+        self.kirikiri_game()
+        # Without krkrsdl3: Proton, as before the engine was supported, and a
+        # note on how to run it natively.
+        for selection in (self.game, self.game / "Game.exe"):
+            with self.subTest(selection=selection, runtime=False):
+                args, note = launch(selection)
+                self.assertIn("--proton", args)
+                self.assertNotIn("--kiri", args)
+                self.assertIn("sandbox-get-runtime kirikiri", note)
+                self.assertEqual(engine(selection), "proton")
+        self.kirikiri_runtime()
+        for selection in (self.game, self.game / "Game.exe"):
+            with self.subTest(selection=selection, runtime=True):
+                args, note = launch(selection)
+                self.assertIn("--kiri", args)
+                self.assertNotIn("--proton", args)
+                self.assertEqual(engine(selection), "kiri")
+        # Archives in a cipher only the game's .exe reads stay with Proton,
+        # with no note about krkrsdl3.
+        self.kirikiri_game(cipher=True)
+        for selection in (self.game, self.game / "Game.exe"):
+            with self.subTest(selection=selection, cipher=True):
+                args, note = launch(selection)
+                self.assertIn("--proton", args)
+                self.assertNotIn("--kiri", args)
+                self.assertNotIn("kirikiri", note)
+                self.assertEqual(engine(selection), "proton")
+        # An .xp3 a folder down is no KiriKiri game at the top.
+        (self.game / "data.xp3").rename(self.game / "Extras.xp3.d")
+        (self.game / "Extras").mkdir()
+        self.kirikiri_game(folder=self.game / "Extras")
+        (self.game / "Extras" / "Game.exe").unlink()
+        (self.game / "Extras.xp3.d").unlink()
+        args, _ = launch(self.game)
+        self.assertIn("--proton", args)
+        self.assertEqual(engine(self.game), "proton")
+        # A Godot export with its runtime goes to Godot, in the launcher as in
+        # game_engine, even with an .xp3 beside it.
+        self.kirikiri_game()
+        (self.game / "Game.exe").unlink()
+        self.godot_windows_release("4.2.2")
+        self.godot_runtime("4.2.2")
+        args, _ = launch(self.game)
+        self.assertIn("--godot", args)
+        self.assertEqual(engine(self.game), "native")
+
     def test_godot_windows_export_runs_on_its_runtime(self):
         self.godot_windows_release("4.2.2", pack="upper")
         folder, runtime = self.godot_runtime("4.2.2")

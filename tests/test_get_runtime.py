@@ -1095,6 +1095,52 @@ class GetRuntimeTests(unittest.TestCase):
         self.assertEqual([d for d, _ in progress], sorted(d for d, _ in progress))
         self.assertIn("Installed the Godot 4.2.2 runtime", result.stdout)
 
+    # ---- KiriKiri -----------------------------------------------------------
+
+    def kirikiri_binary(self, name="krkrsdl3"):
+        path = self.base / name
+        path.write_bytes(b"\x7fELF" + b"\0" * 60)
+        return path
+
+    def test_kirikiri_is_installed_only_from_a_file_or_over_https(self):
+        self.site.files["/krkrsdl3"] = b"\x7fELF" + b"\0" * 60
+        url = f"http://127.0.0.1:{self.site.server_address[1]}/krkrsdl3"
+        for source in (url, "file:///etc/passwd", "ftp://host/krkrsdl3"):
+            with self.subTest(source=source):
+                result = self.run_tool("kirikiri", source)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("only an https:// URL or a local file", result.stderr)
+                self.assertFalse((self.data / "kirikiri").exists())
+        result = self.run_tool("kirikiri", str(self.kirikiri_binary()))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(os.access(self.data / "kirikiri" / "krkrsdl3", os.X_OK))
+
+    def test_kirikiri_runtime_is_found_where_it_was_installed(self):
+        # An old copy in ~/.local/share must not win over the one
+        # sandbox-get-runtime put under XDG_DATA_HOME.
+        stale = self.home / ".local" / "share" / "kirikiri" / "krkrsdl3"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("#!/bin/sh\n")
+        stale.chmod(0o755)
+        self.env["XDG_DATA_HOME"] = str(self.base / "xdg")
+        result = self.run_tool("kirikiri", str(self.kirikiri_binary()))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lib("find_kirikiri_runtime"),
+                         str(self.base / "xdg" / "kirikiri" / "krkrsdl3"))
+        # Without XDG_DATA_HOME, ~/.local/share and never /kirikiri.
+        del self.env["XDG_DATA_HOME"]
+        self.assertEqual(self.lib("find_kirikiri_runtime"), str(stale))
+
+    def test_a_game_folder_named_kirikiri_is_a_game_folder(self):
+        self.assertEqual(self.run_tool("kirikiri", str(self.kirikiri_binary())).returncode, 0)
+        folder = self.base / "games"
+        (folder / "kirikiri").mkdir(parents=True)
+        (folder / "kirikiri" / "startup.tjs").write_text("// start\r\n")
+        result = subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), "kirikiri"],
+                                env=self.env, capture_output=True, text=True, timeout=60, cwd=folder)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("krkrsdl3 is already installed", result.stdout)
+
     def test_usage(self):
         for args in ((), ("godot",), ("godot", "4.3", "x"), ("-x",),
                      ("--needs", "--"), ("--remove", "--")):

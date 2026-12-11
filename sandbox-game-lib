@@ -646,42 +646,63 @@ is_rgss() {
             -o -iname '*.rxdata' -o -iname 'Game.rgss*' \) -print -quit 2>/dev/null || true)" ]
 }
 
-# KiriKiri (TJS2/KAG3) games. Recognised by a packed data.xp3 or any other
-# .xp3, or by a loose startup.tjs at the top or in data/. Nothing here is
-# specific to one title: every KiriKiri game uses the same storage layout.
-# The one native runtime every KiriKiri game uses, wherever it is installed.
-find_kirikiri_runtime() {
-    local c
-    if [ -n "${KRKRSDL3:-}" ] && [ -x "$KRKRSDL3" ]; then
-        printf '%s\n' "$KRKRSDL3"
-        return 0
-    fi
-    for c in "$HOME/.local/share/kirikiri/krkrsdl3" \
-             "${XDG_DATA_HOME:-}/kirikiri/krkrsdl3"; do
-        if [ -n "$c" ] && [ -x "$c" ]; then
-            printf '%s\n' "$c"
-            return 0
-        fi
-    done
-    command -v krkrsdl3 2>/dev/null
-}
-
+# ---- KiriKiri ----------------------------------------------------------------
+# KiriKiri (TJS2/KAG3) games: an .xp3 archive at the top of the game folder,
+# or a loose startup.tjs at the top or in data/ -- the places
+# sandbox-kirikiri-prep looks, so a game recognised here is one it prepares.
+# Nothing here is specific to one title: every KiriKiri game uses the same
+# storage layout.
 is_kirikiri() {                                # $1 = dir
-    local dir found=
+    local dir
     dir="$(find_root "$1")" || return 1
-    if [ -f "$dir/startup.tjs" ] || [ -f "$dir/data/startup.tjs" ] \
-       || [ -f "$dir/data.xp3" ] || [ -f "$dir/patch.xp3" ]; then
-        return 0
-    fi
-    found="$(find "$dir" -maxdepth 2 -iname '*.xp3' -print -quit 2>/dev/null || true)"
-    [ -n "$found" ]
+    [ -f "$dir/startup.tjs" ] || [ -f "$dir/data/startup.tjs" ] && return 0
+    [ -n "$(find "$dir" -maxdepth 1 -type f -iname '*.xp3' -print -quit 2>/dev/null || true)" ]
 }
 
+# Beside this library, as sandbox-godot-pack is, and run with python3 -I.
+# $SANDBOX_KIRIKIRI_PREP overrides it for tests and checkouts.
+SANDBOX_KIRIKIRI_PREP="${SANDBOX_KIRIKIRI_PREP:-$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/sandbox-kirikiri-prep}"
+if [ ! -f "$SANDBOX_KIRIKIRI_PREP" ]; then
+    if [ -f "$HOME/.local/lib/sandbox-game/sandbox-kirikiri-prep" ]; then
+        SANDBOX_KIRIKIRI_PREP="$HOME/.local/lib/sandbox-game/sandbox-kirikiri-prep"
+    elif command -v sandbox-kirikiri-prep >/dev/null 2>&1; then
+        SANDBOX_KIRIKIRI_PREP="$(command -v sandbox-kirikiri-prep)"
+    fi
+fi
 
+# Whether the native engine can read the game: its startup.tjs, loose or in
+# an archive, is a script as it is or XORed. A commercial release encrypts
+# its archives in a way only its own .exe reads; that one stays with Proton.
+kirikiri_readable() {                          # $1 = dir
+    [ -f "$SANDBOX_KIRIKIRI_PREP" ] || return 1
+    python3 -I "$SANDBOX_KIRIKIRI_PREP" --check "$1" >/dev/null 2>&1
+}
+
+# The one native runtime every KiriKiri game uses, wherever it is installed:
+# $KRKRSDL3, else where sandbox-get-runtime kirikiri puts it, else on PATH.
+find_kirikiri_runtime() {
+    local c="${XDG_DATA_HOME:-$HOME/.local/share}/kirikiri/krkrsdl3"
+    if [ -n "${KRKRSDL3:-}" ] && [ -f "$KRKRSDL3" ] && [ -x "$KRKRSDL3" ]; then
+        printf '%s\n' "$KRKRSDL3"
+    elif [ -f "$c" ] && [ -x "$c" ]; then
+        printf '%s\n' "$c"
+    else
+        command -v krkrsdl3 2>/dev/null
+    fi
+}
+
+# A KiriKiri game that can run natively: the runtime is installed and can
+# read it. Without one it stays a Windows game, under Proton, as a Ren'Py or
+# Godot game without its SDK or runtime does.
+kiri_native() {                                # $1 = game dir
+    is_kirikiri "$1" && [ -n "$(find_kirikiri_runtime || true)" ] && kirikiri_readable "$1"
+}
+
+# What "Sandbox game" will run a selection with, in the order it goes by: an
 # NW.js app, a .sh launcher, a PGMMV or RGSS game, a Linux program, a Ren'Py
 # or Godot game released for Windows only with its SDK or runtime unpacked
-# (native too), an NW.js app packed into its .exe or a package.nw, a Windows
-# .exe under Proton.
+# (native too), a KiriKiri game krkrsdl3 can read with it installed, an NW.js
+# app packed into its .exe or a package.nw, a Windows .exe under Proton.
 # For the preferences, which offer only what that engine can do.
 # Sets R_ENGINE to nwjs, native, pgmmv, mkxp, kiri, proton, or empty when nothing is found,
 # and R_PACKED to the packed NW.js game's file name for nwjs when there is one.
@@ -709,7 +730,7 @@ game_engine() {                                # $1 = selection, $2 = optional l
             R_ENGINE=native
         elif godot_native "$R_GAMEDIR"; then
             R_ENGINE=native
-        elif is_kirikiri "$R_GAMEDIR"; then
+        elif kiri_native "$R_GAMEDIR"; then
             R_ENGINE=kiri
         elif R_PACKED="$(packed_nwapp "$R_GAMEDIR")"; then
             R_ENGINE=nwjs
@@ -722,7 +743,7 @@ game_engine() {                                # $1 = selection, $2 = optional l
                    elif is_rgss "$R_GAMEDIR"; then R_ENGINE=mkxp
                    elif renpy_native "$R_GAMEDIR"; then R_ENGINE=native
                    elif godot_native "$R_GAMEDIR"; then R_ENGINE=native
-                   elif is_kirikiri "$R_GAMEDIR"; then R_ENGINE=kiri
+                   elif kiri_native "$R_GAMEDIR"; then R_ENGINE=kiri
                    elif is_evb_nwapp "$1"; then R_ENGINE=nwjs R_PACKED="${1##*/}"
                    elif has_windows_nwjs "$R_GAMEDIR" && is_zip_nwapp "$1"; then
                        R_ENGINE=nwjs R_PACKED="${1##*/}"

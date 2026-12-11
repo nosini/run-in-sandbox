@@ -111,8 +111,16 @@ pick() {                       # $1 = dir to strip, $@ = paths; sets PICKED
     PICKED="$dir/$rel"
 }
 
+# A KiriKiri game the native engine could read, but krkrsdl3 is not
+# installed: it runs under Proton, with a note on how to run it natively.
+kiri_missing() {                 # $1 = game dir; sets KIRI_MISSING
+    if is_kirikiri "$1" && [ -z "$(find_kirikiri_runtime || true)" ] && kirikiri_readable "$1"; then
+        KIRI_MISSING=1
+    fi
+}
+
 RO=(); CMD=(); GAMEDIR=""; PROTON=0; MKXP=0; PGMMV=0; RENPY=0; GODOT=0; KIRI=0; ALLOW_MANGOHUD=1
-RENPY_MISSING=""; GODOT_MISSING=""
+RENPY_MISSING=""; GODOT_MISSING=""; KIRI_MISSING=0
 
 # ---- figure out what was selected -----------------------------------------
 # Shared with the preferences dialog, so both agree on which game this is.
@@ -414,17 +422,17 @@ else
             PGMMV=1
         elif is_rgss "$GAMEDIR"; then
             MKXP=1
-        elif is_kirikiri "$GAMEDIR"; then
-            KIRI=1
         elif renpy_native "$GAMEDIR"; then
             RENPY=1
+        elif godot_native "$GAMEDIR"; then
+            GODOT=1
+        elif kiri_native "$GAMEDIR"; then
+            KIRI=1
         elif renpy_windows_only "$GAMEDIR"; then
             # No SDK for it yet: its own Windows starter, under Proton.
             RENPY_MISSING="$(renpy_release "$(renpy_version "$GAMEDIR")")"
             LAUNCHER="$GAMEDIR/$(renpy_exe "$GAMEDIR")"
             PROTON=1
-        elif godot_native "$GAMEDIR"; then
-            GODOT=1
         elif godot_supported "$GAMEDIR"; then
             # No runtime of its version yet: its own Windows export, under Proton.
             GODOT_MISSING="$(godot_release "$R_GODOT_VERSION")"
@@ -441,6 +449,7 @@ else
             pick "$GAMEDIR" "${exes[@]}" || exit 0         # picker cancelled
             LAUNCHER="$PICKED"
             PROTON=1
+            kiri_missing "$GAMEDIR"
         fi
     else
         LAUNCHER="$SEL"
@@ -450,9 +459,10 @@ else
                    elif is_rgss "$GAMEDIR"; then MKXP=1
                    elif renpy_native "$GAMEDIR"; then RENPY=1
                    elif godot_native "$GAMEDIR"; then GODOT=1
-                   elif is_kirikiri "$GAMEDIR"; then KIRI=1
+                   elif kiri_native "$GAMEDIR"; then KIRI=1
                    else
                        PROTON=1
+                       kiri_missing "$GAMEDIR"
                        renpy_windows_only "$GAMEDIR" && RENPY_MISSING="$(renpy_release "$(renpy_version "$GAMEDIR")")"
                        godot_supported "$GAMEDIR" && GODOT_MISSING="$(godot_release "$R_GODOT_VERSION")"
                    fi ;;
@@ -553,6 +563,10 @@ elif [ -n "$GODOT_MISSING" ]; then
     # The official runtime of the game's exact version runs it natively; until
     # its export templates are installed, Proton runs the Windows build.
     msg "Launching ${BASE} under Proton. To run it natively instead, get the Godot $GODOT_MISSING runtime with: sandbox-get-runtime godot $GODOT_MISSING"
+elif [ "$KIRI_MISSING" = 1 ]; then
+    # A KiriKiri game runs on krkrsdl3 once it is installed; until then,
+    # Proton runs its Windows .exe.
+    msg "Launching ${BASE} under Proton. To run it natively instead, install the KiriKiri engine krkrsdl3 with: sandbox-get-runtime kirikiri FILE_OR_URL"
 else
     msg "Launching ${BASE}…"
 fi

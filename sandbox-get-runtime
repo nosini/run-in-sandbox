@@ -857,8 +857,9 @@ def get_renpy(text):
 # ---- KiriKiri ---------------------------------------------------------------
 # One native engine for every KiriKiri game. There is no official release to
 # download: the file or URL is named on the command line, or KRKIRI_URL holds
-# it. A URL is only checked to be an ELF executable; there is no signature to
-# check against, so HTTPS (or a local file) is the assurance there is.
+# it. A URL must be HTTPS and is only checked to be an ELF executable; there is
+# no signature to check against, so HTTPS (or a local file) is the assurance
+# there is.
 
 def kirikiri_home():
     return data_home() / "kirikiri"
@@ -876,6 +877,8 @@ def get_kirikiri(source):
                       "  sandbox-get-runtime kirikiri /path/to/krkrsdl3\n"
                       "  sandbox-get-runtime kirikiri https://host/krkrsdl3\n"
                       "(or set KRKIRI_URL)")
+    if scheme(source) not in ("", "https"):
+        raise Failure(f"only an https:// URL or a local file will do: {source}")
     target = kirikiri_home()
     stage = staging(target)
     try:
@@ -909,7 +912,7 @@ if renpy_windows_only "$d"; then
 elif godot_windows_only "$d"; then
     printf 'godot\t%s\t%s\t%s\n' "$(godot_release "$R_GODOT_VERSION")" "$R_GODOT_UNSUPPORTED" \
         "$(find_godot_runtime "$R_GODOT_VERSION" || true)"
-elif is_kirikiri "$d"; then
+elif is_kirikiri "$d" && kirikiri_readable "$d"; then
     printf 'kirikiri\t-\t\t%s\n' "$(find_kirikiri_runtime || true)"
 else
     exit 3
@@ -1076,7 +1079,8 @@ def main(argv):
             get_renpy(argv[1])
         elif len(argv) == 2 and argv[0] == "kirikiri" and not folder_only:
             get_kirikiri(argv[1])
-        elif len(argv) == 1 and argv[0] == "kirikiri" and not folder_only:
+        elif len(argv) == 1 and argv[0] == "kirikiri" and not folder_only \
+                and not os.path.isdir(argv[0]):
             get_kirikiri("")
         elif len(argv) == 1 and argv[0] in ("godot", "renpy") and not folder_only \
                 and not os.path.isdir(argv[0]):
