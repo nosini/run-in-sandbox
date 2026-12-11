@@ -675,7 +675,7 @@ fi
 # its archives in a way only its own .exe reads; that one stays with Proton.
 kirikiri_readable() {                          # $1 = dir
     [ -f "$SANDBOX_KIRIKIRI_PREP" ] || return 1
-    python3 -I "$SANDBOX_KIRIKIRI_PREP" --check "$1" >/dev/null 2>&1
+    python3 -I "$SANDBOX_KIRIKIRI_PREP" --check -- "$1" >/dev/null 2>&1
 }
 
 # The one native runtime every KiriKiri game uses, wherever it is installed:

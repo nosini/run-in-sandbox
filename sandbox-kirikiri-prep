@@ -6,19 +6,22 @@ A KiriKiri game either reads its .xp3 archives in place, or needs them unpacked
 the game's sandbox, so everything it writes lands in the capture's overlay:
 the game folder on disk stays exactly as it came.
 
-    sandbox-kirikiri-prep [--install DIR] [--reset] GAMEDIR
-    sandbox-kirikiri-prep --check GAMEDIR
+    sandbox-kirikiri-prep [--install DIR] [--reset] [--] GAMEDIR
+    sandbox-kirikiri-prep --check [--] GAMEDIR
 
 - Archives that are plain are left alone; the engine reads them where they are.
 - XORed archives are unpacked into GAMEDIR/data, the archives are removed from
   the overlay's view (whiteouts, the originals are untouched), and the engine
-  then runs on GAMEDIR/data.
+  then runs on GAMEDIR/data. So are plain ones that an earlier run hid that
+  way: the overlay cannot show them again.
 - A loose tree keeps its layout; the engine runs on the folder holding
   startup.tjs.
 - Adds the .cf and default.ttf the engine needs, into the directory it runs on.
 - When that is GAMEDIR/data, its savedata/ is a link to GAMEDIR/savedata,
   where the game's .exe keeps saves under Proton: on every run, not only the
   first, so either way of running it finds the other's saves.
+
+Prints the folder the engine is to run on; everything else goes to stderr.
 
 --install names the game folder as installed, outside the overlay: the
 archives are read from there, so an update to them is seen even after the
@@ -27,30 +30,39 @@ archives the work was done for; later runs do nothing until they change, and
 --reset removes the marker so the next run prepares again.
 
 --check only tells whether the native engine can run GAMEDIR: startup.tjs must
-be readable, loose or in a top-level archive, as it is or XORed. Archives
-encrypted any other way are for the game's own .exe.
+be readable, loose or in a top-level archive, as it is or XORed, and every
+top-level archive must be readable one way or the other. Archives encrypted
+any other way are for the game's own .exe. It runs on the host, so the
+archives are read within fixed bounds.
 
 Exits 3 when GAMEDIR is not a KiriKiri game, 4 when its archives are encrypted
-in a way the native engine cannot read, 1 on failure.
+in a way the native engine cannot read, or are damaged, 1 on failure.
 """
-import io
+import errno
 import json
 import os
+import shutil
 import stat
 import struct
 import sys
 import zlib
 
 STAMP = ".kirikiri-prepared"
-STAMP_VERSION = 2
+STAMP_VERSION = 3
 MAGIC = b"XP3\r\n \x0a\x1a\x8b\x67\x01"
 NOT_KIRIKIRI = 3
 UNREADABLE = 4
 
-# An index or file this big is no game's: a corrupt or hostile archive.
-MAX_INDEX = 256 << 20
+# Bounds for an archive from anywhere: an index, file count or size beyond
+# them is no game's, but a corrupt or hostile archive's. The index is parsed
+# on the host, by --check, before any sandbox exists.
+MAX_INDEX = 64 << 20          # the index, decompressed
+MAX_ENTRIES = 300_000         # files in one archive
+MAX_SEGMENTS = 600_000        # their pieces, all together
+MAX_TOTAL = 64 << 30          # unpacked bytes, one archive's files together
 MAX_STAMP = 1 << 20
-SAMPLE = 64 << 10             # enough of a script to tell text from cipher
+SAMPLE = 4096                 # enough of a file to tell text from cipher
+VOTES = 32                    # files looked at to tell an archive's scheme
 CHUNK = 1 << 20
 
 MAGICS = {
@@ -78,9 +90,20 @@ CJK_FONTS = ("vl-pgothic", "ipaexg", "ipagp", "takaopgothic", "vl-gothic", "ipag
              "takaogothic", "droidsansfallback", "wqy", "notosanscjk", "notosansjp",
              "sourcehansans")
 
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
 
 class Failure(Exception):
     pass
+
+
+# What a damaged or hostile archive can raise while it is read.
+ARCHIVE_ERRORS = (Failure, OSError, zlib.error, struct.error, ValueError, OverflowError)
+
+
+def say(text):
+    print(f"sandbox-kirikiri-prep: {text}", file=sys.stderr)
 
 
 def xor_table(key):
@@ -91,28 +114,50 @@ def xored(data, key):
     return data.translate(xor_table(key)) if key else data
 
 
-def text_score(data):
-    """How much DATA looks like a script, as (strength, share of text bytes).
+# ---- telling text from cipher ------------------------------------------------
 
-    Strength 2 is a byte order mark or UTF-16 text without control
-    characters, 1 single-byte text (ASCII, Shift-JIS, UTF-8) with no control
-    bytes, 0 anything else: cipher, or a binary marker. Decoding as cp932 is
-    no use here: almost any byte is printable there."""
-    sample = data[:4096]
+def clean_text(text):
+    return not any(ord(ch) < 32 and ord(ch) not in TEXT_CONTROLS for ch in text)
+
+
+def spacing(text):
+    """The share of spaces and line breaks: plenty in a script, next to none
+    in the same script XORed, whatever else stays printable."""
+    return sum(1 for ch in text if ch in " \r\n\t") / max(1, len(text))
+
+
+def text_score(data):
+    """How much DATA looks like a script, as (strength, share of text bytes,
+    share of spacing), compared as a tuple.
+
+    Strength 2 is text with a byte order mark, or UTF-16 text, without
+    control characters; 1 single-byte text (ASCII, Shift-JIS, UTF-8) with no
+    control bytes; 0 anything else: cipher, or a binary marker. Decoding as
+    cp932 is no use here: almost any byte is printable there."""
+    sample = data[:SAMPLE]
     if not sample:
-        return (1, 1.0)
-    if sample[:2] in (b"\xff\xfe", b"\xfe\xff") or sample[:3] == b"\xef\xbb\xbf":
-        return (2, 1.0)
+        return (1, 1.0, 0.0)
+    for bom, codec in ((b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"),
+                       (b"\xfe\xff", "utf-16-be")):
+        if sample.startswith(bom):
+            body = sample[len(bom):]
+            if codec != "utf-8":
+                body = body[:len(body) & ~1]
+            text = body.decode(codec, "replace")
+            if clean_text(text) and text.count("�") <= len(text) // 50:
+                return (2, 1.0, spacing(text))
+            break
     high = sample[1::2]
     zero_high = sum(1 for byte in high if byte == 0) / max(1, len(high))
     ascii_bytes = sum(1 for byte in sample if byte in TEXT_CONTROLS or 32 <= byte < 127)
     if zero_high > 0.5:
         text = sample[:len(sample) & ~1].decode("utf-16-le", "replace")
-        if not any(ord(ch) < 32 and ord(ch) not in TEXT_CONTROLS for ch in text):
-            return (2, zero_high)
+        if clean_text(text):
+            return (2, zero_high, spacing(text))
+    text = sample.decode("latin-1")
     if len(sample.translate(None, BAD_BYTES)) == len(sample):
-        return (1, ascii_bytes / len(sample))
-    return (0, max(zero_high, ascii_bytes / len(sample)))
+        return (1, ascii_bytes / len(sample), spacing(text))
+    return (0, max(zero_high, ascii_bytes / len(sample)), spacing(text))
 
 
 def is_marker(raw):
@@ -131,11 +176,48 @@ def plausible(name, data):
     return True
 
 
+def vote(path, raw, key):
+    """What one file's start says about its archive: "plain", "xored",
+    "neither" (it reads neither way: another cipher), or None (it cannot
+    tell)."""
+    ext = os.path.splitext(path)[1].lower()
+    alt = xored(raw, key)
+    if ext in MAGICS:
+        p_raw, p_alt = plausible(path, raw), plausible(path, alt)
+        if p_raw != p_alt:
+            return "plain" if p_raw else "xored"
+        return None if p_raw else "neither"
+    if ext in TEXTY:
+        # Text that reads neither way may be compiled TJS: no vote. Images
+        # with a known signature are what tell another cipher.
+        s_raw, s_alt = text_score(raw), text_score(alt)
+        if max(s_raw, s_alt)[0] == 0 or s_raw == s_alt:
+            return None
+        return "xored" if s_alt > s_raw else "plain"
+    return None
+
+
+def keep_raw(path, raw, alt):
+    """In an XORed archive, whether one entry is plainly stored as it is: its
+    raw bytes are what its kind looks like, and XORed they are not."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in MAGICS:
+        return plausible(path, raw) and not plausible(path, alt)
+    if ext in TEXTY:
+        return text_score(raw) > text_score(alt)
+    return False
+
+
+# ---- the XP3 index -------------------------------------------------------------
+
 def clean(path):
     path = path.replace("\\", "/").lstrip("/")
     parts = [p for p in path.split("/") if p not in ("", ".", "..")]
     if parts and parts[0].endswith(":"):
         parts = parts[1:]
+    for part in parts:
+        if any(ord(ch) < 32 for ch in part) or len(part.encode("utf-8", "surrogatepass")) > 255:
+            raise Failure(f"refusing the file name {path!r}")
     return "/".join(parts)
 
 
@@ -143,10 +225,10 @@ def utf16_name(raw):
     return raw.decode("utf-16-le", "replace")
 
 
-def open_regular(path):
+def open_regular(path, dir_fd=None):
     """PATH for reading, only as a regular file: never a FIFO a game left, nor
     a link out of its folder."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    fd = os.open(path, READ_FLAGS, dir_fd=dir_fd)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise Failure(f"not a regular file: {path}")
@@ -175,131 +257,159 @@ def u64(f):
     return struct.unpack("<Q", exact(f, 8))[0]
 
 
-def table_offset(f):
+def seek(f, offset, size):
+    """Seek to OFFSET in an archive of SIZE bytes, never past its end."""
+    if offset >= size:
+        raise Failure("XP3 offset past the end of the archive")
+    f.seek(offset)
+
+
+def table_offset(f, size):
     f.seek(0)
     if f.read(len(MAGIC)) != MAGIC:
         raise Failure("not an XP3 archive")
     main = u64(f)
-    if u32(f) == 1:             # at 19: KiriKiri 2.28's header, with a cushion
-        f.seek(main)
-        u8(f)
+    # KiriKiri 2.28 and later: the offset leads to a header right after this
+    # one (0x17), flagged 0x80, which holds the index's own offset. An older
+    # archive's first file may start with the same bytes, so all must agree.
+    if main == 0x17 and u32(f) == 1 and u8(f) == 0x80:
         u64(f)
         return u64(f)
     return main
 
 
-def read_table(f):
+def read_table(f, size):
     """The archive's index only: the files' contents stay on disk."""
-    f.seek(table_offset(f))
+    seek(f, table_offset(f, size), size)
     compressed = u8(f) != 0
-    size = u64(f)
+    length = u64(f)
     if compressed:
         u64(f)
-    if size > MAX_INDEX:
+    if length > min(MAX_INDEX, size):
         raise Failure("XP3 index too large")
-    blob = exact(f, size)
+    blob = exact(f, length)
     if compressed:
         inflate = zlib.decompressobj()
         blob = inflate.decompress(blob, MAX_INDEX)
         if inflate.unconsumed_tail:
             raise Failure("XP3 index too large")
-    return io.BytesIO(blob)
+        if not inflate.eof:
+            raise Failure("truncated XP3 index")
+    return memoryview(blob)
+
+
+def chunks(view):
+    """(tag, body) for each chunk in VIEW, bodies as views: nothing copied."""
+    pos = 0
+    while pos + 12 <= len(view):
+        tag = bytes(view[pos:pos + 4])
+        length = struct.unpack_from("<Q", view, pos + 4)[0]
+        pos += 12
+        if length > len(view) - pos:
+            raise Failure("truncated XP3 index")
+        yield tag, view[pos:pos + length]
+        pos += length
 
 
 def parse_entries(f):
-    table = read_table(f)
+    """The archive's files, as (path, segments, adlr); segments are
+    (flags, offset, size, stored size) tuples within the file."""
+    size = os.fstat(f.fileno()).st_size
+    table = read_table(f, size)
     fn_map = {}
-    raw = []
-    while True:
-        head = table.read(4)
-        if len(head) < 4:
-            break
-        size = struct.unpack("<Q", exact(table, 8))[0]
-        raw.append((head, io.BytesIO(table.read(size))))
-    for head, payload in raw:
-        if head in (b"hnfn", b"eliF"):
-            key = struct.unpack("<I", exact(payload, 4))[0]
-            count = struct.unpack("<H", exact(payload, 2))[0]
-            fn_map[key] = utf16_name(payload.read(count * 2))
+    files = []
+    for tag, body in chunks(table):
+        if tag in (b"hnfn", b"eliF"):
+            if len(body) < 6:
+                raise Failure("malformed XP3 name chunk")
+            key, count = struct.unpack_from("<IH", body)
+            fn_map[key] = utf16_name(bytes(body[6:6 + count * 2]))
+        elif tag == b"File":
+            files.append(body)
+            if len(files) > MAX_ENTRIES:
+                raise Failure("too many files in the XP3 archive")
     entries = []
-    for head, payload in raw:
-        if head == b"File":
-            entries.append(parse_file_entry(payload, fn_map))
+    pieces = total = 0
+    for body in files:
+        path, segm, adlr = parse_file_entry(body, fn_map, size)
+        pieces += len(segm)
+        total += sum(seg[2] for seg in segm)
+        if pieces > MAX_SEGMENTS or total > MAX_TOTAL:
+            raise Failure("XP3 archive too large")
+        entries.append((path, segm, adlr))
     return entries
 
 
-def parse_file_entry(buf, fn_map):
-    info = segm = adlr = None
-    while True:
-        head = buf.read(4)
-        if len(head) < 4:
-            break
-        size = struct.unpack("<Q", exact(buf, 8))[0]
-        body = io.BytesIO(buf.read(size))
-        if head == b"info":
-            body.read(4)
-            orig = struct.unpack("<Q", exact(body, 8))[0]
-            body.read(8)
-            count = struct.unpack("<H", exact(body, 2))[0]
-            info = {"size": orig, "name": utf16_name(body.read(count * 2))}
-        elif head == b"segm":
+def parse_file_entry(body, fn_map, size):
+    name = segm = adlr = None
+    for tag, part in chunks(body):
+        if tag == b"info":
+            if len(part) < 22:
+                raise Failure("malformed File entry")
+            count = struct.unpack_from("<H", part, 20)[0]
+            name = utf16_name(bytes(part[22:22 + count * 2]))
+        elif tag == b"segm":
             segm = []
-            while True:
-                chunk = body.read(28)
-                if len(chunk) < 28:
-                    break
-                flags, offset, orig, comp = struct.unpack("<IQQQ", chunk)
-                segm.append({"flags": flags, "offset": offset,
-                             "orig": orig, "comp": comp})
-        elif head == b"adlr":
-            adlr = struct.unpack("<I", exact(body, 4))[0]
-    if info is None or not segm:
+            for at in range(0, len(part) - 27, 28):
+                flags, offset, orig, comp = struct.unpack_from("<IQQQ", part, at)
+                stored = comp if flags & 7 else orig
+                if offset > size or stored > size - offset:
+                    raise Failure("XP3 file data past the end of the archive")
+                if orig > MAX_TOTAL:
+                    raise Failure("XP3 archive too large")
+                segm.append((flags, offset, orig, stored))
+                if len(segm) > MAX_SEGMENTS:
+                    raise Failure("XP3 archive too large")
+        elif tag == b"adlr":
+            if len(part) < 4:
+                raise Failure("malformed File entry")
+            adlr = struct.unpack_from("<I", part)[0]
+    if name is None or not segm:
         raise Failure("malformed File entry")
-    return {"path": clean(fn_map.get(adlr) or info["name"]), "segments": segm,
-            "adlr": adlr}
+    return clean(fn_map.get(adlr) or name), tuple(segm), adlr
 
 
 def segments(f, entry, limit=None):
-    """The entry's contents, a piece at a time; LIMIT bytes at most."""
+    """The entry's contents, a piece at a time; LIMIT bytes at most. A piece
+    never inflates past the size the index gives it."""
     left = limit
-    for seg in entry["segments"]:
+    for flags, offset, orig, stored in entry[1]:
         if left is not None and left <= 0:
             return
-        f.seek(seg["offset"])
-        if seg["flags"] & 7:
+        f.seek(offset)
+        want = orig if left is None else min(orig, left)
+        if flags & 7:
             inflate = zlib.decompressobj()
-            todo = seg["comp"]
-            while todo > 0 and (left is None or left > 0):
-                raw = f.read(min(CHUNK, todo))
-                if not raw:
-                    raise Failure("truncated XP3 archive")
-                todo -= len(raw)
-                piece = inflate.decompress(raw, CHUNK if left is None else min(CHUNK, left))
-                while True:
-                    if piece:
-                        if left is not None:
-                            left -= len(piece)
-                        yield piece
-                    if not inflate.unconsumed_tail or (left is not None and left <= 0):
+            todo, made = stored, 0
+            data = b""
+            while made < want:
+                if not data:
+                    if todo <= 0:
                         break
-                    piece = inflate.decompress(inflate.unconsumed_tail,
-                                               CHUNK if left is None else min(CHUNK, left))
-            piece = inflate.flush() if left is None or left > 0 else b""
-            if left is not None:
-                piece = piece[:left]
-                left -= len(piece)
-            if piece:
-                yield piece
+                    data = f.read(min(CHUNK, todo))
+                    if not data:
+                        raise Failure("truncated XP3 archive")
+                    todo -= len(data)
+                piece = inflate.decompress(data, min(CHUNK, want - made))
+                data = inflate.unconsumed_tail
+                if piece:
+                    made += len(piece)
+                    yield piece
+                elif inflate.eof or not data and todo <= 0:
+                    break
+            if left is None and made != orig:
+                raise Failure("XP3 file data does not match its size")
         else:
-            todo = seg["orig"] if left is None else min(seg["orig"], left)
+            todo, made = want, 0
             while todo > 0:
                 piece = f.read(min(CHUNK, todo))
                 if not piece:
                     raise Failure("truncated XP3 archive")
                 todo -= len(piece)
-                if left is not None:
-                    left -= len(piece)
+                made += len(piece)
                 yield piece
+        if left is not None:
+            left -= made
 
 
 def head_bytes(f, entry, limit=SAMPLE):
@@ -307,67 +417,46 @@ def head_bytes(f, entry, limit=SAMPLE):
 
 
 def key_of(entry):
-    return (entry.get("adlr") or 0) & 0xFF
+    return (entry[2] or 0) & 0xFF
 
 
-def keep_raw(path, raw, alt):
-    """In an XORed archive, whether one entry is plainly stored as it is: its
-    raw bytes are what its kind looks like, and XORed they are not."""
-    ext = os.path.splitext(path)[1].lower()
-    if ext in MAGICS:
-        return plausible(path, raw) and not plausible(path, alt)
-    if ext in TEXTY:
-        return text_score(raw) > text_score(alt)
-    return False
+# ---- which archives, and how to read them --------------------------------------
 
-
-def write_entry(f, entry, out, xor):
-    """Write ENTRY to OUT, XORed with its key when XOR is set, unless its own
-    start shows it stored plain."""
-    key = key_of(entry) if xor else 0
-    if key:
-        head = head_bytes(f, entry, 4096)
-        if keep_raw(entry["path"], head, xored(head, key)):
-            key = 0
-    table = xor_table(key) if key else None
-    for piece in segments(f, entry):
-        out.write(piece.translate(table) if table else piece)
-
-
-def startup_kind(f, entries):
-    """For an archive holding startup.tjs: "plain" or "xored", whichever way
-    it reads as a script, or None when neither does (another cipher)."""
+def archive_kind(f, entries):
+    """How one archive's files are stored: "plain", "xored", or None for
+    another cipher; and whether it holds startup.tjs. Several files vote,
+    startup.tjs among them, so one file that happens to have no key, or is
+    stored plain in a repack, does not decide it."""
+    votes = {"plain": 0, "xored": 0, "neither": 0}
+    startup = False
+    startup_said = None
+    looked = 0
     for entry in entries:
-        if entry["path"].lower() != "startup.tjs":
+        path = entry[0]
+        ext = os.path.splitext(path)[1].lower()
+        is_startup = path.lower() == "startup.tjs"
+        if not is_startup and (looked >= VOTES or (ext not in MAGICS and ext not in TEXTY)):
             continue
-        raw = head_bytes(f, entry, 4096)
-        key = key_of(entry)
-        plain = text_score(raw)
-        alt = text_score(xored(raw, key)) if key else (0, 0.0)
-        if max(plain, alt)[0] == 0:
-            return None
-        return "xored" if alt > plain else "plain"
-    return "absent"
-
-
-def guess_xored(f, entries):
-    """Without startup.tjs: True when the first recognisable file only makes
-    sense after the adler32-derived XOR."""
-    for entry in entries:
-        ext = os.path.splitext(entry["path"])[1].lower()
-        if ext not in MAGICS and ext not in TEXTY:
+        raw = head_bytes(f, entry)
+        if is_startup:
+            startup = True
+            # Readable one way or the other, or the engine cannot start.
+            key = key_of(entry)
+            if max(text_score(raw), text_score(xored(raw, key)) if key else (0,))[0] == 0:
+                return None, startup
+        if not raw or not key_of(entry):
             continue
-        data = head_bytes(f, entry, 4096)
-        if not data:
-            continue
-        key = key_of(entry)
-        if not key:
-            return False
-        alt = xored(data, key)
-        if ext in MAGICS:
-            return not plausible(entry["path"], data) and plausible(entry["path"], alt)
-        return text_score(alt) > text_score(data)
-    return False
+        looked += 1
+        said = vote(path, raw, key_of(entry))
+        if said:
+            votes[said] += 1
+            if is_startup:
+                startup_said = said
+    if votes["neither"] > votes["plain"] + votes["xored"]:
+        return None, startup
+    if votes["xored"] == votes["plain"] and startup_said in ("plain", "xored"):
+        return startup_said, startup        # a tie: startup.tjs decides
+    return ("xored" if votes["xored"] > votes["plain"] else "plain"), startup
 
 
 def top_archives(folder):
@@ -386,60 +475,167 @@ def top_archives(folder):
     return sorted(found, key=lambda item: (item[0].lower().startswith("patch"), item[0]))
 
 
+def is_regular(dir_fd, name):
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def open_dir(base_fd, parts, create=False):
+    """The folder PARTS below BASE_FD, without following a link on the way:
+    a game may have left one there. None where it is missing (or is not a
+    folder) and CREATE is not set."""
+    fd = os.dup(base_fd)
+    try:
+        for part in parts:
+            try:
+                inner = os.open(part, DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    os.close(fd)
+                    return None
+                os.mkdir(part, 0o755, dir_fd=fd)
+                inner = os.open(part, DIR_FLAGS, dir_fd=fd)
+            except (NotADirectoryError, OSError) as error:
+                if not create and error.errno in (errno.ENOTDIR, errno.ELOOP):
+                    os.close(fd)
+                    return None
+                raise Failure(f"{part} is not a folder (a link?): {error.strerror}")
+            os.close(fd)
+            fd = inner
+        return fd
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def loose_startup(game):
-    return (os.path.isfile(os.path.join(game, "startup.tjs"))
-            or os.path.isfile(os.path.join(game, "data", "startup.tjs")))
+    """Where a loose startup.tjs is: "data", ".", or None."""
+    with Folder(game) as game_fd:
+        data = open_dir(game_fd, ["data"])
+        if data is not None:
+            try:
+                if is_regular(data, "startup.tjs"):
+                    return "data"
+            finally:
+                os.close(data)
+        if is_regular(game_fd, "startup.tjs"):
+            return "."
+    return None
+
+
+class Folder:
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+
+    def __enter__(self):
+        return self.fd
+
+    def __exit__(self, *_):
+        os.close(self.fd)
 
 
 def classify(game, source=None):
-    """How the engine can run GAME: "loose", "plain" or "xored"; raises
-    SystemExit(NOT_KIRIKIRI) or SystemExit(UNREADABLE) with a message when it
-    cannot. Archives are read from SOURCE, the install, when given."""
+    """How the engine can run GAME: ("loose" | "plain" | "xored", {archive:
+    "plain" | "xored"}). Raises SystemExit(NOT_KIRIKIRI) or
+    SystemExit(UNREADABLE) with a message when it cannot. Archives are read
+    from SOURCE, the install, when given."""
     source = source or game
     archives = top_archives(source)
     loose = loose_startup(game)
     if not archives and not loose:
-        print(f"sandbox-kirikiri-prep: no startup.tjs or .xp3 archive at the top of {game}",
-              file=sys.stderr)
+        say(f"no startup.tjs or .xp3 archive at the top of {game}")
         raise SystemExit(NOT_KIRIKIRI)
-    first = None
+    kinds = {}
+    startup = False
     for name, _, _ in archives:
         try:
             with open_regular(os.path.join(source, name)) as f:
-                entries = parse_entries(f)
-                kind = startup_kind(f, entries)
-                if first is None:
-                    first = guess_xored(f, entries)
-        except (Failure, OSError, zlib.error, struct.error) as error:
-            print(f"sandbox-kirikiri-prep: {name}: {error}", file=sys.stderr)
+                kind, has_startup = archive_kind(f, parse_entries(f))
+        except ARCHIVE_ERRORS as error:
+            say(f"{name}: {error}")
             raise SystemExit(UNREADABLE)
         if kind is None:
-            print(f"sandbox-kirikiri-prep: {name} is encrypted in a way the native engine "
-                  "cannot read; the game's own .exe can, under Proton", file=sys.stderr)
+            say(f"{name} is encrypted in a way the native engine cannot read; "
+                "the game's own .exe can, under Proton")
             raise SystemExit(UNREADABLE)
-        if kind != "absent":
-            return kind
-    if loose:
-        # The scheme is per release, so the first archive answers for all.
-        return "xored" if first else "loose"
-    print(f"sandbox-kirikiri-prep: no archive at the top of {game} holds startup.tjs",
-          file=sys.stderr)
-    raise SystemExit(UNREADABLE)
+        kinds[name] = kind
+        startup = startup or has_startup
+    if not startup and not loose:
+        say(f"no archive at the top of {game} holds startup.tjs")
+        raise SystemExit(UNREADABLE)
+    if "xored" in kinds.values():
+        return "xored", kinds
+    # startup.tjs in an archive: the engine runs where the archives are.
+    return ("plain" if startup else "loose"), kinds
 
 
-def unpack(archive, dest):
+# ---- writing into the overlay, never through a link -------------------------------
+
+def write_atomic(dir_fd, name, pieces):
+    """NAME in DIR_FD, written whole through a temporary file and renamed
+    into place: a link or FIFO the game left there is replaced, never
+    followed or opened."""
+    tmp = f".kirikiri-prep-{os.getpid()}.tmp"
+    try:
+        os.unlink(tmp, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 0o644, dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            for piece in pieces:
+                out.write(piece)
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+
+def read_file(f):
+    while True:
+        piece = f.read(CHUNK)
+        if not piece:
+            return
+        yield piece
+
+
+def entry_pieces(f, entry, xor):
+    """ENTRY's contents, XORed with its key when XOR is set, unless its own
+    start shows it stored plain."""
+    key = key_of(entry) if xor else 0
+    if key:
+        head = head_bytes(f, entry)
+        if keep_raw(entry[0], head, xored(head, key)):
+            key = 0
+    table = xor_table(key) if key else None
+    for piece in segments(f, entry):
+        yield piece.translate(table) if table else piece
+
+
+def unpack(archive, dest_fd, xor):
     written = 0
     with open_regular(archive) as f:
         for entry in parse_entries(f):
-            if not entry["path"]:
+            if not entry[0]:
                 continue
-            target = os.path.join(dest, entry["path"])
-            if os.path.commonpath((os.path.abspath(dest), os.path.abspath(target))) \
-                    != os.path.abspath(dest):
+            parts = entry[0].split("/")
+            folder = open_dir(dest_fd, parts[:-1], create=True)
+            try:
+                write_atomic(folder, parts[-1], entry_pieces(f, entry, xor))
+            except IsADirectoryError:
+                say(f"not unpacking {entry[0]}: a folder is in its place")
                 continue
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "wb") as out:
-                write_entry(f, entry, out, True)
+            finally:
+                os.close(folder)
             written += 1
     return written
 
@@ -467,9 +663,9 @@ def find_font(roots=("/usr/share/fonts", "/usr/local/share/fonts")):
     return best[3] if best else None
 
 
-def read_stamp(path):
+def read_stamp(game_fd):
     try:
-        with open_regular(path) as f:
+        with open_regular(STAMP, game_fd) as f:
             text = f.read(MAX_STAMP + 1)
         if len(text) > MAX_STAMP:
             return None
@@ -478,125 +674,205 @@ def read_stamp(path):
         return None
 
 
-def spare_name(folder, name, tag):
-    """NAME.TAG in FOLDER, or NAME.TAG-2 and on, whichever is free."""
+# ---- one save folder for both ways of running it ----------------------------------
+
+def spare_name(dir_fd, name, tag):
+    """NAME.TAG in DIR_FD, or NAME.TAG-2 and on, whichever is free."""
     candidate, n = f"{name}.{tag}", 1
-    while os.path.lexists(os.path.join(folder, candidate)):
+    while True:
+        try:
+            os.stat(candidate, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return candidate
         n += 1
         candidate = f"{name}.{tag}-{n}"
-    return candidate
 
 
-def share_saves(game):
+def move(src_fd, name, dst_fd, target):
+    """Move NAME to TARGET. A folder overlayfs keeps in its lower layer
+    cannot be renamed there (EXDEV without redirect_dir): it is made anew
+    and its contents moved one by one."""
+    try:
+        os.rename(name, target, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        return
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+    info = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+    if stat.S_ISDIR(info.st_mode):
+        os.mkdir(target, 0o755, dir_fd=dst_fd)
+        inner_src = os.open(name, DIR_FLAGS, dir_fd=src_fd)
+        inner_dst = os.open(target, DIR_FLAGS, dir_fd=dst_fd)
+        try:
+            for child in sorted(os.listdir(inner_src)):
+                move(inner_src, child, inner_dst, child)
+        finally:
+            os.close(inner_src)
+            os.close(inner_dst)
+        os.rmdir(name, dir_fd=src_fd)
+    elif stat.S_ISREG(info.st_mode):
+        with open_regular(name, src_fd) as f:
+            write_atomic(dst_fd, target, read_file(f))
+        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns), dir_fd=dst_fd)
+        os.unlink(name, dir_fd=src_fd)
+    else:
+        raise OSError(errno.EXDEV, f"cannot move {name} across overlay layers")
+
+
+def share_saves(game_fd):
     """One save folder for both ways of running the game. KiriKiri keeps
     saves in savedata/ beside the folder it runs: the .exe under Proton runs
     in GAME, krkrsdl3 in GAME/data once the archives are unpacked there. That
     savedata/ becomes a link to GAME/savedata, after what the native runs
     saved there is moved over. Where both have a file of the same name the
     newer keeps it, and the other one is kept beside it, renamed."""
-    data = os.path.join(game, "data")
-    if not os.path.isfile(os.path.join(data, "startup.tjs")):
+    data = open_dir(game_fd, ["data"])
+    if data is None:
         return                    # the engine runs in GAME: already shared
-    native = os.path.join(data, "savedata")
-    shared = os.path.join(game, "savedata")
-    link = os.path.join("..", "savedata")
-    if os.path.islink(native):
-        return                    # ours, or the game's own: left as it is
-    if os.path.lexists(shared) and (os.path.islink(shared) or not os.path.isdir(shared)):
-        print("sandbox-kirikiri-prep: savedata is not a folder; saves stay apart", file=sys.stderr)
-        return
-    os.makedirs(shared, exist_ok=True)
-    if os.path.lexists(native):
-        if not os.path.isdir(native):
+    try:
+        if not is_regular(data, "startup.tjs"):
             return
-        for name in sorted(os.listdir(native)):
-            source = os.path.join(native, name)
-            target = os.path.join(shared, name)
-            if os.path.lexists(target):
-                if os.lstat(source).st_mtime_ns > os.lstat(target).st_mtime_ns:
-                    os.rename(target, os.path.join(shared, spare_name(shared, name, "proton")))
-                else:
-                    os.rename(source, os.path.join(shared, spare_name(shared, name, "native")))
-                    continue
-            os.rename(source, target)
-        os.rmdir(native)
-        print("moved the native runs' saves to savedata/, shared with Proton")
-    os.symlink(link, native)
+        try:
+            info = os.stat("savedata", dir_fd=data, follow_symlinks=False)
+        except FileNotFoundError:
+            info = None
+        if info is not None and not stat.S_ISDIR(info.st_mode):
+            return                # ours (a link), or the game's own: left as it is
+        try:
+            shared = open_dir(game_fd, ["savedata"], create=True)
+        except Failure:
+            say("savedata is not a folder; saves stay apart")
+            return
+        try:
+            if info is not None:
+                native = os.open("savedata", DIR_FLAGS, dir_fd=data)
+                try:
+                    for name in sorted(os.listdir(native)):
+                        mine = os.stat(name, dir_fd=native, follow_symlinks=False)
+                        try:
+                            theirs = os.stat(name, dir_fd=shared, follow_symlinks=False)
+                        except FileNotFoundError:
+                            theirs = None
+                        if theirs is not None:
+                            if mine.st_mtime_ns > theirs.st_mtime_ns:
+                                os.rename(name, spare_name(shared, name, "proton"),
+                                          src_dir_fd=shared, dst_dir_fd=shared)
+                            else:
+                                move(native, name, shared, spare_name(shared, name, "native"))
+                                continue
+                        move(native, name, shared, name)
+                finally:
+                    os.close(native)
+                os.rmdir("savedata", dir_fd=data)
+                say("moved the native runs' saves to savedata/, shared with Proton")
+            os.symlink(os.path.join("..", "savedata"), "savedata", dir_fd=data)
+        finally:
+            os.close(shared)
+    finally:
+        os.close(data)
 
+
+# ---- preparing ------------------------------------------------------------------
 
 def prepare(game, source=None):
-    result = prepare_files(game, source)
-    share_saves(game)
-    return result
+    """Prepare GAME; the folder the engine runs on, GAME or GAME/data."""
+    with Folder(game) as game_fd:
+        run = prepare_files(game, game_fd, source)
+        share_saves(game_fd)
+    return game if run == "." else os.path.join(game, run)
 
 
-def prepare_files(game, source=None):
+def copy_into(dst_fd, name, src_path, src_fd=None):
+    with open_regular(src_path, src_fd) as src:
+        write_atomic(dst_fd, name, read_file(src))
+
+
+def copy_font(dst_fd, path):
+    # The system's fonts, often links (fontconfig, alternatives): followed.
+    with open(path, "rb") as src:
+        write_atomic(dst_fd, "default.ttf", read_file(src))
+
+
+def prepare_files(game, game_fd, source=None):
     source = source or game
-    stamp = os.path.join(game, STAMP)
     archives = top_archives(source)
     identity = [list(item) for item in archives]
-    saved = read_stamp(stamp)
+    saved = read_stamp(game_fd)
     if isinstance(saved, dict) and saved.get("version") == STAMP_VERSION \
-            and saved.get("archives") == identity:
-        return 0
+            and saved.get("archives") == identity and saved.get("data") in (".", "data"):
+        return saved["data"]
 
-    kind = classify(game, source)
-    if kind == "xored":
-        dest = os.path.join(game, "data")
-        os.makedirs(dest, exist_ok=True)
-        total = 0
-        # Unpacked again over what an earlier version left: the archives
-        # changed, so every file in them is written anew.
-        for name, _, _ in archives:
-            print(f"unpacking {name}")
-            total += unpack(os.path.join(source, name), dest)
+    kind, kinds = classify(game, source)
+    # An archive an earlier run hid cannot be shown again from in here: once
+    # one is, they all go to data/, plain or not.
+    hidden = any(not is_regular(game_fd, name) for name, _, _ in archives)
+    if kind == "xored" or (archives and hidden):
+        dest = open_dir(game_fd, ["data"], create=True)
+        try:
+            total = 0
+            # Unpacked again over what an earlier version left: the archives
+            # changed, so every file in them is written anew.
+            for name, _, _ in archives:
+                say(f"unpacking {name}")
+                total += unpack(os.path.join(source, name), dest, kinds[name] == "xored")
+        finally:
+            os.close(dest)
         # Hides the archives from the engine in this capture only; the install
         # keeps them. Overlayfs turns each unlink into a whiteout.
         for name, _, _ in archives:
             try:
-                os.unlink(os.path.join(game, name))
+                os.unlink(name, dir_fd=game_fd)
             except FileNotFoundError:
                 pass
-        print(f"unpacked {total} files; archives hidden in the overlay")
-        data = dest
+        say(f"unpacked {total} files; archives hidden in the overlay")
+        run = "data"
     elif kind == "loose":
-        data = os.path.join(game, "data") if os.path.isfile(
-            os.path.join(game, "data", "startup.tjs")) else game
+        run = loose_startup(game) or "."
     else:
-        data = game       # plain archives, read in place
+        run = "."         # plain archives, read in place
+    data = game_fd if run == "." else open_dir(game_fd, ["data"])
+    if data is None:
+        raise Failure("data/ is not a folder (a link?)")
+    try:
+        finish(game_fd, data)
+    finally:
+        if data != game_fd:
+            os.close(data)
+    write_atomic(game_fd, STAMP, [json.dumps({
+        "version": STAMP_VERSION, "archives": identity, "kind": kind, "data": run}).encode()])
+    return run
 
+
+def finish(game_fd, data):
+    """The fixes the engine needs in DATA, the folder it runs on."""
     # Some releases ship system/AfterInit.tjs as a two-byte marker instead of
     # a script. KiriKiri2 ignores it; the TJS parser here stops on its 0x01
     # byte. An empty script keeps the hook doing nothing. A real script, in
     # whatever encoding, stays as it is.
-    after = os.path.join(data, "system", "AfterInit.tjs")
-    if os.path.isfile(after):
-        with open(after, "rb") as handle:
-            raw = handle.read(17)
-        if is_marker(raw):
-            with open(after, "wb") as handle:
-                handle.write(b"\xff\xfe/\x00/\x00\r\x00\n\x00")
-            print("replaced the binary system/AfterInit.tjs marker with a no-op script")
+    system = open_dir(data, ["system"])
+    if system is not None:
+        try:
+            if is_regular(system, "AfterInit.tjs"):
+                with open_regular("AfterInit.tjs", system) as handle:
+                    raw = handle.read(17)
+                if is_marker(raw):
+                    write_atomic(system, "AfterInit.tjs", [b"\xff\xfe/\x00/\x00\r\x00\n\x00"])
+                    say("replaced the binary system/AfterInit.tjs marker with a no-op script")
+        finally:
+            os.close(system)
 
     # The .cf check resolves against the directory the engine runs on.
-    cf = next((name for name in sorted(os.listdir(game))
-               if name.lower().endswith(".cf") and os.path.isfile(os.path.join(game, name))), None)
-    if cf and not os.path.isfile(os.path.join(data, ".cf")):
-        with open(os.path.join(game, cf), "rb") as src, open(os.path.join(data, ".cf"), "wb") as out:
-            out.write(src.read())
+    cf = next((name for name in sorted(os.listdir(game_fd))
+               if name.lower().endswith(".cf") and is_regular(game_fd, name)), None)
+    if cf and not is_regular(data, ".cf"):
+        copy_into(data, ".cf", cf, game_fd)
 
     # TVPInitFontNames runs before the storage media is registered; a font in
     # the project directory takes the branch that does not throw.
-    if not os.path.isfile(os.path.join(data, "default.ttf")):
+    if not is_regular(data, "default.ttf"):
         font = find_font()
         if font:
-            with open(font, "rb") as src, open(os.path.join(data, "default.ttf"), "wb") as out:
-                out.write(src.read())
-
-    with open(stamp, "w", encoding="utf-8") as out:
-        json.dump({"version": STAMP_VERSION, "archives": identity, "kind": kind,
-                   "data": os.path.relpath(data, game)}, out)
-    return 0
+            copy_font(data, font)
 
 
 def main(argv):
@@ -606,6 +882,9 @@ def main(argv):
     argv = list(argv)
     while argv:
         arg = argv.pop(0)
+        if arg == "--":
+            args.extend(argv)
+            break
         if arg in ("-h", "--help"):
             print(__doc__.strip())
             return 0
@@ -615,38 +894,39 @@ def main(argv):
             check = True
         elif arg == "--install":
             if not argv:
-                print("sandbox-kirikiri-prep: --install needs a folder", file=sys.stderr)
+                say("--install needs a folder")
                 return 2
             install = os.path.abspath(argv.pop(0))
         elif arg.startswith("-"):
-            print(f"sandbox-kirikiri-prep: unknown option: {arg}", file=sys.stderr)
+            say(f"unknown option: {arg}")
             return 2
         else:
             args.append(arg)
-    game = args[0] if args else "/game"
-    game = os.path.abspath(game)
+    if len(args) > 1 or (reset and check):
+        say("one GAMEDIR, and --reset or --check, not both")
+        return 2
+    game = os.path.abspath(args[0] if args else "/game")
     if not os.path.isdir(game):
-        print(f"sandbox-kirikiri-prep: not a folder: {game}", file=sys.stderr)
+        say(f"not a folder: {game}")
         return 1
     if install is not None and not (os.path.isdir(install)
                                     and os.access(install, os.R_OK | os.X_OK)):
         install = None            # not there to read: the overlay's view will do
     if reset:
-        try:
-            os.unlink(os.path.join(game, STAMP))
-        except FileNotFoundError:
-            pass
+        with Folder(game) as game_fd:
+            try:
+                os.unlink(STAMP, dir_fd=game_fd)
+            except FileNotFoundError:
+                pass
         return 0
     try:
         if check:
-            print(classify(game))
+            print(classify(game)[0])
             return 0
-        return prepare(game, install)
-    except Failure as error:
-        print(f"sandbox-kirikiri-prep: {error}", file=sys.stderr)
-        return 1
-    except (OSError, zlib.error, struct.error) as error:
-        print(f"sandbox-kirikiri-prep: {error}", file=sys.stderr)
+        print(prepare(game, install))
+        return 0
+    except ARCHIVE_ERRORS as error:
+        say(f"{error}")
         return 1
 
 

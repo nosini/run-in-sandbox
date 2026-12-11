@@ -3087,7 +3087,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         # The install, outside the overlay, for the prep to see updates.
         self.assertIn(["--ro-bind", str(self.game), "/kirikiri-install"], triples)
         script = next(a for a in args if "sandbox-kirikiri-prep" in a and "exec" in a)
-        self.assertIn("--install /kirikiri-install /game", script)
+        self.assertIn("--install /kirikiri-install -- /game", script)
         # A command given after GAMEDIR goes to the engine as it is: no
         # interpreter or executable copy is put in front of it.
         (self.game / "start.sh").write_text("echo\n")
