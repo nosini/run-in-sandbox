@@ -202,6 +202,16 @@ name now preserves the complete PID even after UID prefixing. A buffered
 readiness read in the test helper also dropped subsequent output; it now
 leaves the pipe unbuffered until readiness is consumed.
 
+On systemd 262.2 (openSUSE Tumbleweed, kernel 7.3.8, SELinux enforcing),
+updating an existing 261.4 setup with the administrator installer passed its
+package consistency check. The storage probe and the live backend suite
+passed (33 tests, one skipped for its root-created fixture), with no
+delegation denials. 262 marks nsresourced's userdb socket with the IDs and
+names it serves, but userdb applies that filter only to user and group
+records, not to memberships. One launch test still sent nsresourced 87
+membership lookups without the polkit drop-in, against 6 with it, so the
+drop-in stays.
+
 EGL rendered the expected pixel and received a frame callback with llvmpipe.
 The device report identified software rendering and no render node; hardware
 mode correctly rejected it, including with a GL compositor. This is software

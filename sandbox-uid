@@ -1486,6 +1486,35 @@ class WarmWorker:
             s.close()
 
 
+def unsupported_file_system(e):
+    """Whether E is systemd 263's refusal of a writable folder whose file
+    system nsresourced has not vetted: mountfsd passes nsresourced's
+    FileSystemTypeNotSupported on as EMEDIUMTYPE."""
+    return isinstance(e, VarlinkError) and (
+        e.error == "io.systemd.NamespaceResource.FileSystemTypeNotSupported"
+        or (e.error == "io.systemd.System" and isinstance(e.parameters, dict)
+            and e.parameters.get("errno") == errno.EMEDIUMTYPE))
+
+
+def file_system_type(path):
+    """The type of the file system PATH is on, from the mount nearest to it
+    here, or None."""
+    path, found, depth = os.path.realpath(path), None, -1
+    try:
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                fields, _, rest = line.partition(" - ")
+                point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)),
+                               fields.split()[4])
+                inside = path == point or path.startswith(point.rstrip("/") + "/")
+                # Later lines are mounted over earlier ones at the same point.
+                if inside and len(point) >= depth and rest.split():
+                    found, depth = rest.split()[0], len(point)
+    except OSError:
+        return None
+    return found
+
+
 def delegate(path, ns, read_only):
     """A detached mount of PATH, a folder of yours, idmapped for NS: your
     files its root's."""
@@ -1497,6 +1526,10 @@ def delegate(path, ns, read_only):
             "directoryFileDescriptor": 0, "userNamespaceFileDescriptor": 1, "mode": "root",
             "readOnly": read_only, "allowInteractiveAuthentication": False}, [fd, ns])
     except (OSError, VarlinkError) as e:
+        if unsupported_file_system(e):
+            fail(f"{path} is on a {file_system_type(path) or 'kind of'} file system that "
+                 "systemd-nsresourced does not let a sandbox write to. It allows btrfs, "
+                 "ext4, xfs, f2fs, vfat and tmpfs; move the folder to one of those.")
         fail(f"systemd-mountfsd would not mount {path} for the sandbox: {e}")
     finally:
         os.close(fd)

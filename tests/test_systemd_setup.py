@@ -475,6 +475,49 @@ class DelegationTests(unittest.TestCase):
             self.assertFalse(str(other).startswith(folder.rstrip('/') + '/'), wanted)
 
 
+class UnsupportedFileSystemTests(unittest.TestCase):
+    MOUNTINFO = (
+        "22 1 0:31 / / rw,relatime shared:1 - btrfs /dev/vda2 rw\n"
+        "40 22 8:17 / /mnt/Game\\040Drive rw,relatime shared:9 - ntfs3 /dev/sdb1 rw\n"
+        "41 40 0:50 / /mnt/Game\\040Drive/tmp rw shared:10 - tmpfs tmpfs rw\n"
+        "42 22 8:18 / /mnt/Gamer rw shared:11 - exfat /dev/sdb2 rw\n")
+
+    def file_system_type(self, path):
+        with mock.patch("builtins.open", mock.mock_open(read_data=self.MOUNTINFO)), \
+             mock.patch.object(uid.os.path, "realpath", side_effect=lambda p: p):
+            return uid.file_system_type(path)
+
+    def test_the_nearest_mount_names_the_type(self):
+        self.assertEqual(self.file_system_type("/mnt/Game Drive/Saves"), "ntfs3")
+        self.assertEqual(self.file_system_type("/mnt/Game Drive"), "ntfs3")
+        self.assertEqual(self.file_system_type("/mnt/Game Drive/tmp/x"), "tmpfs")
+        self.assertEqual(self.file_system_type("/mnt/Game"), "btrfs")
+        self.assertEqual(self.file_system_type("/home/user"), "btrfs")
+
+    def test_mountfsd_and_nsresourced_refusals_are_recognized(self):
+        system = uid.VarlinkError("x", "io.systemd.System", {"errno": errno.EMEDIUMTYPE})
+        direct = uid.VarlinkError("x", "io.systemd.NamespaceResource.FileSystemTypeNotSupported",
+                                  {"fileSystemType": "ntfs3"})
+        other = uid.VarlinkError("x", "io.systemd.System", {"errno": errno.EPERM})
+        self.assertTrue(uid.unsupported_file_system(system))
+        self.assertTrue(uid.unsupported_file_system(direct))
+        self.assertFalse(uid.unsupported_file_system(other))
+        self.assertFalse(uid.unsupported_file_system(OSError(errno.EMEDIUMTYPE, "x")))
+
+    def test_a_refused_writable_folder_names_its_file_system(self):
+        refusal = uid.VarlinkError("io.systemd.System", "io.systemd.System",
+                                   {"errno": errno.EMEDIUMTYPE})
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(uid, "varlink", side_effect=refusal), \
+             mock.patch.object(uid, "file_system_type", return_value="ntfs3"), \
+             mock.patch.object(uid, "fail", side_effect=RuntimeError) as fail:
+            with self.assertRaises(RuntimeError):
+                uid.delegate(d, 99, False)
+        message = fail.call_args.args[0]
+        self.assertIn("ntfs3", message)
+        self.assertIn("btrfs", message)
+
+
 class WarmWorkerTests(unittest.TestCase):
     """Idle connections steering the delegations to the warm worker."""
 

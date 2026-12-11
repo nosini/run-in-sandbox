@@ -2167,6 +2167,10 @@ of the render nodes that an administrator's helper keeps for each allowed user. 
 Tumbleweed, `sudo ./install.sh --systemd-backend "$(id -u)"` installs that
 setup. Its explicit administrator install/removal modes are separate from the
 ordinary per-user install: see [`systemd-backend/`](systemd-backend/README.md).
+From systemd 263, the folders a sandbox writes to, such as its capture, must
+be on btrfs, ext4, xfs, f2fs, vfat or tmpfs; NTFS, exFAT, ZFS and network
+file systems are refused at launch. Folders it only reads, such as the game's
+own folder, can be on any file system.
 
 `--net` works as with the other backends, with the same rules. The game's
 network belongs to the sandbox's namespace rather than to bwrap's, and pasta
