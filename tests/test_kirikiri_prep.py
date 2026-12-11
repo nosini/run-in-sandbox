@@ -200,6 +200,56 @@ class KiriKiriPrepTests(unittest.TestCase):
         self.prepare(install)
         self.assertEqual((self.game / "data/scenario/a.ks").read_bytes(), b"new\r\n")
 
+    def test_native_and_proton_runs_share_one_save_folder(self):
+        write_xp3(self.game / "data.xp3", {"startup.tjs": STARTUP}, xor=True)
+        # Saves both ways of running made before they were shared.
+        proton = self.game / "savedata"
+        proton.mkdir()
+        (proton / "data0.bmp").write_bytes(b"proton 0")
+        (proton / "datasu.ksd").write_bytes(b"proton system")
+        os.utime(proton / "datasu.ksd", ns=(1, 1))
+        native = self.game / "data" / "savedata"
+        native.mkdir(parents=True)
+        (native / "data1.bmp").write_bytes(b"native 1")
+        (native / "datasu.ksd").write_bytes(b"native system")
+        (native / "data0.bmp").write_bytes(b"native 0")
+        os.utime(native / "data0.bmp", ns=(1, 1))
+        self.prepare()
+        self.assertTrue(native.is_symlink())
+        self.assertEqual(os.readlink(native), os.path.join("..", "savedata"))
+        self.assertEqual(sorted(p.name for p in proton.iterdir()),
+                         ["data0.bmp", "data0.bmp.native", "data1.bmp", "datasu.ksd",
+                          "datasu.ksd.proton"])
+        # The newer of each pair in place, the other kept beside it.
+        self.assertEqual((proton / "data0.bmp").read_bytes(), b"proton 0")
+        self.assertEqual((proton / "data0.bmp.native").read_bytes(), b"native 0")
+        self.assertEqual((proton / "datasu.ksd").read_bytes(), b"native system")
+        self.assertEqual((proton / "datasu.ksd.proton").read_bytes(), b"proton system")
+        # Written through the link, a native save is where Proton looks.
+        (native / "data2.bmp").write_bytes(b"native 2")
+        self.assertEqual((proton / "data2.bmp").read_bytes(), b"native 2")
+        # Later runs, with the stamp current, leave the link alone.
+        self.prepare()
+        self.assertTrue(native.is_symlink())
+
+    def test_saves_are_shared_on_a_run_whose_stamp_is_current(self):
+        # A capture prepared before saves were shared: the stamp matches, so
+        # nothing is unpacked again, but the saves are still brought together.
+        write_xp3(self.game / "data.xp3", {"startup.tjs": STARTUP}, xor=True)
+        self.prepare()
+        os.unlink(self.game / "data" / "savedata")
+        (self.game / "data" / "savedata").mkdir()
+        (self.game / "data" / "savedata" / "data0.bmp").write_bytes(b"native")
+        self.prepare()
+        self.assertTrue((self.game / "data" / "savedata").is_symlink())
+        self.assertEqual((self.game / "savedata" / "data0.bmp").read_bytes(), b"native")
+
+    def test_plain_archives_keep_their_saves_where_they_are(self):
+        write_xp3(self.game / "data.xp3", {"startup.tjs": STARTUP})
+        self.prepare()
+        self.assertFalse((self.game / "savedata").exists())
+        self.assertFalse((self.game / "data").exists())
+
     def test_install_option_reaches_the_command_line(self):
         install = self.base / "install"
         install.mkdir()

@@ -16,6 +16,9 @@ the game folder on disk stays exactly as it came.
 - A loose tree keeps its layout; the engine runs on the folder holding
   startup.tjs.
 - Adds the .cf and default.ttf the engine needs, into the directory it runs on.
+- When that is GAMEDIR/data, its savedata/ is a link to GAMEDIR/savedata,
+  where the game's .exe keeps saves under Proton: on every run, not only the
+  first, so either way of running it finds the other's saves.
 
 --install names the game folder as installed, outside the overlay: the
 archives are read from there, so an update to them is seen even after the
@@ -469,7 +472,59 @@ def read_stamp(path):
         return None
 
 
+def spare_name(folder, name, tag):
+    """NAME.TAG in FOLDER, or NAME.TAG-2 and on, whichever is free."""
+    candidate, n = f"{name}.{tag}", 1
+    while os.path.lexists(os.path.join(folder, candidate)):
+        n += 1
+        candidate = f"{name}.{tag}-{n}"
+    return candidate
+
+
+def share_saves(game):
+    """One save folder for both ways of running the game. KiriKiri keeps
+    saves in savedata/ beside the folder it runs: the .exe under Proton runs
+    in GAME, krkrsdl3 in GAME/data once the archives are unpacked there. That
+    savedata/ becomes a link to GAME/savedata, after what the native runs
+    saved there is moved over. Where both have a file of the same name the
+    newer keeps it, and the other one is kept beside it, renamed."""
+    data = os.path.join(game, "data")
+    if not os.path.isfile(os.path.join(data, "startup.tjs")):
+        return                    # the engine runs in GAME: already shared
+    native = os.path.join(data, "savedata")
+    shared = os.path.join(game, "savedata")
+    link = os.path.join("..", "savedata")
+    if os.path.islink(native):
+        return                    # ours, or the game's own: left as it is
+    if os.path.lexists(shared) and (os.path.islink(shared) or not os.path.isdir(shared)):
+        print("sandbox-kirikiri-prep: savedata is not a folder; saves stay apart", file=sys.stderr)
+        return
+    os.makedirs(shared, exist_ok=True)
+    if os.path.lexists(native):
+        if not os.path.isdir(native):
+            return
+        for name in sorted(os.listdir(native)):
+            source = os.path.join(native, name)
+            target = os.path.join(shared, name)
+            if os.path.lexists(target):
+                if os.lstat(source).st_mtime_ns > os.lstat(target).st_mtime_ns:
+                    os.rename(target, os.path.join(shared, spare_name(shared, name, "proton")))
+                else:
+                    os.rename(source, os.path.join(shared, spare_name(shared, name, "native")))
+                    continue
+            os.rename(source, target)
+        os.rmdir(native)
+        print("moved the native runs' saves to savedata/, shared with Proton")
+    os.symlink(link, native)
+
+
 def prepare(game, source=None):
+    result = prepare_files(game, source)
+    share_saves(game)
+    return result
+
+
+def prepare_files(game, source=None):
     source = source or game
     stamp = os.path.join(game, STAMP)
     archives = top_archives(source)
