@@ -2,7 +2,7 @@
 # sandbox-game [--wayland] [--name NAME] [--mangohud] [--gamescope[=ARGS]]
 #              [--hdr] [--proton[=VER] [--mod-loaders] [--steam] [--hide-tray]
 #              [--gamescope-frames]|--mkxp[=DIR]|--pgmmv[=DIR]
-#              |--renpy[=SDK]|--godot[=RUNTIME]] GAMEDIR CMD...
+#              |--renpy[=SDK]|--godot[=RUNTIME]|--kiri[=RUNTIME]] GAMEDIR CMD...
 #   Runs CMD inside an isolated bwrap sandbox:
 #     - no network (--unshare-all includes the net namespace), unless --net
 #     - no nested user namespaces, a seccomp filter (see sandbox-seccomp), and
@@ -1469,6 +1469,8 @@ Runtimes
                         Ren'Py SDK of its version; CMD optional
   --godot[=RUNTIME]     a Windows-only Godot game on the official Linux
                         runtime of its exact version; CMD optional
+  --kiri[=RUNTIME]      a KiriKiri (TJS2/KAG3) game on the native SDL3
+                        engine krkrsdl3; CMD optional ($KRKRSDL3 wins)
   --pgmmv[=DIR]         Pixel Game Maker MV under the Linux player; CMD optional
   --dotnet[=DIR]        the host's .NET runtime, for a .NET program that does
                         not bundle it
@@ -1558,7 +1560,7 @@ need_value() {                        # $1 = value, $2 = message
 
 # MHUD, not MANGOHUD: that name belongs to MangoHud's own env var, and writing
 # to it here would switch the overlay off for anyone who exports MANGOHUD=1.
-WAYLAND=0; NAME=""; EXTRA_RO=(); PROTON_SPEC=""; MKXP_SPEC=""; NWJS_SPEC=""; PGMMV_SPEC=""; RENPY_SPEC=""; GODOT_SPEC=""; MHUD=0; PRINT_NAME=0
+WAYLAND=0; NAME=""; EXTRA_RO=(); PROTON_SPEC=""; MKXP_SPEC=""; NWJS_SPEC=""; PGMMV_SPEC=""; RENPY_SPEC=""; GODOT_SPEC=""; KIRI_SPEC=""; MHUD=0; PRINT_NAME=0
 GS=0; GS_ARGS=(); ENV_ARGS=(); HOST_X11=0; HEADLESS=0; NET=0; MODS=0; STEAM=0; HIDE_TRAY=0; GS_FRAMES=0; MAC_VENDOR=0
 WAYLAND_X11=0; X11_EXE=""; HDR=0; X11_BACKEND=gamescope; X11_BACKEND_SET=0; GS_SET=0
 DOTNET_SPEC=""; WITH_PROTON_SPEC=""; LAN_ALLOW=(); LAN_ALL=0; HOSTS=0; HOSTS_RW=0; HOSTS_ADD=()
@@ -1632,6 +1634,8 @@ while [ "$#" -gt 0 ]; do
         --renpy=*)   RENPY_SPEC="${1#--renpy=}"; RENPY_SPEC="${RENPY_SPEC:-auto}"; shift ;;
         --godot)     GODOT_SPEC="auto"; shift ;;
         --godot=*)   GODOT_SPEC="${1#--godot=}"; GODOT_SPEC="${GODOT_SPEC:-auto}"; shift ;;
+        --kiri)      KIRI_SPEC="auto"; shift ;;
+        --kiri=*)    KIRI_SPEC="${1#--kiri=}"; KIRI_SPEC="${KIRI_SPEC:-auto}"; shift ;;
         --dotnet)    DOTNET_SPEC="auto"; shift ;;
         --dotnet=*)  DOTNET_SPEC="${1#--dotnet=}"; DOTNET_SPEC="${DOTNET_SPEC:-auto}"; shift ;;
         --with-proton) WITH_PROTON_SPEC="auto"; shift ;;
@@ -1690,6 +1694,8 @@ case "$X11_BACKEND" in gamescope|satellite) ;; *)
     echo "--godot, --renpy, --pgmmv, --proton and --mkxp are mutually exclusive" >&2; exit 1; }
 [ -z "$RENPY_SPEC" ] || [ -z "$PROTON_SPEC$MKXP_SPEC$PGMMV_SPEC" ] || {
     echo "--renpy, --pgmmv, --proton and --mkxp are mutually exclusive" >&2; exit 1; }
+[ -z "$KIRI_SPEC" ] || [ -z "$PROTON_SPEC$MKXP_SPEC$PGMMV_SPEC$RENPY_SPEC$GODOT_SPEC" ] || {
+    echo "--kiri, --godot, --renpy, --pgmmv, --proton and --mkxp are mutually exclusive" >&2; exit 1; }
 [ "$MODS" = 0 ] || [ -n "$PROTON_SPEC" ] || {
     echo "--mod-loaders is for Windows games: it needs --proton" >&2; exit 1; }
 [ "$STEAM" = 0 ] || [ -n "$PROTON_SPEC" ] || {
@@ -1863,7 +1869,7 @@ GAMEDIR="$(realpath -- "$1")"
     echo "(the game's own path then goes after it, under /game)" >&2; exit 1; }
 shift
 # Native replacement players supply their own command.
-[ "$#" -ge 1 ] || [ -n "$MKXP_SPEC$PGMMV_SPEC$RENPY_SPEC$GODOT_SPEC" ] || [ "$PRINT_NAME" = 1 ] || {
+[ "$#" -ge 1 ] || [ -n "$MKXP_SPEC$PGMMV_SPEC$RENPY_SPEC$GODOT_SPEC$KIRI_SPEC" ] || [ "$PRINT_NAME" = 1 ] || {
     echo "need a command to run" >&2; exit 1; }
 [ -n "$NAME" ] || { derive_name "$GAMEDIR"; NAME="$R_NAME"; }
 valid_name "$NAME" || {
@@ -2012,6 +2018,39 @@ if [ -n "$GODOT_SPEC" ]; then
     fi
     [ -f "$GODOT_FILE" ] && [ -x "$GODOT_FILE" ] || {
         echo "the Godot runtime is not an executable regular file: ${GODOT_FILE:-?}" >&2; exit 1; }
+fi
+
+# ---- KiriKiri runtime ------------------------------------------------------
+# krkrsdl3 is one binary for every KiriKiri game, so there is no version to
+# match: only where the runtime is and which directory under /game holds the
+# data. Packed games keep startup.tjs inside data.xp3, which the engine reads
+# in place; loose trees keep it at the top or in data/.
+KIRI_FILE=""; KIRI_DATA=""
+if [ -n "$KIRI_SPEC" ]; then
+    is_kirikiri "$GAMEDIR" || {
+        echo "--kiri is for a KiriKiri game: data.xp3, any .xp3, or a loose" >&2
+        echo "startup.tjs at the top or in data/: $GAMEDIR" >&2
+        exit 1; }
+    if [ -f "$GAMEDIR/data/startup.tjs" ]; then KIRI_DATA=data; else KIRI_DATA=.; fi
+    if [ "$KIRI_SPEC" != auto ]; then
+        KIRI_FILE=$KIRI_SPEC
+    elif [ -n "${KRKRSDL3:-}" ]; then
+        KIRI_FILE=$KRKRSDL3
+    else
+        for candidate in "$HOME/.local/share/kirikiri/krkrsdl3" \
+                         "${XDG_DATA_HOME:-}/kirikiri/krkrsdl3"; do
+            [ -n "$candidate" ] && [ -f "$candidate" ] || continue
+            KIRI_FILE=$candidate
+            break
+        done
+        [ -n "$KIRI_FILE" ] || KIRI_FILE="$(command -v krkrsdl3 2>/dev/null || true)"
+    fi
+    if [ -z "$KIRI_FILE" ] || [ ! -f "$KIRI_FILE" ] || [ ! -x "$KIRI_FILE" ]; then
+        echo "no krkrsdl3 runtime found. Install it in ~/.local/share/kirikiri/," >&2
+        echo "put it on PATH, or set KRKRSDL3=/path/to/krkrsdl3" >&2
+        exit 1
+    fi
+    KIRI_FILE="$(realpath -- "$KIRI_FILE" 2>/dev/null || printf '%s\n' "$KIRI_FILE")"
 fi
 
 # Godot before 4.3 has no Wayland driver; 3.x has no --display-driver at all.
@@ -3229,6 +3268,21 @@ if [ -n "$GODOT_SPEC" ]; then
     esac
     GODOT_CMD+=( "$@" )
     set -- "${GODOT_CMD[@]}"
+fi
+
+# ---- KiriKiri --------------------------------------------------------------
+KIRI_ARGS=()
+if [ -n "$KIRI_SPEC" ]; then
+    KIRI_ARGS+=( --ro-bind "$KIRI_FILE" /game/krkrsdl3 )
+    for ((i = 2; i < ${#KIRI_ARGS[@]}; i += 3)); do
+        bind_target_safe "${KIRI_ARGS[i]#/game/}" "$CAP/overlay/rw" "$GAMEDIR" || {
+            echo "--kiri: /game/krkrsdl3 is reached through a symbolic link in the" >&2
+            echo "game folder or in what the game wrote ($CAP/overlay/rw); not starting it" >&2
+            exit 1; }
+    done
+    kiri_data=/game
+    [ "$KIRI_DATA" = data ] && kiri_data=/game/data
+    set -- /game/krkrsdl3 "$kiri_data" "$@"
 fi
 
 # What PATH the game gets; .NET and the pkexec stand-in add to it below.
@@ -4593,6 +4647,7 @@ BWRAP=( "${SCOPE[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwra
     "${PGMMV_ARGS[@]}"
     "${RENPY_ARGS[@]}"
     "${GODOT_ARGS[@]}"
+    "${KIRI_ARGS[@]}"
     "${SAVES_ARGS[@]}"
     "${DOTNET_ARGS[@]}"
     "${WITH_PROTON_ARGS[@]}"

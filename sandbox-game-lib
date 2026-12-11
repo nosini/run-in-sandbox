@@ -646,13 +646,27 @@ is_rgss() {
             -o -iname '*.rxdata' -o -iname 'Game.rgss*' \) -print -quit 2>/dev/null || true)" ]
 }
 
-# What "Sandbox game" will run a selection with, in the order it goes by: an
+# KiriKiri (TJS2/KAG3) games. Recognised by a packed data.xp3 or any other
+# .xp3, or by a loose startup.tjs at the top or in data/. Nothing here is
+# specific to one title: every KiriKiri game uses the same storage layout.
+is_kirikiri() {                                # $1 = dir
+    local dir found=
+    dir="$(find_root "$1")" || return 1
+    if [ -f "$dir/startup.tjs" ] || [ -f "$dir/data/startup.tjs" ] \
+       || [ -f "$dir/data.xp3" ] || [ -f "$dir/patch.xp3" ]; then
+        return 0
+    fi
+    found="$(find "$dir" -maxdepth 2 -iname '*.xp3' -print -quit 2>/dev/null || true)"
+    [ -n "$found" ]
+}
+
+
 # NW.js app, a .sh launcher, a PGMMV or RGSS game, a Linux program, a Ren'Py
 # or Godot game released for Windows only with its SDK or runtime unpacked
 # (native too), an NW.js app packed into its .exe or a package.nw, a Windows
 # .exe under Proton.
 # For the preferences, which offer only what that engine can do.
-# Sets R_ENGINE to nwjs, native, pgmmv, mkxp, proton, or empty when nothing is found,
+# Sets R_ENGINE to nwjs, native, pgmmv, mkxp, kiri, proton, or empty when nothing is found,
 # and R_PACKED to the packed NW.js game's file name for nwjs when there is one.
 # shellcheck disable=SC2034  # outputs, read by whoever sourced this
 game_engine() {                                # $1 = selection, $2 = optional launch_with override
@@ -678,6 +692,8 @@ game_engine() {                                # $1 = selection, $2 = optional l
             R_ENGINE=native
         elif godot_native "$R_GAMEDIR"; then
             R_ENGINE=native
+        elif is_kirikiri "$R_GAMEDIR"; then
+            R_ENGINE=kiri
         elif R_PACKED="$(packed_nwapp "$R_GAMEDIR")"; then
             R_ENGINE=nwjs
         elif has_windows_exe "$R_GAMEDIR"; then
@@ -689,6 +705,7 @@ game_engine() {                                # $1 = selection, $2 = optional l
                    elif is_rgss "$R_GAMEDIR"; then R_ENGINE=mkxp
                    elif renpy_native "$R_GAMEDIR"; then R_ENGINE=native
                    elif godot_native "$R_GAMEDIR"; then R_ENGINE=native
+                   elif is_kirikiri "$R_GAMEDIR"; then R_ENGINE=kiri
                    elif is_evb_nwapp "$1"; then R_ENGINE=nwjs R_PACKED="${1##*/}"
                    elif has_windows_nwjs "$R_GAMEDIR" && is_zip_nwapp "$1"; then
                        R_ENGINE=nwjs R_PACKED="${1##*/}"

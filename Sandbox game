@@ -111,7 +111,7 @@ pick() {                       # $1 = dir to strip, $@ = paths; sets PICKED
     PICKED="$dir/$rel"
 }
 
-RO=(); CMD=(); GAMEDIR=""; PROTON=0; MKXP=0; PGMMV=0; RENPY=0; GODOT=0; ALLOW_MANGOHUD=1
+RO=(); CMD=(); GAMEDIR=""; PROTON=0; MKXP=0; PGMMV=0; RENPY=0; GODOT=0; KIRI=0; ALLOW_MANGOHUD=1
 RENPY_MISSING=""; GODOT_MISSING=""
 
 # ---- figure out what was selected -----------------------------------------
@@ -414,6 +414,8 @@ else
             PGMMV=1
         elif is_rgss "$GAMEDIR"; then
             MKXP=1
+        elif is_kirikiri "$GAMEDIR"; then
+            KIRI=1
         elif renpy_native "$GAMEDIR"; then
             RENPY=1
         elif renpy_windows_only "$GAMEDIR"; then
@@ -448,6 +450,7 @@ else
                    elif is_rgss "$GAMEDIR"; then MKXP=1
                    elif renpy_native "$GAMEDIR"; then RENPY=1
                    elif godot_native "$GAMEDIR"; then GODOT=1
+                   elif is_kirikiri "$GAMEDIR"; then KIRI=1
                    else
                        PROTON=1
                        renpy_windows_only "$GAMEDIR" && RENPY_MISSING="$(renpy_release "$(renpy_version "$GAMEDIR")")"
@@ -456,7 +459,7 @@ else
             *.json) is_pgmmv "$GAMEDIR" && PGMMV=1 ;;
         esac
     fi
-    if [ "$MKXP" = 1 ] || [ "$PGMMV" = 1 ] || [ "$RENPY" = 1 ] || [ "$GODOT" = 1 ]; then
+    if [ "$MKXP" = 1 ] || [ "$PGMMV" = 1 ] || [ "$RENPY" = 1 ] || [ "$GODOT" = 1 ] || [ "$KIRI" = 1 ]; then
         CMD=()            # the runtime is the program, so there is no launcher
     else
         REL="${LAUNCHER#"$GAMEDIR"/}"
@@ -513,6 +516,8 @@ elif [ "$RENPY" = 1 ]; then
     FLAG+=( --renpy )               # sandbox-game finds the SDK, or $RENPY_SDK_DIR
 elif [ "$GODOT" = 1 ]; then
     FLAG+=( --godot )               # sandbox-game finds the runtime, or $GODOT_RUNTIME
+elif [ "$KIRI" = 1 ]; then
+    FLAG+=( --kiri )                # sandbox-game finds krkrsdl3, or $KRKRSDL3
 fi
 
 # In the sandbox's folder, where the manager looks for it. The game never
