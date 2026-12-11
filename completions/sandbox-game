@@ -270,6 +270,9 @@ _sandbox_game()
             return ;;
         --mkxp | --pgmmv | --renpy | --dotnet)
             ((split_here)) && { _sandbox_game_filedir -d; return; } ;;
+        --kiri)
+            # =RUNTIME is the krkrsdl3 file; after a space the next word is GAMEDIR.
+            ((split_here)) && { _sandbox_game_filedir; return; } ;;
         --godot)
             # =RUNTIME is a runtime file or a template folder; after a space
             # the next word is GAMEDIR, so options and folders are offered below.
@@ -281,11 +284,11 @@ _sandbox_game()
     fi
 
     # --proton, --gamescope, --mkxp, --nwjs-version, --pgmmv, --renpy, --godot,
-    # --dotnet and --with-proton take an optional =VALUE; they are listed
+    # --kiri, --dotnet and --with-proton take an optional =VALUE; they are listed
     # plain, and typing the = gets the values completed.
     if [[ $cur == -* ]]; then
         _sandbox_game_matches --wayland --wayland-x11 --x11-backend --x11-exe --gamescope --host-x11 --headless \
-            --proton --mod-loaders --steam --hide-tray --gamescope-frames --mkxp --nwjs-version --pgmmv --renpy --godot --dotnet --with-proton --net --allow-lan \
+            --proton --mod-loaders --steam --hide-tray --gamescope-frames --mkxp --nwjs-version --pgmmv --renpy --godot --kiri --dotnet --with-proton --net --allow-lan \
             --lan --mac-vendor --hosts --add-host --hosts-writable --ro --ro-folder --require --name --env --mangohud --hdr --list --stop \
             --stop-all --reset-install --remove-prefix --delete --print-name --list-proton --list-nwjs --check --help
         return

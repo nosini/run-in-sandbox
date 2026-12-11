@@ -1246,7 +1246,7 @@ class CompletionTests(ScriptTestCase):
                          ["--wayland", "--wayland-x11", "--x11-backend", "--x11-exe",
                           "--gamescope", "--host-x11", "--headless", "--proton",
                           "--mod-loaders", "--steam", "--hide-tray", "--gamescope-frames", "--mkxp",
-                          "--nwjs-version", "--pgmmv", "--renpy", "--godot", "--dotnet", "--with-proton",
+                          "--nwjs-version", "--pgmmv", "--renpy", "--godot", "--kiri", "--dotnet", "--with-proton",
                           "--net", "--allow-lan", "--lan", "--mac-vendor", "--hosts",
                           "--add-host", "--hosts-writable", "--ro", "--ro-folder", "--require",
                           "--name", "--env", "--mangohud", "--hdr", "--list", "--stop",
@@ -1298,6 +1298,12 @@ class CompletionTests(ScriptTestCase):
                                        "sandbox-game",
                                        f"--godot={self.base}/Godot_v4"),
                          [str(runtime)])
+        # --kiri=RUNTIME takes the krkrsdl3 file.
+        krkr = self.base / "krkrsdl3"
+        krkr.write_text("", encoding="utf-8")
+        self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
+                                       "sandbox-game", f"--kiri={self.base}/krkr"),
+                         [str(krkr)])
         # After a space the next word is the game folder, or another option.
         self.assertEqual(self.complete("sandbox-game", "_sandbox_game",
                                        "sandbox-game", "--godot", "--headl"),
