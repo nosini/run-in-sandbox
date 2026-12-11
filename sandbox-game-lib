@@ -1372,7 +1372,8 @@ pref_flags() {
     # Native programs only. The .NET runtime is opt-in, and only for a program
     # recognised as needing it.
     DOTNET_APP=0
-    if [ -z "$APPDIR" ] && [ "$PROTON" = 0 ] && [ "$MKXP" = 0 ] && [ "$PGMMV" = 0 ]; then
+    if [ -z "$APPDIR" ] && [ "$PROTON" = 0 ] && [ "$MKXP" = 0 ] && [ "$PGMMV" = 0 ] \
+       && [ "${KIRI:-0}" = 0 ]; then
         is_dotnet "$GAMEDIR" && DOTNET_APP=1
         [ "$DOTNET_APP" = 1 ] && [ "$(cfg_get dotnet 0)" = 1 ] && FLAG+=( --dotnet )
         # Proton, for one that starts Wine itself.

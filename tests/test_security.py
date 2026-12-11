@@ -3142,12 +3142,18 @@ main().catch((error) => { console.error(error); process.exit(1); });
                 self.assertIn("sandbox-get-runtime kirikiri", note)
                 self.assertEqual(engine(selection), "proton")
         self.kirikiri_runtime()
+        # A saved default for native programs that start Wine is not krkrsdl3's.
+        defaults = self.home / ".config" / "sandbox-game" / "defaults"
+        defaults.parent.mkdir(parents=True, exist_ok=True)
+        defaults.write_text("with_proton=auto\ndotnet=1\n")
         for selection in (self.game, self.game / "Game.exe"):
             with self.subTest(selection=selection, runtime=True):
                 args, note = launch(selection)
                 self.assertIn("--kiri", args)
                 self.assertNotIn("--proton", args)
+                self.assertNotIn("--with-proton", args)
                 self.assertEqual(engine(selection), "kiri")
+        defaults.unlink()
         # Archives in a cipher only the game's .exe reads stay with Proton,
         # with no note about krkrsdl3.
         self.kirikiri_game(cipher=True)
