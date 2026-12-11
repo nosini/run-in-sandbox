@@ -2,11 +2,12 @@
 """Prepare a KiriKiri game inside the sandbox, without touching the install.
 
 A KiriKiri game either reads its .xp3 archives in place, or needs them unpacked
-(normal archives, or repacks whose contents are XORed with adler32 & 0xFF).
-This tool runs inside the game's sandbox, so everything it writes lands in the
-capture's overlay: the game folder on disk stays exactly as it came.
+(repacks whose contents are XORed with adler32 & 0xFF). This tool runs inside
+the game's sandbox, so everything it writes lands in the capture's overlay:
+the game folder on disk stays exactly as it came.
 
-    sandbox-kirikiri-prep [--reset] GAMEDIR
+    sandbox-kirikiri-prep [--install DIR] [--reset] GAMEDIR
+    sandbox-kirikiri-prep --check GAMEDIR
 
 - Archives that are plain are left alone; the engine reads them where they are.
 - XORed archives are unpacked into GAMEDIR/data, the archives are removed from
@@ -16,20 +17,38 @@ capture's overlay: the game folder on disk stays exactly as it came.
   startup.tjs.
 - Adds the .cf and default.ttf the engine needs, into the directory it runs on.
 
-GAMEDIR/.kirikiri-prepared records that the work is done; later runs do
-nothing, and --reset removes the marker so the next run prepares again.
-Exits 3 when GAMEDIR is not a KiriKiri game, 1 on failure.
+--install names the game folder as installed, outside the overlay: the
+archives are read from there, so an update to them is seen even after the
+overlay has hidden the old ones. GAMEDIR/.kirikiri-prepared records the
+archives the work was done for; later runs do nothing until they change, and
+--reset removes the marker so the next run prepares again.
+
+--check only tells whether the native engine can run GAMEDIR: startup.tjs must
+be readable, loose or in a top-level archive, as it is or XORed. Archives
+encrypted any other way are for the game's own .exe.
+
+Exits 3 when GAMEDIR is not a KiriKiri game, 4 when its archives are encrypted
+in a way the native engine cannot read, 1 on failure.
 """
 import io
 import json
 import os
+import stat
 import struct
 import sys
 import zlib
 
 STAMP = ".kirikiri-prepared"
+STAMP_VERSION = 2
 MAGIC = b"XP3\r\n \x0a\x1a\x8b\x67\x01"
 NOT_KIRIKIRI = 3
+UNREADABLE = 4
+
+# An index or file this big is no game's: a corrupt or hostile archive.
+MAX_INDEX = 256 << 20
+MAX_STAMP = 1 << 20
+SAMPLE = 64 << 10             # enough of a script to tell text from cipher
+CHUNK = 1 << 20
 
 MAGICS = {
     ".png": (b"\x89PNG\r\n\x1a\n",),
@@ -42,64 +61,55 @@ MAGICS = {
     ".psb": (b"PSB",),
 }
 TEXTY = (".ks", ".tjs", ".txt", ".csv", ".json", ".asd")
+# Control bytes a script may hold: tab, LF, form feed, CR, and DOS's EOF.
+TEXT_CONTROLS = frozenset((9, 10, 12, 13, 26))
+BAD_BYTES = bytes(b for b in range(32) if b not in TEXT_CONTROLS)
+
+# Fonts with Japanese glyphs, best first; any other font is the last resort.
+CJK_FONTS = ("notosanscjk", "notosansjp", "sourcehansans", "ipaexg", "ipag",
+             "vl-gothic", "takaogothic", "droidsansfallback", "wqy")
 
 
 class Failure(Exception):
     pass
 
 
-class Reader:
-    def __init__(self, data):
-        self.data = data
-        self.pos = 0
+def xor_table(key):
+    return bytes(b ^ key for b in range(256))
 
-    def read(self, n):
-        end = self.pos + n
-        if end > len(self.data):
-            raise Failure("truncated XP3 index")
-        chunk = self.data[self.pos:end]
-        self.pos = end
-        return chunk
 
-    def u8(self):
-        return self.read(1)[0]
-
-    def u16(self):
-        return struct.unpack("<H", self.read(2))[0]
-
-    def u32(self):
-        return struct.unpack("<I", self.read(4))[0]
-
-    def u64(self):
-        return struct.unpack("<Q", self.read(8))[0]
+def xored(data, key):
+    return data.translate(xor_table(key)) if key else data
 
 
 def text_score(data):
-    """How much DATA looks like a script: UTF-16LE (zero high bytes) or ASCII.
+    """How much DATA looks like a script, as (strength, share of text bytes).
 
-    Decoding as cp932 is no use here: almost any byte is printable there, and
-    the XORed bytes of a UTF-16 file would pass as text."""
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return 1.0
+    Strength 2 is a byte order mark or UTF-16 text without control
+    characters, 1 single-byte text (ASCII, Shift-JIS, UTF-8) with no control
+    bytes, 0 anything else: cipher, or a binary marker. Decoding as cp932 is
+    no use here: almost any byte is printable there."""
     sample = data[:4096]
     if not sample:
-        return 1.0
+        return (1, 1.0)
+    if sample[:2] in (b"\xff\xfe", b"\xfe\xff") or sample[:3] == b"\xef\xbb\xbf":
+        return (2, 1.0)
     high = sample[1::2]
     zero_high = sum(1 for byte in high if byte == 0) / max(1, len(high))
-    ascii_bytes = sum(1 for byte in sample if byte in (9, 10, 13) or 32 <= byte < 127)
-    return max(zero_high, ascii_bytes / len(sample))
+    ascii_bytes = sum(1 for byte in sample if byte in TEXT_CONTROLS or 32 <= byte < 127)
+    if zero_high > 0.5:
+        text = sample[:len(sample) & ~1].decode("utf-16-le", "replace")
+        if not any(ord(ch) < 32 and ord(ch) not in TEXT_CONTROLS for ch in text):
+            return (2, zero_high)
+    if len(sample.translate(None, BAD_BYTES)) == len(sample):
+        return (1, ascii_bytes / len(sample))
+    return (0, max(zero_high, ascii_bytes / len(sample)))
 
 
-def script_like(raw):
-    """A TJS/KAG script: UTF-16 text or ASCII, with no control characters
-    other than tab, CR and LF. A two-byte marker such as 01 00 is not."""
-    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        text = raw.decode("utf-16", "replace")
-    elif raw and sum(1 for b in raw[1::2] if b == 0) / max(1, len(raw[1::2])) > 0.8:
-        text = raw.decode("utf-16-le", "replace")
-    else:
-        text = raw.decode("latin-1")
-    return all(ch.isprintable() or ch in "\r\n\t" for ch in text)
+def is_marker(raw):
+    """The binary marker some releases ship as system/AfterInit.tjs (01 00):
+    a few bytes holding a low control byte no script has."""
+    return 0 < len(raw) <= 16 and any(1 <= byte <= 8 for byte in raw)
 
 
 def plausible(name, data):
@@ -108,7 +118,7 @@ def plausible(name, data):
     if magic:
         return any(data.startswith(m) for m in magic)
     if ext in TEXTY:
-        return text_score(data) > 0.8
+        return text_score(data)[0] > 0
     return True
 
 
@@ -124,46 +134,83 @@ def utf16_name(raw):
     return raw.decode("utf-16-le", "replace")
 
 
-def table_offset(data):
-    r = Reader(data)
-    r.pos = 0
-    if r.read(len(MAGIC)) != MAGIC:
+def open_regular(path):
+    """PATH for reading, only as a regular file: never a FIFO a game left, nor
+    a link out of its folder."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Failure(f"not a regular file: {path}")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def exact(f, n):
+    data = f.read(n)
+    if len(data) != n:
+        raise Failure("truncated XP3 archive")
+    return data
+
+
+def u8(f):
+    return exact(f, 1)[0]
+
+
+def u32(f):
+    return struct.unpack("<I", exact(f, 4))[0]
+
+
+def u64(f):
+    return struct.unpack("<Q", exact(f, 8))[0]
+
+
+def table_offset(f):
+    f.seek(0)
+    if f.read(len(MAGIC)) != MAGIC:
         raise Failure("not an XP3 archive")
-    main = r.u64()
-    r.pos = 19
-    if r.u32() == 1:
-        r.pos = main
-        r.u8()
-        r.u64()
-        return r.u64()
+    main = u64(f)
+    if u32(f) == 1:             # at 19: KiriKiri 2.28's header, with a cushion
+        f.seek(main)
+        u8(f)
+        u64(f)
+        return u64(f)
     return main
 
 
-def read_table(data):
-    r = Reader(data)
-    r.pos = table_offset(data)
-    compressed = r.u8() != 0
-    size = r.u64()
+def read_table(f):
+    """The archive's index only: the files' contents stay on disk."""
+    f.seek(table_offset(f))
+    compressed = u8(f) != 0
+    size = u64(f)
     if compressed:
-        r.u64()
-    blob = r.read(size)
-    return io.BytesIO(zlib.decompress(blob) if compressed else blob)
+        u64(f)
+    if size > MAX_INDEX:
+        raise Failure("XP3 index too large")
+    blob = exact(f, size)
+    if compressed:
+        inflate = zlib.decompressobj()
+        blob = inflate.decompress(blob, MAX_INDEX)
+        if inflate.unconsumed_tail:
+            raise Failure("XP3 index too large")
+    return io.BytesIO(blob)
 
 
-def parse_entries(data):
-    table = read_table(data)
+def parse_entries(f):
+    table = read_table(f)
     fn_map = {}
     raw = []
     while True:
         head = table.read(4)
         if len(head) < 4:
             break
-        size = struct.unpack("<Q", table.read(8))[0]
+        size = struct.unpack("<Q", exact(table, 8))[0]
         raw.append((head, io.BytesIO(table.read(size))))
     for head, payload in raw:
         if head in (b"hnfn", b"eliF"):
-            key = struct.unpack("<I", payload.read(4))[0]
-            count = struct.unpack("<H", payload.read(2))[0]
+            key = struct.unpack("<I", exact(payload, 4))[0]
+            count = struct.unpack("<H", exact(payload, 2))[0]
             fn_map[key] = utf16_name(payload.read(count * 2))
     entries = []
     for head, payload in raw:
@@ -178,13 +225,13 @@ def parse_file_entry(buf, fn_map):
         head = buf.read(4)
         if len(head) < 4:
             break
-        size = struct.unpack("<Q", buf.read(8))[0]
+        size = struct.unpack("<Q", exact(buf, 8))[0]
         body = io.BytesIO(buf.read(size))
         if head == b"info":
             body.read(4)
-            orig = struct.unpack("<Q", body.read(8))[0]
+            orig = struct.unpack("<Q", exact(body, 8))[0]
             body.read(8)
-            count = struct.unpack("<H", body.read(2))[0]
+            count = struct.unpack("<H", exact(body, 2))[0]
             info = {"size": orig, "name": utf16_name(body.read(count * 2))}
         elif head == b"segm":
             segm = []
@@ -196,120 +243,262 @@ def parse_file_entry(buf, fn_map):
                 segm.append({"flags": flags, "offset": offset,
                              "orig": orig, "comp": comp})
         elif head == b"adlr":
-            adlr = struct.unpack("<I", body.read(4))[0]
+            adlr = struct.unpack("<I", exact(body, 4))[0]
     if info is None or not segm:
         raise Failure("malformed File entry")
     return {"path": clean(fn_map.get(adlr) or info["name"]), "segments": segm,
             "adlr": adlr}
 
 
-def entry_bytes(archive, entry):
-    chunks = []
-    with open(archive, "rb") as f:
-        for seg in entry["segments"]:
-            f.seek(seg["offset"])
-            raw = f.read(seg["comp"] if seg["flags"] & 7 else seg["orig"])
-            chunks.append(zlib.decompress(raw) if seg["flags"] & 7 else raw)
-    return b"".join(chunks)
+def segments(f, entry, limit=None):
+    """The entry's contents, a piece at a time; LIMIT bytes at most."""
+    left = limit
+    for seg in entry["segments"]:
+        if left is not None and left <= 0:
+            return
+        f.seek(seg["offset"])
+        if seg["flags"] & 7:
+            inflate = zlib.decompressobj()
+            todo = seg["comp"]
+            while todo > 0 and (left is None or left > 0):
+                raw = f.read(min(CHUNK, todo))
+                if not raw:
+                    raise Failure("truncated XP3 archive")
+                todo -= len(raw)
+                piece = inflate.decompress(raw, CHUNK if left is None else min(CHUNK, left))
+                while True:
+                    if piece:
+                        if left is not None:
+                            left -= len(piece)
+                        yield piece
+                    if not inflate.unconsumed_tail or (left is not None and left <= 0):
+                        break
+                    piece = inflate.decompress(inflate.unconsumed_tail,
+                                               CHUNK if left is None else min(CHUNK, left))
+            piece = inflate.flush() if left is None or left > 0 else b""
+            if left is not None:
+                piece = piece[:left]
+                left -= len(piece)
+            if piece:
+                yield piece
+        else:
+            todo = seg["orig"] if left is None else min(seg["orig"], left)
+            while todo > 0:
+                piece = f.read(min(CHUNK, todo))
+                if not piece:
+                    raise Failure("truncated XP3 archive")
+                todo -= len(piece)
+                if left is not None:
+                    left -= len(piece)
+                yield piece
 
 
-def contents(archive, entry):
-    data = entry_bytes(archive, entry)
-    if entry.get("adlr") is not None:
-        key = entry["adlr"] & 0xFF
-        if key:
-            alt = bytes(b ^ key for b in data)
-            ext = os.path.splitext(entry["path"])[1].lower()
-            if ext in MAGICS:
-                if not plausible(entry["path"], data) and plausible(entry["path"], alt):
-                    return alt
-            elif ext in TEXTY and text_score(alt) > text_score(data):
-                return alt
-    return data
+def head_bytes(f, entry, limit=SAMPLE):
+    return b"".join(segments(f, entry, limit))
 
 
-def is_xored(archive):
-    """True when the archive's first recognisable file only makes sense after
-    the adler32-derived XOR."""
-    try:
-        entries = parse_entries(open(archive, "rb").read())
-    except (Failure, OSError, zlib.error, struct.error):
-        return False
-    for entry in entries:
-        ext = os.path.splitext(entry["path"])[1].lower()
-        if ext in MAGICS or ext in TEXTY:
-            try:
-                data = entry_bytes(archive, entry)
-            except (OSError, zlib.error):
-                return False
-            if not data:
-                continue
-            key = (entry.get("adlr") or 0) & 0xFF
-            if not key:
-                return False
-            alt = bytes(b ^ key for b in data)
-            ext = os.path.splitext(entry["path"])[1].lower()
-            if ext in MAGICS:
-                return not plausible(entry["path"], data) and plausible(entry["path"], alt)
-            return text_score(alt) > text_score(data) + 0.2
+def key_of(entry):
+    return (entry.get("adlr") or 0) & 0xFF
+
+
+def keep_raw(path, raw, alt):
+    """In an XORed archive, whether one entry is plainly stored as it is: its
+    raw bytes are what its kind looks like, and XORed they are not."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in MAGICS:
+        return plausible(path, raw) and not plausible(path, alt)
+    if ext in TEXTY:
+        return text_score(raw) > text_score(alt)
     return False
 
 
-def unpack(archive, dest):
-    entries = parse_entries(open(archive, "rb").read())
-    written = 0
+def write_entry(f, entry, out, xor):
+    """Write ENTRY to OUT, XORed with its key when XOR is set, unless its own
+    start shows it stored plain."""
+    key = key_of(entry) if xor else 0
+    if key:
+        head = head_bytes(f, entry, 4096)
+        if keep_raw(entry["path"], head, xored(head, key)):
+            key = 0
+    table = xor_table(key) if key else None
+    for piece in segments(f, entry):
+        out.write(piece.translate(table) if table else piece)
+
+
+def startup_kind(f, entries):
+    """For an archive holding startup.tjs: "plain" or "xored", whichever way
+    it reads as a script, or None when neither does (another cipher)."""
     for entry in entries:
-        if not entry["path"]:
+        if entry["path"].lower() != "startup.tjs":
             continue
-        target = os.path.join(dest, entry["path"])
-        if os.path.commonpath((os.path.abspath(dest), os.path.abspath(target))) != os.path.abspath(dest):
+        raw = head_bytes(f, entry, 4096)
+        key = key_of(entry)
+        plain = text_score(raw)
+        alt = text_score(xored(raw, key)) if key else (0, 0.0)
+        if max(plain, alt)[0] == 0:
+            return None
+        return "xored" if alt > plain else "plain"
+    return "absent"
+
+
+def guess_xored(f, entries):
+    """Without startup.tjs: True when the first recognisable file only makes
+    sense after the adler32-derived XOR."""
+    for entry in entries:
+        ext = os.path.splitext(entry["path"])[1].lower()
+        if ext not in MAGICS and ext not in TEXTY:
             continue
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        with open(target, "wb") as out:
-            out.write(contents(archive, entry))
-        written += 1
+        data = head_bytes(f, entry, 4096)
+        if not data:
+            continue
+        key = key_of(entry)
+        if not key:
+            return False
+        alt = xored(data, key)
+        if ext in MAGICS:
+            return not plausible(entry["path"], data) and plausible(entry["path"], alt)
+        return text_score(alt) > text_score(data)
+    return False
+
+
+def top_archives(folder):
+    """The .xp3 archives at the top of FOLDER, as KiriKiri mounts them: the
+    patches after the rest."""
+    found = []
+    for name in os.listdir(folder):
+        if not name.lower().endswith(".xp3"):
+            continue
+        try:
+            info = os.lstat(os.path.join(folder, name))
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            found.append((name, info.st_size, info.st_mtime_ns))
+    return sorted(found, key=lambda item: (item[0].lower().startswith("patch"), item[0]))
+
+
+def loose_startup(game):
+    return (os.path.isfile(os.path.join(game, "startup.tjs"))
+            or os.path.isfile(os.path.join(game, "data", "startup.tjs")))
+
+
+def classify(game, source=None):
+    """How the engine can run GAME: "loose", "plain" or "xored"; raises
+    SystemExit(NOT_KIRIKIRI) or SystemExit(UNREADABLE) with a message when it
+    cannot. Archives are read from SOURCE, the install, when given."""
+    source = source or game
+    archives = top_archives(source)
+    loose = loose_startup(game)
+    if not archives and not loose:
+        print(f"sandbox-kirikiri-prep: no startup.tjs or .xp3 archive at the top of {game}",
+              file=sys.stderr)
+        raise SystemExit(NOT_KIRIKIRI)
+    first = None
+    for name, _, _ in archives:
+        try:
+            with open_regular(os.path.join(source, name)) as f:
+                entries = parse_entries(f)
+                kind = startup_kind(f, entries)
+                if first is None:
+                    first = guess_xored(f, entries)
+        except (Failure, OSError, zlib.error, struct.error) as error:
+            print(f"sandbox-kirikiri-prep: {name}: {error}", file=sys.stderr)
+            raise SystemExit(UNREADABLE)
+        if kind is None:
+            print(f"sandbox-kirikiri-prep: {name} is encrypted in a way the native engine "
+                  "cannot read; the game's own .exe can, under Proton", file=sys.stderr)
+            raise SystemExit(UNREADABLE)
+        if kind != "absent":
+            return kind
+    if loose:
+        # The scheme is per release, so the first archive answers for all.
+        return "xored" if first else "loose"
+    print(f"sandbox-kirikiri-prep: no archive at the top of {game} holds startup.tjs",
+          file=sys.stderr)
+    raise SystemExit(UNREADABLE)
+
+
+def unpack(archive, dest):
+    written = 0
+    with open_regular(archive) as f:
+        for entry in parse_entries(f):
+            if not entry["path"]:
+                continue
+            target = os.path.join(dest, entry["path"])
+            if os.path.commonpath((os.path.abspath(dest), os.path.abspath(target))) \
+                    != os.path.abspath(dest):
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as out:
+                write_entry(f, entry, out, True)
+            written += 1
     return written
 
 
-def find_font():
-    for root in ("/usr/share/fonts", "/usr/local/share/fonts"):
-        for folder, _, files in os.walk(root):
+def find_font(roots=("/usr/share/fonts", "/usr/local/share/fonts")):
+    """A font for default.ttf: one with Japanese glyphs where there is one,
+    picked the same way on every run."""
+    best = None
+    for root in roots:
+        for folder, dirs, files in os.walk(root):
+            dirs.sort()
             for name in sorted(files):
-                if name.lower().endswith((".ttf", ".otf")):
-                    return os.path.join(folder, name)
-    return None
+                lower = name.lower()
+                if not lower.endswith((".ttf", ".otf", ".ttc")):
+                    continue
+                rank = next((i for i, cjk in enumerate(CJK_FONTS) if cjk in lower), len(CJK_FONTS))
+                if rank == len(CJK_FONTS) and lower.endswith(".ttc"):
+                    continue          # a collection only when it is a Japanese one
+                # A single font before a collection, which not every loader
+                # takes for a .ttf.
+                candidate = (rank == len(CJK_FONTS), lower.endswith(".ttc"), rank,
+                             os.path.join(folder, name))
+                if best is None or candidate[:3] < best[:3]:
+                    best = candidate
+    return best[3] if best else None
 
 
-def prepare(game):
+def read_stamp(path):
+    try:
+        with open_regular(path) as f:
+            text = f.read(MAX_STAMP + 1)
+        if len(text) > MAX_STAMP:
+            return None
+        return json.loads(text)
+    except (OSError, Failure, ValueError):
+        return None
+
+
+def prepare(game, source=None):
+    source = source or game
     stamp = os.path.join(game, STAMP)
-    if os.path.exists(stamp):
+    archives = top_archives(source)
+    identity = [list(item) for item in archives]
+    saved = read_stamp(stamp)
+    if isinstance(saved, dict) and saved.get("version") == STAMP_VERSION \
+            and saved.get("archives") == identity:
         return 0
 
-    archives = sorted(
-        (name for name in os.listdir(game)
-         if name.lower().endswith(".xp3") and os.path.isfile(os.path.join(game, name))),
-        key=lambda name: (name.lower().startswith("patch"), name))
-    loose = (os.path.isfile(os.path.join(game, "startup.tjs"))
-             or os.path.isfile(os.path.join(game, "data", "startup.tjs")))
-    if not archives and not loose:
-        raise SystemExit(NOT_KIRIKIRI)
-
-    # The scheme is per release, so one archive answers for all of them.
-    xored = bool(archives) and is_xored(os.path.join(game, archives[0]))
-    if xored:
+    kind = classify(game, source)
+    if kind == "xored":
         dest = os.path.join(game, "data")
         os.makedirs(dest, exist_ok=True)
         total = 0
-        for name in archives:
+        # Unpacked again over what an earlier version left: the archives
+        # changed, so every file in them is written anew.
+        for name, _, _ in archives:
             print(f"unpacking {name}")
-            total += unpack(os.path.join(game, name), dest)
+            total += unpack(os.path.join(source, name), dest)
         # Hides the archives from the engine in this capture only; the install
         # keeps them. Overlayfs turns each unlink into a whiteout.
-        for name in archives:
-            os.unlink(os.path.join(game, name))
+        for name, _, _ in archives:
+            try:
+                os.unlink(os.path.join(game, name))
+            except FileNotFoundError:
+                pass
         print(f"unpacked {total} files; archives hidden in the overlay")
         data = dest
-    elif loose:
+    elif kind == "loose":
         data = os.path.join(game, "data") if os.path.isfile(
             os.path.join(game, "data", "startup.tjs")) else game
     else:
@@ -317,12 +506,13 @@ def prepare(game):
 
     # Some releases ship system/AfterInit.tjs as a two-byte marker instead of
     # a script. KiriKiri2 ignores it; the TJS parser here stops on its 0x01
-    # byte. An empty script keeps the hook doing nothing.
+    # byte. An empty script keeps the hook doing nothing. A real script, in
+    # whatever encoding, stays as it is.
     after = os.path.join(data, "system", "AfterInit.tjs")
     if os.path.isfile(after):
         with open(after, "rb") as handle:
-            raw = handle.read()
-        if not script_like(raw):
+            raw = handle.read(17)
+        if is_marker(raw):
             with open(after, "wb") as handle:
                 handle.write(b"\xff\xfe/\x00/\x00\r\x00\n\x00")
             print("replaced the binary system/AfterInit.tjs marker with a no-op script")
@@ -343,20 +533,30 @@ def prepare(game):
                 out.write(src.read())
 
     with open(stamp, "w", encoding="utf-8") as out:
-        json.dump({"archives": archives, "xored": xored,
+        json.dump({"version": STAMP_VERSION, "archives": identity, "kind": kind,
                    "data": os.path.relpath(data, game)}, out)
     return 0
 
 
 def main(argv):
-    reset = False
+    reset = check = False
+    install = None
     args = []
-    for arg in argv:
+    argv = list(argv)
+    while argv:
+        arg = argv.pop(0)
         if arg in ("-h", "--help"):
             print(__doc__.strip())
             return 0
         if arg == "--reset":
             reset = True
+        elif arg == "--check":
+            check = True
+        elif arg == "--install":
+            if not argv:
+                print("sandbox-kirikiri-prep: --install needs a folder", file=sys.stderr)
+                return 2
+            install = os.path.abspath(argv.pop(0))
         elif arg.startswith("-"):
             print(f"sandbox-kirikiri-prep: unknown option: {arg}", file=sys.stderr)
             return 2
@@ -367,6 +567,9 @@ def main(argv):
     if not os.path.isdir(game):
         print(f"sandbox-kirikiri-prep: not a folder: {game}", file=sys.stderr)
         return 1
+    if install is not None and not (os.path.isdir(install)
+                                    and os.access(install, os.R_OK | os.X_OK)):
+        install = None            # not there to read: the overlay's view will do
     if reset:
         try:
             os.unlink(os.path.join(game, STAMP))
@@ -374,7 +577,10 @@ def main(argv):
             pass
         return 0
     try:
-        return prepare(game)
+        if check:
+            print(classify(game))
+            return 0
+        return prepare(game, install)
     except Failure as error:
         print(f"sandbox-kirikiri-prep: {error}", file=sys.stderr)
         return 1
