@@ -2423,8 +2423,8 @@ behave are in [docs/development.md](docs/development.md).
 
 [AGPL-3.0-or-later](LICENSE).
 
-The bundled `sandbox-xwayland-satellite` binary keeps its own licence:
-[MPL-2.0](satellite-LICENSE), from the [fork it is built
-from](docs/satellite.md). MPL-2.0 is one-way compatible with the AGPL, so the
-two can travel together while each keeps its terms. The games this runs are
-neither part of nor covered by either.
+The optional `sandbox-xwayland-satellite` helper installed via [the private
+satellite build](docs/satellite.md) is licensed separately under MPL-2.0
+(`get-satellite.sh` places its license text alongside the binary as
+`satellite-LICENSE`). The games this runs are neither part of nor covered by
+either.
