@@ -3280,7 +3280,7 @@ if [ -n "$KIRI_SPEC" ]; then
     # in the game folder. The marker it writes makes later runs do nothing.
     set -- /bin/sh -c '
         prep=/game/.sandbox-kirikiri-prep
-        if [ -x "$prep" ]; then python3 -I "$prep" /game || exit $?; fi
+        if [ -f "$prep" ]; then python3 -I "$prep" /game || exit $?; fi
         if [ -f /game/data/startup.tjs ]; then dir=/game/data; else dir=/game; fi
         exec /game/krkrsdl3 "$dir" "$@"
     ' sh "$@"
