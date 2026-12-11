@@ -649,6 +649,23 @@ is_rgss() {
 # KiriKiri (TJS2/KAG3) games. Recognised by a packed data.xp3 or any other
 # .xp3, or by a loose startup.tjs at the top or in data/. Nothing here is
 # specific to one title: every KiriKiri game uses the same storage layout.
+# The one native runtime every KiriKiri game uses, wherever it is installed.
+find_kirikiri_runtime() {
+    local c
+    if [ -n "${KRKRSDL3:-}" ] && [ -x "$KRKRSDL3" ]; then
+        printf '%s\n' "$KRKRSDL3"
+        return 0
+    fi
+    for c in "$HOME/.local/share/kirikiri/krkrsdl3" \
+             "${XDG_DATA_HOME:-}/kirikiri/krkrsdl3"; do
+        if [ -n "$c" ] && [ -x "$c" ]; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    done
+    command -v krkrsdl3 2>/dev/null
+}
+
 is_kirikiri() {                                # $1 = dir
     local dir found=
     dir="$(find_root "$1")" || return 1

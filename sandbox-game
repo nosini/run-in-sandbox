@@ -2034,16 +2034,8 @@ if [ -n "$KIRI_SPEC" ]; then
     if [ -f "$GAMEDIR/data/startup.tjs" ]; then KIRI_DATA=data; else KIRI_DATA=.; fi
     if [ "$KIRI_SPEC" != auto ]; then
         KIRI_FILE=$KIRI_SPEC
-    elif [ -n "${KRKRSDL3:-}" ]; then
-        KIRI_FILE=$KRKRSDL3
     else
-        for candidate in "$HOME/.local/share/kirikiri/krkrsdl3" \
-                         "${XDG_DATA_HOME:-}/kirikiri/krkrsdl3"; do
-            [ -n "$candidate" ] && [ -f "$candidate" ] || continue
-            KIRI_FILE=$candidate
-            break
-        done
-        [ -n "$KIRI_FILE" ] || KIRI_FILE="$(command -v krkrsdl3 2>/dev/null || true)"
+        KIRI_FILE="$(find_kirikiri_runtime || true)"
     fi
     if [ -z "$KIRI_FILE" ] || [ ! -f "$KIRI_FILE" ] || [ ! -x "$KIRI_FILE" ]; then
         echo "no krkrsdl3 runtime found. Install it in ~/.local/share/kirikiri/," >&2

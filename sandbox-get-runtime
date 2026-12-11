@@ -4,6 +4,7 @@
   sandbox-get-runtime GAME_FOLDER       the runtime that game needs
   sandbox-get-runtime godot VERSION     Godot's official Linux runtime (4.3, 3.6, 4.4.1)
   sandbox-get-runtime renpy VERSION     the Ren'Py SDK (8.3.7, 7.3.5)
+  sandbox-get-runtime kirikiri FILE|URL  the native KiriKiri engine (krkrsdl3)
 
 Each goes where sandbox-game looks for it, so the game runs natively from its
 next start; Refresh library updates its label in the manager.
@@ -17,6 +18,9 @@ next start; Refresh library updates its label in the manager.
   download, not a forged one: that rests on HTTPS to GitHub alone. The
   release's SHA512-SUMS.txt covers the whole zip only, and comes from the
   same GitHub release over the same HTTPS, so it would add no assurance.
+- KiriKiri: one engine serves every game, and it has no official release to
+  fetch, so the krkrsdl3 file or URL is named (or KRKIRI_URL holds it). It is
+  installed as ~/.local/share/kirikiri/krkrsdl3, where sandbox-game finds it.
 - Ren'Py: the release's checksums.txt must carry a valid signature from
   Ren'Py's release key (renpy-release-key.asc; every release since 6.99.12
   has one; checked with gpgv). The SDK archive is then downloaded, checked
@@ -850,6 +854,51 @@ def get_renpy(text):
     print(f"Installed the Ren'Py {sdk_version} SDK in {target}")
 
 
+# ---- KiriKiri ---------------------------------------------------------------
+# One native engine for every KiriKiri game. There is no official release to
+# download: the file or URL is named on the command line, or KRKIRI_URL holds
+# it. A URL is only checked to be an ELF executable; there is no signature to
+# check against, so HTTPS (or a local file) is the assurance there is.
+
+def kirikiri_home():
+    return data_home() / "kirikiri"
+
+
+def kirikiri_runtime():
+    runtime = kirikiri_home() / "krkrsdl3"
+    return runtime if runtime.is_file() and os.access(runtime, os.X_OK) else None
+
+
+def get_kirikiri(source):
+    source = source or os.environ.get("KRKIRI_URL", "")
+    if not source:
+        raise Failure("needs the krkrsdl3 file to install:\n"
+                      "  sandbox-get-runtime kirikiri /path/to/krkrsdl3\n"
+                      "  sandbox-get-runtime kirikiri https://host/krkrsdl3\n"
+                      "(or set KRKIRI_URL)")
+    target = kirikiri_home()
+    stage = staging(target)
+    try:
+        staged = stage / "krkrsdl3"
+        if scheme(source):
+            if download(source, staged, "krkrsdl3") is None:
+                raise Failure(f"not found: {source}")
+        else:
+            given = Path(source).expanduser()
+            if not given.is_file():
+                raise Failure(f"not a file: {source}")
+            shutil.copy2(given, staged)
+        with open(staged, "rb") as f:
+            if f.read(4) != b"\x7fELF":
+                raise Failure(f"not an ELF executable: {source}")
+        os.chmod(staged, 0o755)
+        target.mkdir(parents=True, exist_ok=True)
+        os.replace(staged, target / "krkrsdl3")
+    finally:
+        clear_away(stage)
+    print(f"Installed krkrsdl3 in {target}")
+
+
 # ---- a game folder ----------------------------------------------------------
 
 NEED_QUERY = r'''
@@ -860,6 +909,8 @@ if renpy_windows_only "$d"; then
 elif godot_windows_only "$d"; then
     printf 'godot\t%s\t%s\t%s\n' "$(godot_release "$R_GODOT_VERSION")" "$R_GODOT_UNSUPPORTED" \
         "$(find_godot_runtime "$R_GODOT_VERSION" || true)"
+elif is_kirikiri "$d"; then
+    printf 'kirikiri\t-\t\t%s\n' "$(find_kirikiri_runtime || true)"
 else
     exit 3
 fi
@@ -901,6 +952,12 @@ def get_for_game(folder):
     if need["reason"]:
         raise Failure(f"this Godot {need['version']} game cannot run on the official runtime: "
                       f"{need['reason']}. It runs under Proton instead.")
+    if need["engine"] == "kirikiri":
+        if need["installed"]:
+            print(f"krkrsdl3 is already installed: {need['installed']}")
+            return
+        get_kirikiri("")
+        return
     (get_renpy if need["engine"] == "renpy" else get_godot)(need["version"])
 
 
@@ -925,7 +982,7 @@ def removable(folder):
         return False
     if os.path.realpath(path.parent) != os.path.realpath(data_home()):
         return False
-    return bool(re.fullmatch(r"godot-.+-runtime|renpy-.+", path.name))
+    return bool(re.fullmatch(r"godot-.+-runtime|renpy-.+|kirikiri", path.name))
 
 
 def installed():
@@ -942,6 +999,11 @@ def installed():
         folder = os.path.dirname(path) if engine == "godot" and kind == "template" else path
         found.append(dict(engine=engine, version=version, status=status, kind=kind,
                           folder=folder, removable=removable(folder)))
+    runtime = kirikiri_runtime()
+    if runtime:
+        found.append(dict(engine="kirikiri", version="local", status="ready",
+                          kind="binary", folder=str(runtime.parent),
+                          removable=removable(runtime.parent)))
     return found
 
 
@@ -967,6 +1029,7 @@ def remove(folder):
 USAGE = """usage: sandbox-get-runtime [--progress] GAME_FOLDER
        sandbox-get-runtime [--progress] godot VERSION
        sandbox-get-runtime [--progress] renpy VERSION
+       sandbox-get-runtime [--progress] kirikiri [FILE_OR_URL]
        sandbox-get-runtime --list | --needs GAME_FOLDER | --remove FOLDER"""
 
 
@@ -1011,6 +1074,10 @@ def main(argv):
             get_godot(argv[1])
         elif len(argv) == 2 and argv[0] == "renpy" and not folder_only:
             get_renpy(argv[1])
+        elif len(argv) == 2 and argv[0] == "kirikiri" and not folder_only:
+            get_kirikiri(argv[1])
+        elif len(argv) == 1 and argv[0] == "kirikiri" and not folder_only:
+            get_kirikiri("")
         elif len(argv) == 1 and argv[0] in ("godot", "renpy") and not folder_only \
                 and not os.path.isdir(argv[0]):
             print(USAGE, file=sys.stderr)
