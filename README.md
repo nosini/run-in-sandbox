@@ -1688,12 +1688,24 @@ are left in place between launches, so a rule never meets a running `pasta`
 whose file has gone (`... (deleted)`); they go at logout with the rest of the
 runtime directory.
 
-On a system with SELinux (openSUSE, Fedora), those copies run unconfined,
-like anything else the user starts: passt's own policy for `pasta` applies to
-the packaged program, not to a copy of it. This project's policy module gives
-them a domain of their own, `sandbox_pasta_t`, which allows what `pasta` does
-for a sandbox and nothing else: none of the user's files opened apart from
-its pid file, no programs run, no listening sockets. To load it, from a checkout:
+Unlike the game itself — which is already confined by bubblewrap, Landlock and
+seccomp — `pasta` runs outside the sandbox on the host, directly handling raw
+network traffic from the untrusted game namespace. On SELinux systems
+(openSUSE, Fedora), `passt`'s own policy normally confines the packaged `pasta`
+binary, but copying it into `$XDG_RUNTIME_DIR/sandbox-game/` for per-game names
+loses that executable label and leaves the copies running unconfined with full
+access to the user's files. Giving `pasta` its own domain also keeps confined
+host tools narrow: for example, `hardened-proxy-service`'s SELinux policy for
+`socketowner`'s Wine observer (below) only needs to read `/proc/<pid>/cmdline`
+of `sandbox_pasta_t` to learn `--dns-forward` and `--dns-host`, instead of
+having to read command lines from every `unconfined_t` process in the user's
+session. Nothing else in the sandbox needs a dedicated SELinux domain for these
+reasons: the rest either runs inside the sandbox already or does not process
+untrusted traffic from the game. This project's optional policy module restores
+and tightens confinement for those `pasta` copies under `sandbox_pasta_t`,
+allowing only what `pasta` does for a sandbox: none of the user's files opened
+apart from its pid file, no programs run, no listening sockets. To load it,
+from a checkout:
 
 ```sh
 sudo ./install.sh --selinux
@@ -1707,18 +1719,23 @@ when it launches the game, and `sandbox-game --check` shows the domain on its
 it refuses while a game started with `--net` is running. See
 [`selinux/`](selinux/README.md) for what the domain allows and why.
 
-The host proxy sees pasta's executable, so these process rules apply to the
-whole sandbox, including launchers and helpers. Windows programs under Proton
-can be told apart as well: socketowner's
+Because the host proxy only sees `pasta`'s executable, process-name rules apply
+to the whole sandbox, including launchers and helpers; upstream mihomo (like
+other host proxies) cannot tell individual Windows programs inside Proton
+apart. When per-`.exe` rules are needed, an optional companion setup pairs two
+separate projects maintained alongside this one:
+[socketowner](https://github.com/nosini/socketowner)'s
 [Wine observer](https://github.com/nosini/socketowner/blob/main/wine/README.md)
-records which Windows program opened each connection, through the sandbox's
-pasta, without changes to Wine, and
-[this mihomo fork](https://github.com/nosini/mihomo/blob/main/docs/socketowner.md)
-matches that with `WINE-PROCESS-NAME` and `WINE-PROCESS-PATH` rules (and their
-`-REGEX` and `-WILDCARD` forms). The observer has to be running on the host
-before the game starts, by hand or through the unit in
-[hardened-proxy-service](https://github.com/nosini/hardened-proxy-service).
-For example, to let one program out and refuse the rest of the sandbox:
+tracks which Windows program opened each connection through the sandbox's
+`pasta` without changes to Wine, and a
+[mihomo fork with socketowner support](https://github.com/nosini/mihomo/blob/main/docs/socketowner.md)
+adds `WINE-PROCESS-NAME` and `WINE-PROCESS-PATH` rules (and their `-REGEX` and
+`-WILDCARD` forms) that match against those lookups. The observer has to be
+running on the host before the game starts, by hand or through the unit in
+[hardened-proxy-service](https://github.com/nosini/hardened-proxy-service)
+(under its SELinux policy, `sudo ./install.sh --selinux` above is required so
+the observer can read `pasta`'s command line for DNS attribution). For example,
+to let one program out and refuse the rest of the sandbox:
 
 ```yaml
 rules:
