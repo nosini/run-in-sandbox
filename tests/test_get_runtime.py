@@ -38,6 +38,10 @@ ARCH = os.uname().machine
 # someone else's ("other"): uid -> armored public key file. setUpModule.
 KEYS = {}
 GNUPG = None
+# Made-up OpenSSL keys standing in for kirikiri-native's release keys:
+# (who, alg) -> (private_key_path, public_key_path). setUpModule.
+KIRI_KEYS = {}
+KIRI_DIR = None
 
 
 def gpg(*args, **kwargs):
@@ -45,21 +49,48 @@ def gpg(*args, **kwargs):
                           check=True, capture_output=True, **kwargs).stdout
 
 
+def sign_kirikiri(data, alg, who="kirikiri"):
+    """Sign DATA with OpenSSL pkeyutl -rawin as kirikiri-native's workflow does."""
+    key_path, _ = KIRI_KEYS[(who, alg)]
+    with tempfile.TemporaryDirectory(prefix="sgr-sign-") as d:
+        msg = Path(d) / "msg"
+        sig = Path(d) / "sig"
+        msg.write_bytes(data)
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(key_path),
+                        "-rawin", "-in", str(msg), "-out", str(sig)],
+                       check=True, capture_output=True)
+        return sig.read_bytes()
+
+
 def setUpModule():
-    global GNUPG
+    global GNUPG, KIRI_DIR
     if not shutil.which("gpg") or not (shutil.which("gpgv") or shutil.which("gpgv2")):
         raise unittest.SkipTest("needs gpg and gpgv")
+    if not shutil.which("openssl"):
+        raise unittest.SkipTest("needs openssl")
     GNUPG = tempfile.mkdtemp(prefix="sgr-gpg-")
     for uid in ("renpy", "other"):
         gpg("--passphrase", "", "--quick-gen-key", f"{uid}@test.invalid", "ed25519", "sign", "never")
         KEYS[uid] = Path(GNUPG) / f"{uid}.asc"
         KEYS[uid].write_bytes(gpg("--armor", "--export", f"{uid}@test.invalid"))
+    KIRI_DIR = tempfile.mkdtemp(prefix="sgr-kiri-")
+    for who in ("kirikiri", "other"):
+        for alg in ("ML-DSA-87", "ED448"):
+            priv = Path(KIRI_DIR) / f"{who}-{alg}.key"
+            pub = Path(KIRI_DIR) / f"{who}-{alg}.pub"
+            subprocess.run(["openssl", "genpkey", "-algorithm", alg, "-out", str(priv)],
+                           check=True, capture_output=True)
+            subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+                           check=True, capture_output=True)
+            KIRI_KEYS[(who, alg)] = (priv, pub)
 
 
 def tearDownModule():
     if GNUPG:
         subprocess.run(["gpgconf", "--homedir", GNUPG, "--kill", "all"], capture_output=True)
         shutil.rmtree(GNUPG, ignore_errors=True)
+    if KIRI_DIR:
+        shutil.rmtree(KIRI_DIR, ignore_errors=True)
 
 
 def signed(text, key="renpy"):
@@ -290,6 +321,8 @@ class GetRuntimeTests(unittest.TestCase):
                     "SANDBOX_GODOT_DOWNLOADS": f"{url}/godot",
                     "SANDBOX_RENPY_DOWNLOADS": f"{url}/renpy",
                     "SANDBOX_KIRIKIRI_RELEASES": f"{url}/kiri",
+                    "SANDBOX_KIRIKIRI_MLDSA87_KEY": str(KIRI_KEYS[("kirikiri", "ML-DSA-87")][1]),
+                    "SANDBOX_KIRIKIRI_ED448_KEY": str(KIRI_KEYS[("kirikiri", "ED448")][1]),
                     "SANDBOX_RENPY_KEY": str(KEYS["renpy"]),
                     "SANDBOX_GODOT_PACK": str(ROOT / "sandbox-godot-pack")}
 
@@ -1103,20 +1136,32 @@ class GetRuntimeTests(unittest.TestCase):
         path.write_bytes(b"\x7fELF" + b"\0" * 60)
         return path
 
-    def serve_kirikiri(self, tag, data, digest=True, machine=ARCH, listing=None):
-        """A release listing as GitHub's API gives it, and its engine."""
+    def serve_kirikiri(self, tag, data, machine=ARCH, listing=None, sums=None,
+                       mldsa_key="kirikiri", ed448_key="kirikiri",
+                       mldsa_sig=None, ed448_sig=None, omit=()):
+        """A release listing as GitHub's API gives it, with signed SHA256SUMS."""
         import json
         url = f"http://127.0.0.1:{self.site.server_address[1]}"
         name = f"krkrsdl3-linux-{machine}"
-        asset = {"name": name, "browser_download_url": f"{url}/kiri/download/{tag}/{name}"}
-        if digest is True:
-            asset["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
-        elif digest:
-            asset["digest"] = digest
-        other = {"name": "SHA256SUMS", "browser_download_url": f"{url}/kiri/download/{tag}/SHA256SUMS"}
+        if sums is None:
+            sums = f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode()
+        mldsa = mldsa_sig if mldsa_sig is not None else sign_kirikiri(sums, "ML-DSA-87", mldsa_key)
+        ed448 = ed448_sig if ed448_sig is not None else sign_kirikiri(sums, "ED448", ed448_key)
+        files = {
+            name: data,
+            "SHA256SUMS": sums,
+            "SHA256SUMS.mldsa87.sig": mldsa,
+            "SHA256SUMS.ed448.sig": ed448,
+        }
+        assets = []
+        for asset_name, content in files.items():
+            if asset_name in omit:
+                continue
+            assets.append({"name": asset_name,
+                           "browser_download_url": f"{url}/kiri/download/{tag}/{asset_name}"})
+            self.site.files[f"/kiri/download/{tag}/{asset_name}"] = content
         self.site.files["/kiri/latest"] = listing if listing is not None else \
-            json.dumps({"tag_name": tag, "assets": [other, asset]}).encode()
-        self.site.files[f"/kiri/download/{tag}/{name}"] = data
+            json.dumps({"tag_name": tag, "assets": assets}).encode()
 
     def downloads(self):
         return [path for path, _ in self.site.requests if path.startswith("/kiri/download/")]
@@ -1134,10 +1179,11 @@ class GetRuntimeTests(unittest.TestCase):
         lines = [line.split("\t") for line in self.run_tool("--list").stdout.splitlines()]
         self.assertIn(["kirikiri", "v1", "ready", "binary", str(self.data / "kirikiri"), "1"], lines)
         # The same release again: nothing downloaded.
+        downloaded = len(self.downloads())
         result = self.run_tool("kirikiri")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("v1, the latest release, is already installed", result.stdout)
-        self.assertEqual(len(self.downloads()), 1)
+        self.assertEqual(len(self.downloads()), downloaded)
         # A newer one replaces it.
         self.serve_kirikiri("v2", engine + b"2")
         result = self.run_tool("kirikiri")
@@ -1160,9 +1206,15 @@ class GetRuntimeTests(unittest.TestCase):
 
     def test_kirikiri_releases_that_do_not_check_out_install_nothing(self):
         engine = b"\x7fELF" + b"\1" * 60
+        name = f"krkrsdl3-linux-{ARCH}"
         cases = {
-            "the SHA-256 GitHub lists": dict(digest="sha256:" + "0" * 64),
-            "no SHA-256 is listed": dict(digest=None),
+            "does not match the signed SHA256SUMS": dict(sums=f"{'0' * 64}  {name}\n".encode()),
+            "lists no SHA-256": dict(sums=f"{'0' * 64}  other-file\n".encode()),
+            "has no SHA256SUMS": dict(omit=("SHA256SUMS",)),
+            "has no SHA256SUMS.mldsa87.sig": dict(omit=("SHA256SUMS.mldsa87.sig",)),
+            "has no SHA256SUMS.ed448.sig": dict(omit=("SHA256SUMS.ed448.sig",)),
+            "failed ML-DSA-87 signature": dict(mldsa_key="other"),
+            "failed Ed448 signature": dict(ed448_key="other"),
             "no build for this machine": dict(machine="sparc"),
             "not a release listing": dict(listing=b"<html>"),
             "not a usable release tag": dict(listing=b'{"tag_name": "../x", "assets": []}'),
@@ -1170,12 +1222,15 @@ class GetRuntimeTests(unittest.TestCase):
         for message, kwargs in cases.items():
             with self.subTest(message):
                 self.site.files.clear()
+                self.site.requests.clear()
                 self.serve_kirikiri("v1", engine, **kwargs)
                 result = self.run_tool("kirikiri")
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(list(self.data.iterdir()), [])
-        # Not an ELF file, though its digest matches.
+                if "does not match" not in message:
+                    self.assertNotIn(f"/kiri/download/v1/{name}", self.downloads())
+        # Not an ELF file, though its signed digest matches.
         self.site.files.clear()
         self.serve_kirikiri("v1", b"#!/bin/sh\n")
         result = self.run_tool("kirikiri")
@@ -1186,6 +1241,57 @@ class GetRuntimeTests(unittest.TestCase):
         result = self.run_tool("kirikiri")
         self.assertEqual(result.returncode, 1)
         self.assertIn("no krkrsdl3 release has been published yet", result.stderr)
+
+    def test_kirikiri_bundled_keys_are_pinned_and_reject_other_signers(self):
+        tool = self.load_tool()
+        for alg, _, key_name, _, pinned in tool.KIRIKIRI_KEYS:
+            key_path = ROOT / key_name
+            self.assertEqual(hashlib.sha256(key_path.read_bytes()).hexdigest(), pinned, alg)
+            check = subprocess.run(["openssl", "pkey", "-pubin", "-in", str(key_path), "-noout"],
+                                   capture_output=True, text=True)
+            self.assertEqual(check.returncode, 0, f"{alg}: {check.stderr}")
+        # Without the test key overrides, a release signed with our test keys is refused.
+        engine = b"\x7fELF" + b"\1" * 60
+        self.serve_kirikiri("v1", engine)
+        del self.env["SANDBOX_KIRIKIRI_MLDSA87_KEY"]
+        del self.env["SANDBOX_KIRIKIRI_ED448_KEY"]
+        result = self.run_tool("kirikiri")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("failed ML-DSA-87 signature", result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_kirikiri_falls_back_to_ed448_when_openssl_lacks_mldsa87(self):
+        # Stand-in openssl whose `list -signature-algorithms` omits ML-DSA-87
+        # (like OpenSSL 3.0-3.4), delegating all other commands to real openssl.
+        real_openssl = shutil.which("openssl")
+        bin_dir = self.base / "old-openssl"
+        bin_dir.mkdir()
+        wrapper = bin_dir / "openssl"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "list" ] && [ "$2" = "-signature-algorithms" ]; then\n'
+            '  echo "  { 1.3.101.113, ED448 } @ default"\n'
+            "  exit 0\n"
+            "fi\n"
+            f'exec "{real_openssl}" "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        self.env["PATH"] = f"{bin_dir}:{self.env['PATH']}"
+        engine = b"\x7fELF" + b"\1" * 60
+        # Valid Ed448 succeeds with a note even when ML-DSA-87 is not checked.
+        self.serve_kirikiri("v1", engine, mldsa_sig=b"not-checked-on-old-openssl")
+        result = self.run_tool("kirikiri")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("verifying krkrsdl3 v1 with Ed448 only", result.stderr)
+        self.assertEqual((self.data / "kirikiri" / "krkrsdl3").read_bytes(), engine)
+        # Invalid Ed448 is still refused.
+        shutil.rmtree(self.data / "kirikiri")
+        self.site.files.clear()
+        self.serve_kirikiri("v2", engine, ed448_key="other")
+        result = self.run_tool("kirikiri")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("failed Ed448 signature", result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
 
     def test_kirikiri_is_installed_only_from_a_file_or_over_https(self):
         self.site.files["/krkrsdl3"] = b"\x7fELF" + b"\0" * 60

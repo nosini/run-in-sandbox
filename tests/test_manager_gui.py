@@ -1149,10 +1149,7 @@ sys.exit(code)
         url = f"http://127.0.0.1:{site.server_address[1]}"
         engine = b"\x7fELF" + b"\1" * 60
         name = f"krkrsdl3-linux-{os.uname().machine}"
-        site.files["/kiri/latest"] = json.dumps({"tag_name": "v1", "assets": [{
-            "name": name, "browser_download_url": f"{url}/kiri/download/v1/{name}",
-            "digest": "sha256:" + hashlib.sha256(engine).hexdigest()}]}).encode()
-        site.files[f"/kiri/download/v1/{name}"] = engine
+        sums = f"{hashlib.sha256(engine).hexdigest()}  {name}\n".encode()
         threading.Thread(target=site.serve_forever, daemon=True).start()
         self.addCleanup(site.server_close)
         self.addCleanup(site.shutdown)
@@ -1250,13 +1247,41 @@ sys.exit(code)
 """
         with tempfile.TemporaryDirectory(prefix="manager-kirikiri-") as temporary:
             home = Path(temporary)
+            keys = home / "keys"
+            keys.mkdir()
+            sums_file = keys / "SHA256SUMS"
+            sums_file.write_bytes(sums)
+            sigs = {}
+            pubs = {}
+            for alg, sig_name in (("ML-DSA-87", "SHA256SUMS.mldsa87.sig"),
+                                  ("ED448", "SHA256SUMS.ed448.sig")):
+                priv = keys / f"{alg}.key"
+                pub = keys / f"{alg}.pub"
+                sig = keys / sig_name
+                subprocess.run(["openssl", "genpkey", "-algorithm", alg, "-out", str(priv)],
+                               check=True, capture_output=True)
+                subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+                               check=True, capture_output=True)
+                subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(priv),
+                                "-rawin", "-in", str(sums_file), "-out", str(sig)],
+                               check=True, capture_output=True)
+                sigs[sig_name] = sig.read_bytes()
+                pubs[alg] = str(pub)
+            files = {name: engine, "SHA256SUMS": sums, **sigs}
+            site.files["/kiri/latest"] = json.dumps({"tag_name": "v1", "assets": [
+                {"name": asset, "browser_download_url": f"{url}/kiri/download/v1/{asset}"}
+                for asset in files]}).encode()
+            for asset, content in files.items():
+                site.files[f"/kiri/download/v1/{asset}"] = content
             novel = home / "Games" / "Novel"
             novel.mkdir(parents=True)
             (novel / "Game.exe").write_bytes(b"MZ")
             write_xp3(novel / "data.xp3", {"startup.tjs": STARTUP})
             env = {**os.environ, "HOME": temporary, "XDG_CONFIG_HOME": str(home / ".config"),
                    "XDG_DATA_HOME": str(home / ".local/share"), "NOVEL": str(novel),
-                   "SANDBOX_KIRIKIRI_RELEASES": f"{url}/kiri"}
+                   "SANDBOX_KIRIKIRI_RELEASES": f"{url}/kiri",
+                   "SANDBOX_KIRIKIRI_MLDSA87_KEY": pubs["ML-DSA-87"],
+                   "SANDBOX_KIRIKIRI_ED448_KEY": pubs["ED448"]}
             for name in ("PROTON_DIR", "KRKRSDL3", "KRKRSDL3_URL", "no_proxy", "NO_PROXY",
                          "http_proxy", "HTTP_PROXY"):
                 env.pop(name, None)

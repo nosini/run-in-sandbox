@@ -938,11 +938,16 @@ sandbox-get-runtime kirikiri                  # the latest release
 sandbox-get-runtime kirikiri ~/krkrsdl3       # or a krkrsdl3 built elsewhere
 ```
 
-The download is checked against the SHA-256 GitHub lists for the release
-file, which catches a damaged download; that it is the workflow's build rests
-on HTTPS to GitHub. Each release also carries a build provenance attestation,
-which `gh attestation verify krkrsdl3-linux-x86_64 --repo nosini/kirikiri-native`
-checks. The engine goes to `~/.local/share/kirikiri/krkrsdl3`;
+Before downloading the engine, `sandbox-get-runtime` checks the release's
+`SHA256SUMS` with `openssl` against the bundled ML-DSA-87 and Ed448 release
+keys (`kirikiri-release-mldsa87.pub` and `kirikiri-release-ed448.pub`), and
+checks the downloaded binary against that signed digest. On systems with
+OpenSSL older than 3.5 (without ML-DSA-87), it falls back to verifying the
+Ed448 signature alone and prints a note. Each release also carries a GitHub
+build provenance attestation, which
+`gh attestation verify krkrsdl3-linux-x86_64 --repo nosini/kirikiri-native`
+checks when signed in to GitHub. The engine goes to
+`~/.local/share/kirikiri/krkrsdl3`;
 `KRKRSDL3=/path/to/krkrsdl3` or `--kiri=RUNTIME` picks another one, and one on
 `PATH` is used when neither is set and nothing is installed there.
 

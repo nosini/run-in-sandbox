@@ -20,10 +20,12 @@ next start; Refresh library updates its label in the manager.
   release's SHA512-SUMS.txt covers the whole zip only, and comes from the
   same GitHub release over the same HTTPS, so it would add no assurance.
 - KiriKiri: one engine serves every game: krkrsdl3, built from source by
-  kirikiri-native's GitHub workflow. The latest release's build for this
-  machine is downloaded and checked against the SHA-256 GitHub lists for it,
-  which catches a damaged download; that it is that workflow's build rests on
-  HTTPS to GitHub, as for Godot. A file or URL named instead (or held in
+  kirikiri-native's GitHub workflow. The latest release's SHA256SUMS must
+  carry valid ML-DSA-87 and Ed448 signatures from kirikiri-native's release
+  keys (kirikiri-release-mldsa87.pub and kirikiri-release-ed448.pub; checked
+  with OpenSSL, falling back to Ed448 only when OpenSSL is older than 3.5).
+  The build for this machine is then downloaded and checked against the
+  SHA-256 that signed file gives. A file or URL named instead (or held in
   KRKRSDL3_URL) is installed as it is. Either way it goes to
   ~/.local/share/kirikiri/krkrsdl3, where sandbox-game finds it; a release
   already installed is not downloaded again.
@@ -52,7 +54,9 @@ Nothing is run from what is downloaded. SANDBOX_GODOT_DOWNLOADS,
 SANDBOX_RENPY_DOWNLOADS and SANDBOX_KIRIKIRI_RELEASES replace the download
 sites (godot-builds' release download URL, renpy.org/dl and kirikiri-native's
 releases in the GitHub API), for a mirror. SANDBOX_RENPY_KEY names another
-key file to check Ren'Py's checksums.txt against, whichever key it holds.
+key file to check Ren'Py's checksums.txt against, whichever key it holds;
+SANDBOX_KIRIKIRI_MLDSA87_KEY and SANDBOX_KIRIKIRI_ED448_KEY do the same for
+kirikiri-native's SHA256SUMS.
 """
 import base64
 import bz2
@@ -84,8 +88,18 @@ GODOT_DOWNLOADS = "https://github.com/godotengine/godot-builds/releases/download
 RENPY_KEY_FINGERPRINT = "FAFD149844CD47EA464BA5C810B3CD3B7EB31D66"
 RENPY_SIGNED_SINCE = (6, 99, 12)
 RENPY_DOWNLOADS = "https://www.renpy.org/dl"
-# krkrsdl3's releases, built by the repository's own workflow.
+# krkrsdl3's releases, built by the repository's own workflow. Each release's
+# SHA256SUMS is signed with both ML-DSA-87 and Ed448 release keys (beside this
+# or with the other helpers).
 KIRIKIRI_RELEASES = "https://api.github.com/repos/nosini/kirikiri-native/releases"
+KIRIKIRI_KEYS = (
+    ("ML-DSA-87", "SHA256SUMS.mldsa87.sig", "kirikiri-release-mldsa87.pub",
+     "SANDBOX_KIRIKIRI_MLDSA87_KEY",
+     "ca78cd398838a5da7ddf3361b77f15aaff966355dfe26bc9df2b4c084765528c"),
+    ("Ed448", "SHA256SUMS.ed448.sig", "kirikiri-release-ed448.pub",
+     "SANDBOX_KIRIKIRI_ED448_KEY",
+     "673d6f034a0b0a8a66e5886715ae881bbe31567d442c988939376ca97234178a"),
+)
 USER_AGENT = "sandbox-get-runtime"
 CHUNK = 4 << 20
 TIMEOUT = 60
@@ -93,6 +107,7 @@ TIMEOUT = 60
 # real thing: a checksums.txt or index page is kilobytes, a Ren'Py SDK a few
 # hundred megabytes unpacked, a Godot runtime about 100 MB.
 MAX_TEXT = 4 << 20
+MAX_SIG = 64 << 10
 MAX_ARCHIVE = 2 << 30
 MAX_UNPACKED = 4 << 30
 MAX_ENTRIES = 200_000
@@ -165,15 +180,21 @@ def read_capped(response, limit, url):
     return data
 
 
-def fetch_text(url):
-    """The body of URL as text, or None when the server says 404."""
+def fetch_bytes(url, limit=MAX_TEXT):
+    """The body of URL as bytes, or None when the server says 404."""
     try:
         with request(url) as response:
-            return read_capped(response, MAX_TEXT, url).decode("utf-8", "replace")
+            return read_capped(response, limit, url)
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None
         raise
+
+
+def fetch_text(url):
+    """The body of URL as text, or None when the server says 404."""
+    data = fetch_bytes(url, MAX_TEXT)
+    return None if data is None else data.decode("utf-8", "replace")
 
 
 # --progress: report as "progress DONE TOTAL" lines on stdout.
@@ -894,8 +915,66 @@ def installed_kirikiri_release():
     return tag if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}", tag) else ""
 
 
+def kirikiri_sha256_of(checksums, name):
+    """NAME's SHA-256 from a release's SHA256SUMS, or None if missing or ambiguous."""
+    found = set()
+    for line in checksums.splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *](.+)", line)
+        if match and match.group(2) == name:
+            found.add(match.group(1).lower())
+    return found.pop() if len(found) == 1 else None
+
+
+def openssl_supports_mldsa87(openssl):
+    """Whether OPENSSL supports ML-DSA-87 signatures (OpenSSL 3.5+)."""
+    result = subprocess.run([openssl, "list", "-signature-algorithms"],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    return result.returncode == 0 and bool(re.search(r"\bML-DSA-87\b", result.stdout))
+
+
+def verify_kirikiri_checksums(tag, sums_bytes, sigs, stage):
+    """Check that SUMS_BYTES carries valid ML-DSA-87 and Ed448 signatures from
+    kirikiri-native's release keys, and return the verified text. Older OpenSSL
+    builds without ML-DSA-87 support fall back to Ed448 with a note on stderr."""
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        raise Failure("checking the krkrsdl3 release's signatures needs openssl")
+    has_mldsa87 = openssl_supports_mldsa87(openssl)
+    if not has_mldsa87:
+        print(f"note: this OpenSSL does not support ML-DSA-87 (needs OpenSSL 3.5+); "
+              f"verifying krkrsdl3 {tag} with Ed448 only", file=sys.stderr)
+    check = Path(tempfile.mkdtemp(prefix="signature-", dir=stage))
+    sums_path = check / "SHA256SUMS"
+    sums_path.write_bytes(sums_bytes)
+    for alg, sig_name, key_name, env_var, key_sha256 in KIRIKIRI_KEYS:
+        if alg == "ML-DSA-87" and not has_mldsa87:
+            continue
+        override = os.environ.get(env_var)
+        key_file = Path(override) if override else find_helper_file(key_name)
+        try:
+            key_bytes = key_file.read_bytes()
+        except OSError:
+            raise Failure(f"krkrsdl3 {alg} release key not found: {key_file}") from None
+        if not override and hashlib.sha256(key_bytes).hexdigest() != key_sha256:
+            raise Failure(f"{key_file} does not match the bundled {alg} release key; "
+                          "not installing it")
+        sig_path = check / sig_name
+        sig_path.write_bytes(sigs[sig_name])
+        result = subprocess.run(
+            [openssl, "pkeyutl", "-verify", "-pubin", "-inkey", str(key_file),
+             "-rawin", "-in", str(sums_path), "-sigfile", str(sig_path)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        if result.returncode != 0 or "Signature Verified Successfully" not in result.stdout:
+            raise Failure(f"krkrsdl3 {tag}'s SHA256SUMS failed {alg} signature "
+                          "verification; not installing it")
+    return sums_bytes.decode("utf-8", "replace")
+
+
 def latest_kirikiri():
-    """The latest krkrsdl3 release for this machine: (tag, URL, SHA-256)."""
+    """The latest krkrsdl3 release for this machine:
+    (tag, asset_name, binary_url, sums_url, sig_urls)."""
     base = (os.environ.get("SANDBOX_KIRIKIRI_RELEASES") or KIRIKIRI_RELEASES).rstrip("/")
     url = f"{base}/latest"
     try:
@@ -918,24 +997,29 @@ def latest_kirikiri():
         raise Failure(f"{url}: not a release listing") from None
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}", tag):
         raise Failure(f"{url}: not a usable release tag: {tag[:100]!r}")
+
+    def asset_url(asset_name, missing_msg=None):
+        asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == asset_name), None)
+        if asset is None:
+            raise Failure(missing_msg or f"krkrsdl3 {tag} has no {asset_name}; not downloading it")
+        link = asset.get("browser_download_url")
+        if not isinstance(link, str) or scheme(link) not in ("https", scheme(base)):
+            raise Failure(f"{url}: {asset_name} has no usable download address")
+        return link
+
     name = f"krkrsdl3-linux-{platform.machine()}"
-    asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == name), None)
-    if asset is None:
-        raise Failure(f"krkrsdl3 {tag} has no build for this machine ({name})")
-    link, digest = asset.get("browser_download_url"), asset.get("digest")
-    if not isinstance(link, str) or scheme(link) not in ("https", scheme(base)):
-        raise Failure(f"{url}: {name} has no usable download address")
-    match = re.fullmatch(r"sha256:([0-9a-f]{64})", digest if isinstance(digest, str) else "")
-    if not match:
-        raise Failure(f"{url}: no SHA-256 is listed for {name}; not downloading it")
-    return tag, link, match.group(1)
+    binary_url = asset_url(name, f"krkrsdl3 {tag} has no build for this machine ({name})")
+    sums_url = asset_url("SHA256SUMS")
+    sig_urls = {sig_name: asset_url(sig_name) for _, sig_name, _, _, _ in KIRIKIRI_KEYS}
+    return tag, name, binary_url, sums_url, sig_urls
 
 
 def get_kirikiri(source):
     source = source or os.environ.get("KRKRSDL3_URL", "")
     release = None
+    sums_url = sig_urls = asset_name = None
     if not source:
-        tag, source, sha256 = latest_kirikiri()
+        tag, asset_name, source, sums_url, sig_urls = latest_kirikiri()
         if tag == installed_kirikiri_release():
             print(f"krkrsdl3 {tag}, the latest release, is already installed in {kirikiri_home()}")
             return
@@ -950,13 +1034,29 @@ def get_kirikiri(source):
     # no empty kirikiri/ behind.
     stage = staging(data_home())
     try:
+        sha256 = None
+        if release is not None:
+            sums_bytes = fetch_bytes(sums_url, MAX_TEXT)
+            if sums_bytes is None:
+                raise Failure(f"not found: {sums_url}")
+            sigs = {}
+            for sig_name, sig_url in sig_urls.items():
+                sig_bytes = fetch_bytes(sig_url, MAX_SIG)
+                if sig_bytes is None:
+                    raise Failure(f"not found: {sig_url}")
+                sigs[sig_name] = sig_bytes
+            verified_sums = verify_kirikiri_checksums(release, sums_bytes, sigs, stage)
+            sha256 = kirikiri_sha256_of(verified_sums, asset_name)
+            if sha256 is None:
+                raise Failure(f"krkrsdl3 {release}'s SHA256SUMS lists no SHA-256 for "
+                              f"{asset_name}; not installing it")
         staged = stage / "krkrsdl3"
         if given is None:
             got = download(source, staged, "krkrsdl3")
             if got is None:
                 raise Failure(f"not found: {source}")
             if release is not None and got != sha256:
-                raise Failure(f"{source} does not match the SHA-256 GitHub lists for it; "
+                raise Failure(f"{source} does not match the signed SHA256SUMS; "
                               "not installing it")
         else:
             shutil.copy2(given, staged)

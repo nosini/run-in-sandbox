@@ -66,6 +66,8 @@ each() {
     "$@" 755 sandbox-kirikiri-prep    "$HELPERS"
     "$@" 644 sandbox-godot-pack       "$HELPERS"
     "$@" 644 renpy-release-key.asc    "$HELPERS"
+    "$@" 644 kirikiri-release-mldsa87.pub "$HELPERS"
+    "$@" 644 kirikiri-release-ed448.pub   "$HELPERS"
     "$@" 755 "Sandbox game"             "$SCRIPTS"
     "$@" 755 "Sandbox game preferences" "$SCRIPTS"
     "$@" 755 "Stop sandboxed game"      "$SCRIPTS"
