@@ -1141,6 +1141,61 @@ class GetRuntimeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("krkrsdl3 is already installed", result.stdout)
 
+    def test_a_failed_kirikiri_install_leaves_no_folder(self):
+        broken = self.base / "notelf"
+        broken.write_bytes(b"#!/bin/sh\n")
+        for source in (str(self.base / "missing"), str(broken)):
+            with self.subTest(source=source):
+                self.assertEqual(self.run_tool("kirikiri", source).returncode, 1)
+                self.assertFalse((self.data / "kirikiri").exists())
+                self.assertEqual(list(self.data.iterdir()), [])
+        # Named in the environment, by the name the help gives.
+        self.env["KRKRSDL3_URL"] = str(self.kirikiri_binary())
+        self.assertEqual(self.run_tool("kirikiri").returncode, 0)
+
+    def test_list_shows_the_krkrsdl3_games_would_run_on(self):
+        elsewhere = self.base / "opt" / "krkrsdl3"
+        elsewhere.parent.mkdir()
+        elsewhere.write_text("#!/bin/sh\n")
+        elsewhere.chmod(0o755)
+        for how in ("env", "path"):
+            with self.subTest(how=how):
+                env = dict(self.env)
+                if how == "env":
+                    self.env["KRKRSDL3"] = str(elsewhere)
+                else:
+                    self.env["PATH"] = f"{elsewhere.parent}:{self.env['PATH']}"
+                lines = [line.split("\t") for line in self.run_tool("--list").stdout.splitlines()]
+                self.assertIn(["kirikiri", "local", "ready", "binary", str(elsewhere.parent), "0"], lines)
+                self.env = env
+        # Installed here: removable.
+        self.assertEqual(self.run_tool("kirikiri", str(self.kirikiri_binary())).returncode, 0)
+        lines = [line.split("\t") for line in self.run_tool("--list").stdout.splitlines()]
+        self.assertIn(["kirikiri", "local", "ready", "binary", str(self.data / "kirikiri"), "1"], lines)
+
+    def test_kirikiri_check_takes_a_folder_named_like_an_option(self):
+        sys.path.insert(0, str(ROOT / "tests"))
+        try:
+            from test_kirikiri_prep import STARTUP, write_xp3
+        finally:
+            sys.path.pop(0)
+        for name in ("-MyGame", "--help"):
+            with self.subTest(name=name):
+                (self.base / name).mkdir()
+                write_xp3(self.base / name / "data.xp3", {"startup.tjs": STARTUP})
+                status = subprocess.run(
+                    ["bash", "-c", '. "$1"; kirikiri_readable "$2" && echo yes || echo no',
+                     "bash", str(ROOT / "sandbox-game-lib"), name],
+                    env=self.env, capture_output=True, text=True, cwd=self.base).stdout.strip()
+                self.assertEqual(status, "yes")
+        empty = self.base / "--reset"
+        empty.mkdir()
+        status = subprocess.run(
+            ["bash", "-c", '. "$1"; kirikiri_readable "$2" && echo yes || echo no',
+             "bash", str(ROOT / "sandbox-game-lib"), "--reset"],
+            env=self.env, capture_output=True, text=True, cwd=self.base).stdout.strip()
+        self.assertEqual(status, "no")
+
     def test_usage(self):
         for args in ((), ("godot",), ("godot", "4.3", "x"), ("-x",),
                      ("--needs", "--"), ("--remove", "--")):

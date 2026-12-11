@@ -19,7 +19,7 @@ next start; Refresh library updates its label in the manager.
   release's SHA512-SUMS.txt covers the whole zip only, and comes from the
   same GitHub release over the same HTTPS, so it would add no assurance.
 - KiriKiri: one engine serves every game, and it has no official release to
-  fetch, so the krkrsdl3 file or URL is named (or KRKIRI_URL holds it). It is
+  fetch, so the krkrsdl3 file or URL is named (or KRKRSDL3_URL holds it). It is
   installed as ~/.local/share/kirikiri/krkrsdl3, where sandbox-game finds it.
 - Ren'Py: the release's checksums.txt must carry a valid signature from
   Ren'Py's release key (renpy-release-key.asc; every release since 6.99.12
@@ -856,7 +856,7 @@ def get_renpy(text):
 
 # ---- KiriKiri ---------------------------------------------------------------
 # One native engine for every KiriKiri game. There is no official release to
-# download: the file or URL is named on the command line, or KRKIRI_URL holds
+# download: the file or URL is named on the command line, or KRKRSDL3_URL holds
 # it. A URL must be HTTPS and is only checked to be an ELF executable; there is
 # no signature to check against, so HTTPS (or a local file) is the assurance
 # there is.
@@ -865,31 +865,28 @@ def kirikiri_home():
     return data_home() / "kirikiri"
 
 
-def kirikiri_runtime():
-    runtime = kirikiri_home() / "krkrsdl3"
-    return runtime if runtime.is_file() and os.access(runtime, os.X_OK) else None
-
-
 def get_kirikiri(source):
-    source = source or os.environ.get("KRKIRI_URL", "")
+    source = source or os.environ.get("KRKRSDL3_URL", "")
     if not source:
         raise Failure("needs the krkrsdl3 file to install:\n"
                       "  sandbox-get-runtime kirikiri /path/to/krkrsdl3\n"
                       "  sandbox-get-runtime kirikiri https://host/krkrsdl3\n"
-                      "(or set KRKIRI_URL)")
+                      "(or set KRKRSDL3_URL)")
     if scheme(source) not in ("", "https"):
         raise Failure(f"only an https:// URL or a local file will do: {source}")
+    given = None if scheme(source) else Path(source).expanduser()
+    if given is not None and not given.is_file():
+        raise Failure(f"not a file: {source}")
     target = kirikiri_home()
-    stage = staging(target)
+    # Staged beside the kirikiri folder, not in it: a failed install leaves
+    # no empty kirikiri/ behind.
+    stage = staging(data_home())
     try:
         staged = stage / "krkrsdl3"
-        if scheme(source):
+        if given is None:
             if download(source, staged, "krkrsdl3") is None:
                 raise Failure(f"not found: {source}")
         else:
-            given = Path(source).expanduser()
-            if not given.is_file():
-                raise Failure(f"not a file: {source}")
             shutil.copy2(given, staged)
         with open(staged, "rb") as f:
             if f.read(4) != b"\x7fELF":
@@ -950,7 +947,8 @@ def game_need(folder):
 def get_for_game(folder):
     need = game_need(folder)
     if need is None:
-        raise Failure("not a Windows-only Ren'Py or Godot game, so it needs no runtime "
+        raise Failure("not a Windows-only Ren'Py or Godot game or a KiriKiri game krkrsdl3 "
+                      "can read, so it needs no runtime "
                       f"from here: {folder}")
     if need["reason"]:
         raise Failure(f"this Godot {need['version']} game cannot run on the official runtime: "
@@ -1002,11 +1000,15 @@ def installed():
         folder = os.path.dirname(path) if engine == "godot" and kind == "template" else path
         found.append(dict(engine=engine, version=version, status=status, kind=kind,
                           folder=folder, removable=removable(folder)))
-    runtime = kirikiri_runtime()
+    # Wherever sandbox-game would find it: $KRKRSDL3 and PATH too.
+    _, out = lib("find_kirikiri_runtime || true")
+    runtime = out.strip()
     if runtime:
+        folder = os.path.dirname(runtime)
         found.append(dict(engine="kirikiri", version="local", status="ready",
-                          kind="binary", folder=str(runtime.parent),
-                          removable=removable(runtime.parent)))
+                          kind="binary", folder=folder,
+                          removable=removable(folder) and os.path.basename(runtime) == "krkrsdl3"
+                          and os.path.realpath(folder) == os.path.realpath(kirikiri_home())))
     return found
 
 
