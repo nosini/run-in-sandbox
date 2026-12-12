@@ -43,6 +43,7 @@ INHERITED = {
     "kawariki": ("kawariki",),
     "with_proton": ("with_proton",),
     "resolution": ("gamescope_args",),
+    "discord": ("discord",),
 }
 
 # Switches and entries saved as they are, never inherited from the defaults:
@@ -63,12 +64,13 @@ PLAIN = {
     "private_hosts": None,
     "hosts": "hosts_controls",
     "hosts_writable": "hosts_controls",
+    "discord_app_id": "discord_app_id_controls",
     "x11_exe": "split_controls",
     "ro_folders": None,
 }
 
 # The plain settings that hold text; the others' file value is 0 or 1.
-PLAIN_TEXT = ("lan_allow", "hosts", "x11_exe", "ro_folders")
+PLAIN_TEXT = ("lan_allow", "hosts", "x11_exe", "ro_folders", "discord_app_id")
 PLAIN_BOOLEAN = tuple(key for key in PLAIN if key not in PLAIN_TEXT)
 
 
@@ -101,6 +103,8 @@ def file_choice(key, values):
         return "vulkan" if value == "vulkan" else "auto"
     if key in ("proton", "nwjs"):
         return value or "auto"
+    if key == "discord":
+        return value if value in ("off", "detect", "full") else "off"
     return value
 
 
@@ -203,6 +207,7 @@ LAN_ENTRY = re.compile(r"(?:\[(?P<v6>[0-9a-f:.]+(?:/\d+)?)\]|(?P<v4>[0-9.]+(?:/\
                        r"|(?P<bare6>[0-9a-f]*:[0-9a-f:.]*(?:/\d+)?))"
                        r"(?::(?P<port>\d+(?:-\d+)?))?(?:/(?P<proto>tcp|udp))?", re.I)
 HOST_NAME = re.compile(r"[a-z0-9_](?:[a-z0-9_.-]*[a-z0-9_])?", re.I)
+DISCORD_APP_ID = re.compile(r"[0-9]{17,20}")
 
 
 def lan_error(text):
@@ -239,6 +244,14 @@ def hosts_error(text):
         for name in words[1:]:
             if not HOST_NAME.fullmatch(name):
                 return f"Not a host name: {name}"
+    return None
+
+
+def discord_app_id_error(text):
+    """Why a Discord application ID is not valid, or None."""
+    text = text.strip()
+    if text and not DISCORD_APP_ID.fullmatch(text):
+        return f"Not a Discord application ID (17 to 20 digits): {text}"
     return None
 
 
@@ -293,7 +306,7 @@ def plain_value(key, value):
         return ", ".join(word for word in re.split(r"[\s,]+", value) if word)
     if key == "hosts":
         return hosts_value(value)
-    if key == "x11_exe":
+    if key in ("x11_exe", "discord_app_id"):
         return value.strip()
     if key == "ro_folders":
         return folders_value(value)
@@ -333,7 +346,7 @@ class Preferences:
         self.defaults_only = bool(request.get("defaults"))
         self.values = dict(request.get("values", {}))
         for key in ("x11_backend", "proton", "nwjs", "casefold", "webgl", "save_slots", "text_hook",
-                    "kawariki", "with_proton"):
+                    "kawariki", "with_proton", "discord"):
             self.values[key] = file_choice(key, self.values)
         self.values.update(plain_settings(self.values))
         self.values["require"] = requirements_value(self.values.get("require", ""))
@@ -449,6 +462,10 @@ class Preferences:
     @property
     def hosts_controls(self):
         return self.values.get("private_hosts") == "1"
+
+    @property
+    def discord_app_id_controls(self):
+        return self.values.get("discord", "off") != "off"
 
     @property
     def security_controls(self):
@@ -664,6 +681,8 @@ class Preferences:
             return lan_error(self.values["lan_allow"])
         if self.hosts_controls and hosts_error(self.values["hosts"]):
             return hosts_error(self.values["hosts"])
+        if self.discord_app_id_controls and discord_app_id_error(self.values["discord_app_id"]):
+            return discord_app_id_error(self.values["discord_app_id"])
         if folders_error(self.values["ro_folders"]):
             return folders_error(self.values["ro_folders"])
         if "private-display" in self.values["require"].split(",") and self.display in (
@@ -747,6 +766,7 @@ class Preferences:
             result["kawariki"] = self.values.get("kawariki", "1")
         if self.with_proton_controls:
             result["with_proton"] = self.values["with_proton"]
+        result["discord"] = self.current("discord") or "off"
         # Controls shown only under another one are returned only when they
         # show; hidden, the saved values stay as they were.
         for key, controls in PLAIN.items():
@@ -1086,6 +1106,22 @@ class Dialog:
         self.switch("hosts_writable", "The game may edit its hosts file too",
                     self.state.values["hosts_writable"] == "1",
                     lambda widget, *_: self.set_value("hosts_writable", "1" if widget.get_active() else "0"))
+        self.section("Discord")
+        self.choice("discord", "Discord activity",
+                    [("off", "Off"), ("detect", "Detect the game"),
+                     ("full", "Detect the game and let it set its own presence")])
+        discord_note = Gtk.Label(
+            label="Shows the game in Discord while it runs, if Discord knows the game",
+            xalign=0, wrap=True)
+        discord_note.add_css_class("dim-label")
+        self.rows["discord"].get_child().append(discord_note)
+        self.entry("discord_app_id", "Discord application ID", self.state.values["discord_app_id"],
+                   "17 to 20 digits")
+        app_id_note = Gtk.Label(
+            label="For games Discord doesn't know: the ID of an application made in Discord's developer portal",
+            xalign=0, wrap=True)
+        app_id_note.add_css_class("dim-label")
+        self.rows["discord_app_id"].get_child().append(app_id_note)
         self.section("Folders")
         self.text_area("ro_folders", "Folders the game can read, one per line. Each one appears at the same "
                        "path inside, read-only; the home folder as a whole cannot be listed.",
@@ -1213,7 +1249,7 @@ class Dialog:
                 widget.get_buffer().set_text(hosts_lines(self.state.values[key]))
             elif key == "ro_folders":
                 widget.get_buffer().set_text(self.state.values[key])
-            elif key in ("lan_allow", "x11_exe"):
+            elif key in ("lan_allow", "x11_exe", "discord_app_id"):
                 widget.set_text(self.state.values[key])
             else:
                 widget.set_active(self.state.values[key] == "1")
@@ -1247,6 +1283,7 @@ class Dialog:
         self.rows["mac_vendor"].set_visible(self.state.lan_controls)
         for key in ("hosts", "hosts_writable"):
             self.rows[key].set_visible(self.state.hosts_controls)
+        self.rows["discord_app_id"].set_visible(self.state.discord_app_id_controls)
         inherited = self.state.inherited_folders
         self.folders_note.set_label("Left empty, the game gets the defaults' folders:\n" + inherited
                                     if inherited else "")

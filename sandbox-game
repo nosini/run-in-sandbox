@@ -138,6 +138,14 @@
 #   --mac-vendor  with --net: the game's network card gets the manufacturer
 #               prefix of this machine's own card, the rest made up, rather
 #               than an address that is plainly made up. Kept per sandbox.
+#   --discord MODE  Discord Rich Presence: off (the default), nothing runs;
+#               detect, a helper beside the game tells the desktop's
+#               Discord client the game is playing; full, detect plus a
+#               discord-ipc-0 socket in the sandbox for a native game's
+#               own Rich Presence, filtered by that helper.
+#   --discord-app-id ID  the Discord application ID to report, 17 to 20
+#               digits; only with --discord detect or full, and empty
+#               (the default) means detecting the game instead.
 #   --hosts     a private /etc/hosts: the host's, with the --add-host entries
 #               in front of it, made afresh on every launch. The game's own
 #               name lookups only; the desktop's are not affected.
@@ -1504,6 +1512,12 @@ Other
   --mangohud            the MangoHud overlay (also: MANGOHUD=1)
   --hdr                 HDR for games that offer it (DXVK_HDR=1; gamescope's
                         --hdr-enabled); also turn it on in the desktop and game
+  --discord MODE        Discord Rich Presence: off (default), detect (the
+                        desktop client is told the game is playing) or full
+                        (detect, plus a discord-ipc-0 socket in the sandbox
+                        for the game's own Rich Presence)
+  --discord-app-id ID   with detect or full: the application ID to report,
+                        17 to 20 digits; without it the game is detected
 
 Managing sandboxes
   --list                every sandbox: size, time played, last played, running
@@ -1567,6 +1581,7 @@ WAYLAND_X11=0; X11_EXE=""; HDR=0; X11_BACKEND=gamescope; X11_BACKEND_SET=0; GS_S
 DOTNET_SPEC=""; WITH_PROTON_SPEC=""; LAN_ALLOW=(); LAN_ALL=0; HOSTS=0; HOSTS_RW=0; HOSTS_ADD=()
 RO_FOLDERS=()
 REQUIRE_CLI=""
+DISCORD="off"; DISCORD_APP_ID=""; DISCORD_APP_ID_SET=0
 [ "${MANGOHUD:-0}" = 1 ] && MHUD=1        # an inherited MANGOHUD=1 opts in too
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1663,6 +1678,14 @@ while [ "$#" -gt 0 ]; do
                      if [ -z "$2" ]; then echo "--require needs a list" >&2; exit 1; fi
                      REQUIRE_CLI+="$2 "; shift 2 ;;
         --require=*) REQUIRE_CLI+="${1#--require=} "; shift ;;
+        --discord)   need_args "$#" 2 "--discord needs off, detect or full"
+                     need_value "$2" "--discord needs off, detect or full"
+                     DISCORD="$2"; shift 2 ;;
+        --discord=*) DISCORD="${1#--discord=}"; shift ;;
+        --discord-app-id) need_args "$#" 2 "--discord-app-id needs a Discord application ID (17 to 20 digits)"
+                     need_value "$2" "--discord-app-id needs a Discord application ID (17 to 20 digits)"
+                     DISCORD_APP_ID="$2"; DISCORD_APP_ID_SET=1; shift 2 ;;
+        --discord-app-id=*) DISCORD_APP_ID="${1#--discord-app-id=}"; DISCORD_APP_ID_SET=1; shift ;;
         --env)       need_args "$#" 2 "--env wants KEY=VALUE"
                      _e="$2"; shift 2; add_env ;;
         --env=*)     _e="${1#--env=}"; shift; add_env ;;
@@ -1711,6 +1734,18 @@ case "$X11_BACKEND" in gamescope|satellite) ;; *)
     echo "--allow-lan and --lan widen --net: they need it" >&2; exit 1; }
 [ "$NET" = 1 ] || [ "$MAC_VENDOR" = 0 ] || {
     echo "--mac-vendor is about the network card --net gives: it needs --net" >&2; exit 1; }
+case "$DISCORD" in
+    off|detect|full) ;;
+    *) echo "--discord must be off, detect or full" >&2; exit 1 ;;
+esac
+if [ "$DISCORD_APP_ID_SET" = 1 ]; then
+    [[ "$DISCORD_APP_ID" =~ ^[0-9]{17,20}$ ]] || {
+        echo "--discord-app-id must be a Discord application ID: 17 to 20 digits" >&2; exit 1; }
+    case "$DISCORD" in
+        detect|full) ;;
+        *) echo "--discord-app-id names the game --discord reports: it needs --discord detect or full" >&2; exit 1 ;;
+    esac
+fi
 
 # NW.js runs beside the game, under "Sandbox game"; this checks a version here
 # too, so a saved choice fails at the launch rather than in the wrapper.
@@ -2387,7 +2422,7 @@ CHDIR=/game
 # Everything cleanup() may have to undo is named here, before the first thing
 # that can create it: the EXIT trap is already active when the runtime sockets,
 # the security context and the fuse overlays are made.
-OVERLAY_ARGS=(); CLEANUP=(); PROTON_LAYER=""; PASTA_PID=""; PASTA_BIN=""
+OVERLAY_ARGS=(); CLEANUP=(); PROTON_LAYER=""; PASTA_PID=""; PASTA_BIN=""; DISCORD_PID=""
 PLAY_START=""; FIFOS=""; BW=""; CHILD=""; NET_FAILED=""
 WL_CONTEXT_HELPER=""; WL_CONTEXT_FD=""
 HOSTS_TMP=""; CLEANED=0
@@ -2406,6 +2441,21 @@ end_security_context() {
     exec {fd}>&-
     wait "$WL_CONTEXT_HELPER" 2>/dev/null || true
     WL_CONTEXT_HELPER=""; WL_CONTEXT_FD=""
+}
+# The Discord helper ends when the game does, asked first and then forced:
+# it clears its activities and takes its socket away on SIGTERM, and a
+# helper that will not go must not outlive the launch either. Its number
+# is cleared first, so a cleanup that runs twice asks only once.
+end_discord_helper() {
+    [ -n "$DISCORD_PID" ] || return 0
+    local pid="$DISCORD_PID" n=0
+    DISCORD_PID=""
+    kill -TERM "$pid" 2>/dev/null || true
+    while [ "$n" -lt 40 ] && kill -0 "$pid" 2>/dev/null; do
+        sleep 0.05; n=$((n + 1))
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
 }
 # Overlayfs creates workdir/work itself, at mode 0000, and leaves it behind
 # when the mount goes away. That is deliberate while mounted -- it holds
@@ -2460,6 +2510,9 @@ cleanup() {
     CLEANUP=()
     unwork
     rm_proton_layer
+    # After bwrap, and before the folder of runtime sockets goes: the
+    # helper takes its own socket out of it as it ends.
+    end_discord_helper
     remove_runtime_sockets
     end_security_context
     if [ -n "$FIFOS" ]; then rm -rf -- "$FIFOS"; FIFOS=""; fi
@@ -3937,6 +3990,115 @@ else
         --setenv PULSE_SERVER "unix:$RT/pulse/native" )
 fi
 
+# ---- Discord ------------------------------------------------------------------
+# The desktop's Discord client cannot see this sandbox's processes, so a
+# helper running beside the launcher reports the game for it instead. In
+# detect mode it only watches: sandbox-attach --list, asked from outside,
+# names this sandbox's processes, and the helper matches them (or an
+# application ID from the preferences) and sets the activity through the
+# client's own socket. Full mode adds a discord-ipc-0 socket of its own,
+# bound read-only where a client on the host looks for one --
+# $RT/discord-ipc-0, $RT being the sandbox's XDG_RUNTIME_DIR -- for a
+# native game using the Discord Game SDK or discord-rpc to set its own.
+# The helper filters that socket: only the handshake and SET_ACTIVITY
+# pass, and games are treated as hostile. Windows programs under Proton
+# use a named pipe rather than this socket; binding it anyway costs
+# nothing, and a bridge inside the prefix could use it later.
+#
+# The socket is made by the helper before bwrap binds it, in the
+# per-launch folder runtime_socket() makes for the sockets this launch
+# binds, so it is started here, while bwrap's arguments are still being
+# built, and waited for on a pipe of its own: the helper writes "ready"
+# to the descriptor it is given once it is listening. Five seconds of
+# silence -- a helper that died, or never made the socket -- ends it
+# here and leaves the game with no socket; a detect helper is started
+# just before the game instead (see PLAY_START below). Keeping the full
+# helper running would be simpler, but a helper that could not make its
+# socket may simply be dead, where detect needs no socket and can try
+# again. Under a uid of its own the socket is opened to the sandbox's
+# group with setfacl below, as the Wayland and Pulse sockets are.
+#
+# Under SANDBOX_SEPARATE_UID=systemd that staging is sandbox-uid's to
+# give a socket a folder of its own in the managed namespace, and
+# changing the systemd backend for a per-launch socket is not done here:
+# full falls back to detect, which already works from outside under
+# every backend. Nothing here may stop the game: a missing or failing
+# helper is one warning, and the launch carries on without it.
+DISCORD_ARGS=(); DISCORD_LISTEN=""; DISCORD_HELPER=""; DISCORD_ATTACH=""; DISCORD_UNAVAILABLE=0
+DISCORD_READY_FD=""; DISCORD_READY_FIFO=""
+start_discord_helper() {              # $1 = detect | full
+    local mode="$1"
+    local -a helper_args=( --name "$NAME" --mode "$mode" )
+    [ "$DISCORD_UNAVAILABLE" = 0 ] || return 1
+    if [ -z "$DISCORD_HELPER" ]; then
+        DISCORD_HELPER="$(helper sandbox-discord-bridge)"
+        DISCORD_ATTACH="$(helper sandbox-attach)"
+        if [ -z "$DISCORD_HELPER" ] || [ -z "$DISCORD_ATTACH" ]; then
+            DISCORD_HELPER=""; DISCORD_ATTACH=""
+            DISCORD_UNAVAILABLE=1
+            echo "sandbox-game: warning: sandbox-discord-bridge not found (run install.sh); $NAME runs without Discord detection" >&2
+            return 1
+        fi
+    fi
+    [ -z "$DISCORD_APP_ID" ] || helper_args+=( --app-id "$DISCORD_APP_ID" )
+    if [ "$mode" = full ]; then
+        helper_args+=( --listen "$DISCORD_LISTEN" --ready-fd "$DISCORD_READY_FD" )
+    fi
+    helper_args+=( --attach-cmd "$DISCORD_ATTACH" )
+    # Its stdin is /dev/null and its messages go to the game's log, on
+    # stderr. None of the launcher's own descriptors go with it: the
+    # hosts files, name server, hostname, boot id and seccomp filter
+    # bwrap reads, the X authority, and above all the sandbox lock on
+    # 18, which a helper holding it would keep the sandbox locked with
+    # long after this launcher ended.
+    python3 -I "$DISCORD_HELPER" "${helper_args[@]}" </dev/null 1>&2 \
+        4<&- 5<&- 6<&- 7<&- 8<&- 9<&- 14<&- 18>&- 19<&- 20<&- 21<&- &
+    DISCORD_PID=$!
+}
+if [ "$DISCORD" = full ] && [ "$SEPARATE_UID" = systemd ]; then
+    echo "sandbox-game: warning: --discord full is detection only under SANDBOX_SEPARATE_UID=systemd: its socket is not staged there" >&2
+    DISCORD=detect
+fi
+if [ "$DISCORD" = full ]; then
+    if [ -z "$RUNTIME_SOCKETS" ]; then
+        RUNTIME_SOCKETS="$RT/sandbox-game-sockets/$NAME.$$"
+        rm -rf -- "$RUNTIME_SOCKETS"
+        if ! { mkdir -p -- "$RT/sandbox-game-sockets" && mkdir -- "$RUNTIME_SOCKETS" \
+               && chmod 0700 -- "$RUNTIME_SOCKETS"; }; then
+            echo "sandbox-game: warning: cannot make a folder for $RT/discord-ipc-0 under $RT; detecting the game without a socket for it" >&2
+            rm -rf -- "$RUNTIME_SOCKETS"; RUNTIME_SOCKETS=""
+        fi
+    fi
+    if [ -n "$RUNTIME_SOCKETS" ]; then
+        DISCORD_LISTEN="$RUNTIME_SOCKETS/discord-ipc-0"
+        DISCORD_READY_FIFO="$RUNTIME_SOCKETS/.discord-ready"
+        ready_line=""
+        if mkfifo -- "$DISCORD_READY_FIFO" 2>/dev/null; then
+            # Opened read-write, so it neither blocks here waiting for
+            # the helper nor ends the read when the helper closes its
+            # copy after writing: only the line, or the five seconds.
+            exec {DISCORD_READY_FD}<> "$DISCORD_READY_FIFO"
+            start_discord_helper full || true
+            if [ -n "$DISCORD_PID" ]; then
+                IFS= read -r -t 5 ready_line <&"$DISCORD_READY_FD" || ready_line=""
+            fi
+            exec {DISCORD_READY_FD}>&-
+            DISCORD_READY_FD=""
+            rm -f -- "$DISCORD_READY_FIFO"
+        fi
+        if [ "$ready_line" = ready ] && [ -S "$DISCORD_LISTEN" ]; then
+            # Bound exactly like the playback-only Pulse socket above,
+            # so the Landlock rules derived from bwrap's arguments
+            # below treat it the same way.
+            DISCORD_ARGS=( --ro-bind "$DISCORD_LISTEN" "$RT/discord-ipc-0" )
+        else
+            [ "$DISCORD_UNAVAILABLE" = 1 ] || echo "sandbox-game: warning: the Discord helper did not make its socket in time; $NAME gets none for its own Rich Presence (detection only)" >&2
+            end_discord_helper
+            DISCORD_LISTEN=""
+        fi
+    fi
+fi
+
 # ---- desktop settings ------------------------------------------------------
 # GTK takes a title bar's buttons from GNOME's button-layout setting, which it
 # reads through the settings portal or dconf -- neither is in here -- so every
@@ -4510,7 +4672,7 @@ if [ "$SEPARATE_UID" = 1 ]; then
     command -v setfacl >/dev/null || { echo "SANDBOX_SEPARATE_UID needs setfacl (the acl package)" >&2; exit 1; }
     IDS="$("$UIDHELPER" ids "$CAP")" || exit 1
     SB_CLIENTS="${IDS#* }"
-    for s in "${WL_HOST:-}" "$SANDBOX_PULSE"; do
+    for s in "${WL_HOST:-}" "$SANDBOX_PULSE" "${DISCORD_LISTEN:-}"; do
         [ -S "$s" ] || continue
         setfacl -m "g:$SB_CLIENTS:rw" "$s" || { echo "could not let the sandbox connect to $s" >&2; exit 1; }
     done
@@ -4644,6 +4806,7 @@ BWRAP=( "${SCOPE[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwra
     "${DISPLAY_ARGS[@]}"
     "${SATELLITE_ARGS[@]}"
     "${AUDIO_ARGS[@]}"
+    "${DISCORD_ARGS[@]}"
     "${TOOLS_ARGS[@]}"
     --bind "$CAP/home" "$HOME"
     --setenv HOME "$HOME"
@@ -4791,6 +4954,13 @@ if [ "$OUTER_DISPLAY" = 1 ]; then
         INNER_DISPLAY_RULES=( --unix-connect "$HOST_WL" )
         INNER_DISPLAY_ENV=( env WAYLAND_DISPLAY="$HOST_WL" )
     fi
+    # The game's own Discord socket is read-only here, like the
+    # desktop's Wayland socket above: --unix-connect-where-writable
+    # would leave it out of the inner domain's reach, so it is named
+    # the same way, and nothing else in the runtime folder with it.
+    if [ "${#DISCORD_ARGS[@]}" -gt 0 ]; then
+        INNER_DISPLAY_RULES+=( --unix-connect "$RT/discord-ipc-0" )
+    fi
     set -- /run/sandbox-landlock "${LL_ARGS[@]}" --rw /run/sandbox-attach "${GS_START[@]}" \
         "${INNER_DISPLAY_ENV[@]}" /run/sandbox-landlock "${LL_ARGS[@]}" "${INNER_DISPLAY_RULES[@]}" \
         --unix-connect-where-writable --no-abstract-scope \
@@ -4809,6 +4979,13 @@ fi
 if [ -n "${SANDBOX_WARNING_BOUNDARY:-}" ]; then
     boundary_size="$(stat -L -c %s /proc/self/fd/3 3>&2 2>/dev/null)" || boundary_size=0
     printf '%s\n' "${boundary_size:-0}" > "$SANDBOX_WARNING_BOUNDARY" 2>/dev/null || true
+fi
+# Detection needs no socket made before bwrap, so in detect mode -- and
+# in full mode, when its helper above could not make one and was ended
+# there -- the helper starts only now, with the game about to. A helper
+# in full mode that made its socket is already running, and is left be.
+if [ "$DISCORD" != off ] && [ -z "$DISCORD_PID" ]; then
+    start_discord_helper detect || true
 fi
 PLAY_START="$(date +%s)"
 # Both ways of starting the sandbox background it and wait, so a trapped

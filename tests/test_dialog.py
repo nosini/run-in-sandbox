@@ -314,17 +314,18 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertEqual(state.inherited("display"), "wayland")
         self.assertEqual(state.inherited("proton"), "GE-Test")
         saved = state.result()
-        self.assertEqual(saved["inherit"], "display,proton")
-        self.assertTrue({"wayland", "wayland_x11", "gamescope", "host_x11", "proton"}.isdisjoint(saved))
+        self.assertEqual(saved["inherit"], "display,proton,discord")
+        self.assertTrue({"wayland", "wayland_x11", "gamescope", "host_x11", "proton", "discord"}.isdisjoint(saved))
         # An explicit choice is saved, even one equal to the defaults.
         state.choose("proton", "GE-Test")
         self.assertEqual(state.result()["proton"], "GE-Test")
-        self.assertEqual(state.result()["inherit"], "display")
+        self.assertEqual(state.result()["inherit"], "display,discord")
         state.choose("display", "x11")
         # Shown now, the resolution is Default too, and still sent for fullscreen.
-        self.assertEqual(state.result()["inherit"], "resolution")
+        self.assertEqual(state.result()["inherit"], "resolution,discord")
         self.assertEqual(state.result()["gamescope_resolution"], "1280x720")
         state.choose("resolution", "1920x1080")
+        state.choose("discord", "off")
         self.assertNotIn("inherit", state.result())
 
     def test_own_values_are_explicit_and_default_follows_the_scope(self):
@@ -342,7 +343,7 @@ class PreferencePolicyTests(unittest.TestCase):
         state.set_scope("all")
         self.assertEqual(state.choice("casefold"), "0")
         self.assertIsNone(state.choice("display"))
-        self.assertEqual(state.result()["inherit"], "display,nwjs,save_slots,text_hook")
+        self.assertEqual(state.result()["inherit"], "display,nwjs,save_slots,text_hook,discord")
         self.assertEqual(state.result()["casefold"], "0")
 
     def test_each_scope_keeps_its_inherited_dropdown_choices(self):
@@ -429,6 +430,119 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertTrue(defaults.mkxp_controls)
         self.assertEqual(defaults.inherited("kawariki"), "1")
 
+    def test_discord_modes_are_saved_for_every_engine(self):
+        own = {"discord": "detect", "discord_app_id": "12345678901234567"}
+        for engine in ("native", "proton", "nwjs", "mkxp", "pgmmv", ""):
+            with self.subTest(engine=engine):
+                state = Preferences({"engine": engine, "values": dict(own),
+                                     "security": {"game": own, "all": {}}})
+                self.assertEqual(state.choice("discord"), "detect")
+                self.assertTrue(state.discord_app_id_controls)
+                result = state.result()
+                self.assertEqual((result["discord"], result["discord_app_id"]),
+                                 ("detect", "12345678901234567"))
+                state.choose("discord", "full")
+                state.values["discord_app_id"] = " 12345678901234567890 "
+                result = state.result()
+                self.assertEqual((result["discord"], result["discord_app_id"]),
+                                 ("full", "12345678901234567890"))
+                self.assertIsNone(state.error())
+                # Off hides the entry and omits it: the file keeps its value.
+                state.choose("discord", "off")
+                self.assertFalse(state.discord_app_id_controls)
+                result = state.result()
+                self.assertEqual(result["discord"], "off")
+                self.assertNotIn("discord_app_id", result)
+                state.values["discord_app_id"] = "not-digits"
+                self.assertIsNone(state.error())  # hidden, not checked
+
+    def test_discord_app_id_accepts_only_empty_or_17_to_20_digits(self):
+        for valid in ("", " ", "12345678901234567", "12345678901234567890", " 123456789012345678 "):
+            with self.subTest(valid=valid):
+                self.assertIsNone(MODULE["discord_app_id_error"](valid))
+        for invalid in ("1234567890123456", "123456789012345678901", "abcdefghijklmnopq",
+                        "12345678901234567x", "123 45678901234567"):
+            with self.subTest(invalid=invalid):
+                self.assertIn("Discord application ID", MODULE["discord_app_id_error"](invalid))
+        state = Preferences({"engine": "native", "values": {"discord": "detect",
+                                                            "discord_app_id": "123"}})
+        self.assertIn("Discord application ID", state.error())
+        state.values["discord_app_id"] = "123456789012345678"
+        self.assertIsNone(state.error())
+        state.scope = "clear"
+        state.values["discord_app_id"] = "123"
+        self.assertIsNone(state.error())
+
+    def test_discord_choice_inherits_from_defaults_and_resets_cleanly(self):
+        defaults = {"discord": "detect", "discord_app_id": "12345678901234567"}
+        state = Preferences({"engine": "native", "values": dict(defaults),
+                             "security": {"game": {}, "all": defaults}})
+        self.assertIsNone(state.choice("discord"))
+        self.assertEqual(state.inherited("discord"), "detect")
+        self.assertTrue(state.discord_app_id_controls)  # inherits a mode that is on
+        result = state.result()
+        self.assertNotIn("discord", result)
+        self.assertIn("discord", result["inherit"].split(","))
+        self.assertEqual(result["discord_app_id"], "12345678901234567")
+        # An explicit choice is saved, even one equal to the defaults; Off omits the ID.
+        state.choose("discord", "off")
+        result = state.result()
+        self.assertEqual(result["discord"], "off")
+        self.assertNotIn("discord_app_id", result)
+        self.assertNotIn("discord", result.get("inherit", "").split(","))
+        # Back to Default: the key leaves the file again when saved.
+        state.choose("discord", "detect")
+        state.mark_saved(state.result())
+        self.assertEqual(state.files["game"]["discord"], "detect")
+        state.choose("discord", None)
+        state.mark_saved(state.result())
+        self.assertNotIn("discord", state.files["game"])
+        # A defaults file saved elsewhere is followed while still on Default.
+        state.refresh_defaults({"discord": "full", "discord_app_id": "123456789012345678"})
+        self.assertEqual(state.current("discord"), "full")
+        self.assertIsNone(state.choice("discord"))
+        state.set_scope("clear")
+        state.mark_saved({"scope": "clear"})
+        state.set_scope("game")
+        self.assertEqual(state.current("discord"), "full")
+        self.assertIsNone(state.choice("discord"))
+
+    def test_each_scope_keeps_its_discord_settings(self):
+        game = {"discord": "detect", "discord_app_id": "11111111111111111"}
+        defaults = {"discord": "full", "discord_app_id": "22222222222222222"}
+        state = Preferences({"engine": "proton", "values": {**defaults, **game},
+                             "security": {"game": game, "all": defaults}})
+        self.assertEqual(state.choice("discord"), "detect")
+        result = state.result()
+        self.assertEqual((result["discord"], result["discord_app_id"]),
+                         ("detect", "11111111111111111"))
+        state.set_scope("all")
+        self.assertEqual(state.choice("discord"), "full")
+        result = state.result()
+        self.assertEqual((result["discord"], result["discord_app_id"]),
+                         ("full", "22222222222222222"))
+        state.values["discord_app_id"] = "33333333333333333"
+        state.set_scope("game")
+        result = state.result()
+        self.assertEqual((result["discord"], result["discord_app_id"]),
+                         ("detect", "11111111111111111"))
+        state.set_scope("all")
+        self.assertEqual(state.result()["discord_app_id"], "33333333333333333")
+        # The defaults editor shows Default for the built-in Off.
+        editor = Preferences({"defaults": True, "values": {}})
+        self.assertTrue(editor.offers_default("discord"))
+        self.assertEqual(editor.inherited("discord"), "off")
+        self.assertIsNone(editor.choice("discord"))
+        self.assertNotIn("discord", editor.result())
+
+    def test_invalid_saved_discord_mode_is_off(self):
+        state = Preferences({"engine": "native", "values": {"discord": "banana"},
+                             "security": {"game": {"discord": "banana"}, "all": {}}})
+        self.assertEqual(state.current("discord"), "off")
+        self.assertEqual(state.choice("discord"), "off")
+        self.assertEqual(state.result()["discord"], "off")
+        self.assertFalse(state.discord_app_id_controls)
+
     def test_inherited_display_follows_the_runtime(self):
         defaults = {"wayland": "1", "wayland_x11": "1"}
         state = Preferences({"engine": "native", "can_proton": True, "values": dict(defaults),
@@ -446,7 +560,7 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertFalse(state.offers_default("with_proton"))
         self.assertFalse(state.offers_default("resolution"))
         self.assertEqual(state.inherited("display"), "x11")
-        self.assertEqual(state.result()["inherit"], "display,proton,nwjs,casefold,webgl,save_slots,text_hook,kawariki")
+        self.assertEqual(state.result()["inherit"], "display,proton,nwjs,casefold,webgl,save_slots,text_hook,kawariki,discord")
         # Merged values without each file's own (legacy callers): no Default.
         self.assertNotIn("inherit", Preferences({"engine": "native", "values": {}}).result())
 
@@ -1070,6 +1184,58 @@ class GtkDialogTests(unittest.TestCase):
         saved = self.responses[0][1]
         self.assertEqual((saved["private_hosts"], saved["hosts"], saved["hosts_writable"]),
                          ("1", "10.0.50.105 a.example, 255.255.221.21 sentry.io", "1"))
+
+    def test_discord_activity_shows_app_id_only_when_on_and_bad_ids_block_saving(self):
+        dialog = self.create("preferences", {"engine": "native", "values": {},
+                                              "security": {"game": {}, "all": {}}})
+        self.assertIsNone(dialog.selected("discord"))
+        self.assertEqual(dialog.choices["discord"][0], (None, "Default — Off"))
+        self.assertFalse(dialog.rows["discord_app_id"].get_visible())
+        keys = [value for value, _ in dialog.choices["discord"]]
+        dialog.widgets["discord"].set_selected(keys.index("detect"))
+        self.assertTrue(dialog.rows["discord_app_id"].get_visible())
+        dialog.widgets["discord_app_id"].set_text("123")
+        dialog.save_preferences()
+        self.assertEqual(self.responses, [])
+        self.assertIn("Discord application ID", dialog.error_note.get_label())
+        dialog.widgets["discord_app_id"].set_text(" 12345678901234567 ")
+        dialog.save_preferences()
+        saved = self.responses[0][1]
+        self.assertEqual((saved["discord"], saved["discord_app_id"]),
+                         ("detect", "12345678901234567"))
+        keys = [value for value, _ in dialog.choices["discord"]]
+        dialog.widgets["discord"].set_selected(keys.index("off"))
+        self.assertFalse(dialog.rows["discord_app_id"].get_visible())
+        dialog.save_preferences()
+        saved = self.responses[1][1]
+        self.assertEqual(saved["discord"], "off")
+        self.assertNotIn("discord_app_id", saved)
+
+    def test_discord_choice_inherits_and_keeps_each_scope(self):
+        game = {"discord": "detect", "discord_app_id": "11111111111111111"}
+        defaults = {"discord": "full", "discord_app_id": "22222222222222222"}
+        dialog = self.create("preferences", {"engine": "native", "values": {**defaults, **game},
+                                              "security": {"game": game, "all": defaults}})
+        self.assertEqual(dialog.selected("discord"), "detect")
+        self.assertEqual(dialog.choices["discord"][0],
+                         (None, "Default — Detect the game and let it set its own presence"))
+        self.assertTrue(dialog.rows["discord_app_id"].get_visible())
+        self.assertEqual(dialog.widgets["discord_app_id"].get_text(), "11111111111111111")
+        dialog.widgets["scope"].set_selected(1)
+        self.assertEqual(dialog.selected("discord"), "full")
+        self.assertEqual(dialog.widgets["discord_app_id"].get_text(), "22222222222222222")
+        dialog.widgets["scope"].set_selected(0)
+        self.assertEqual(dialog.selected("discord"), "detect")
+        self.assertEqual(dialog.widgets["discord_app_id"].get_text(), "11111111111111111")
+        # A game with no mode of its own starts on the defaults' mode.
+        dialog = self.create("preferences", {"engine": "native", "values": dict(defaults),
+                                              "security": {"game": {}, "all": defaults}})
+        self.assertIsNone(dialog.selected("discord"))
+        self.assertTrue(dialog.rows["discord_app_id"].get_visible())
+        dialog.save_preferences()
+        saved = self.responses[0][1]
+        self.assertNotIn("discord", saved)
+        self.assertIn("discord", saved["inherit"].split(","))
 
     def test_cancel_after_editing_returns_no_preferences(self):
         dialog = self.create("preferences", {"engine": "pgmmv", "can_proton": True})

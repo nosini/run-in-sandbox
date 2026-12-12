@@ -1112,6 +1112,7 @@ fullscreen or one that will not quit, without a terminal.
 ```sh
 sandbox-game [--wayland] [--name NAME] [--mangohud] [--gamescope[=ARGS]]
              [--host-x11|--headless] [--env K=V] [--ro SRC DST] [--ro-folder DIR]
+             [--discord MODE] [--discord-app-id ID]
              [--dotnet[=DIR]] [--with-proton[=VER]] [--net [--allow-lan LIST|--lan]]
              [--hosts] [--add-host "ADDR NAME..."] [--hosts-writable]
              [--nwjs-version=VER]
@@ -1174,6 +1175,8 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--env K=V` | set a variable inside the sandbox; repeatable, applied last so it wins |
 | `--ro SRC DST` | bind something else in read-only |
 | `--ro-folder DIR` | let the game read `DIR`, read-only, at the same path; repeatable; see [Folders a game can read](#folders-a-game-can-read) |
+| `--discord MODE` | show the game in Discord while it runs: `off`, `detect` or `full`; see [Discord activity](#discord-activity) |
+| `--discord-app-id ID` | with `--discord detect` or `--discord full`: a Discord application ID of 17 to 20 digits, for a game Discord does not know; see [Discord activity](#discord-activity) |
 | `--print-name` | print the sandbox name for a directory and exit |
 | `--list-proton` | list the Proton installs found, newest first |
 | `--list-nwjs` | list the NW.js builds found, newest first |
@@ -1295,6 +1298,53 @@ hold none.
 Under [a uid of its own](#a-uid-of-its-own) a folder also has to be readable
 by others, as a game library usually is. Under its systemd backend a drive
 mounted inside a listed folder shows up empty; list the drive's folder as well.
+
+### Discord activity
+
+Discord activity is off by default for each game. It is set in the preferences
+window under **Discord**, with **Discord activity** and, when needed,
+**Discord application ID**; by hand with `discord=` and `discord_app_id=` in
+the preferences file; or for one launch from the shell with `--discord` and
+`--discord-app-id`. When it is on, friends on Discord see which game is
+played.
+
+With `detect`, a helper belonging to the launcher runs outside the sandbox,
+watches the processes of that game, and matches them against the list of
+detectable games that Discord and Vesktop use. A match is shown as
+"Playing <game>" for as long as the game runs. Mostly Windows games are in
+that list. For a game that is not in it, an application ID from Discord's
+developer portal can be given; without one, nothing is shown. The list is
+downloaded from discord.com at most once a day, and when Vesktop is
+installed, the helper can use the copy Vesktop already has instead.
+
+With `full`, a Discord socket is also present inside the sandbox, for native
+games that set their own Rich Presence. Only setting the activity passes
+through it: sign-in requests and every other Discord command are refused, so
+a game cannot ask for access to the account. Windows games under Proton talk
+to Discord through a Windows pipe instead, and need a bridge program inside
+the Windows prefix for this mode, such as rpc-bridge. Without such a program,
+a Windows game still gets the `detect` activity.
+
+This works with Vesktop installed from Flathub, with no `flatpak override`
+and no symlink: the helper finds Vesktop's socket in the Flatpak's runtime
+folder. Vesktop's own **Rich Presence** setting has to be on. It also works
+with Discord itself, native or Flatpak. The game needs no network access for
+any of this: the helper and the Discord client talk on the desktop side.
+
+Besides the path a game's process names, the helper looks at what it has
+loaded: a Windows game whose anti-cheat hides its name and command line is
+still recognised by its own `.exe`, or for Unity games by the `NAME_Data`
+folder beside it. The helper writes a line to the game's log when it finds the
+sandbox, detects a game, and connects to Discord, and says why when Discord
+refuses it. With the game running, this shows what it sees -- the sandbox's
+processes, which of them match, and what each Discord socket answers --
+without setting anything:
+
+```sh
+python3 -I ~/.local/lib/sandbox-game/sandbox-discord-bridge --diagnose --name <name>
+```
+
+`sandbox-attach --list` gives the name.
 
 ## Attaching to a running game
 
@@ -2320,6 +2370,8 @@ private_hosts=0|1
 ro_folders=/mnt/Games/Library:/home/user/Downloads/Games
 hosts=10.0.50.105 lobby.example.com login.example.com, 255.255.221.21 telemetry.example.com
 hosts_writable=0|1
+discord=off|detect|full
+discord_app_id=|<17 to 20 digits>
 require=landlock,scoped,private-display,limits,audio,seccomp
 separate_uid=0|1|systemd
 seccomp_policy=denylist|allowlist
@@ -2380,6 +2432,10 @@ whose name ends with a space, cannot be listed. A game without a list of its
 own gets the defaults' list, and the preferences show which folders that is;
 a list of its own replaces it. As with `env`, an empty `ro_folders=` written by
 hand in a game's file gives it none.
+`discord` is `off`, `detect` or `full`, and a missing key means `off`; see
+[Discord activity](#discord-activity). `discord_app_id` is 17 to 20 digits or
+empty, and only matters with `detect` or `full`: empty means the game is
+matched against the list of detectable games instead.
 `require` lists the [required protections](#required-protections), separated by
 commas; `all` means every one, and an empty value none.
 `separate_uid`, `seccomp_policy` and `seccomp` override `SANDBOX_SEPARATE_UID`,

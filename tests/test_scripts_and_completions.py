@@ -1249,7 +1249,7 @@ class CompletionTests(ScriptTestCase):
                           "--nwjs-version", "--pgmmv", "--renpy", "--godot", "--kiri", "--dotnet", "--with-proton",
                           "--net", "--allow-lan", "--lan", "--mac-vendor", "--hosts",
                           "--add-host", "--hosts-writable", "--ro", "--ro-folder", "--require",
-                          "--name", "--env", "--mangohud", "--hdr", "--list", "--stop",
+                          "--name", "--env", "--mangohud", "--hdr", "--discord", "--discord-app-id", "--list", "--stop",
                           "--stop-all", "--reset-install", "--remove-prefix", "--delete", "--print-name",
                           "--list-proton", "--list-nwjs", "--check", "--help"])
 
@@ -1539,6 +1539,43 @@ class SharedLibTests(ScriptTestCase):
                                     "--bind", str(victim), "/x"), "mine")
         self.assertEqual(self.bound(home, "bwrap", "--setenv", "KEY", "--",
                                     "--bind", str(mine), "/x"), "mine")
+
+    def test_discord_preferences_become_flags(self):
+        # discord=detect|full passes --discord on, with its application ID
+        # when it has one; off, a missing key and a value sandbox-game
+        # would refuse all pass nothing, the ID included.
+        home = self.base / "home"
+        config = home / ".config" / "sandbox-game" / "games"
+        config.mkdir(parents=True)
+        game = self.base / "game"
+        game.mkdir()
+        env = {**os.environ, "HOME": str(home),
+               "XDG_CONFIG_HOME": str(home / ".config"), "PATH": SAFE_PATH}
+
+        def flags(text):
+            (config / "game").write_text(text, encoding="utf-8")
+            result = self.lib(
+                'NAME=game GAMEDIR="$1" APPDIR="" PROTON=0 MKXP=0 PGMMV=0 ALLOW_MANGOHUD=0\n'
+                'pref_flags\nprintf "%s\\0" "${FLAG[@]}"\n', str(game), env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.split("\0")[:-1]
+
+        def value(got, option):
+            return got[got.index(option) + 1] if option in got else None
+
+        app_id = "123456789012345678"
+        got = flags(f"discord=detect\ndiscord_app_id={app_id}\n")
+        self.assertEqual(value(got, "--discord"), "detect")
+        self.assertEqual(value(got, "--discord-app-id"), app_id)
+        got = flags("discord=full\n")
+        self.assertEqual(value(got, "--discord"), "full")
+        self.assertNotIn("--discord-app-id", got)
+        for text in (f"discord=off\ndiscord_app_id={app_id}\n",
+                     f"discord=whenever\ndiscord_app_id={app_id}\n", ""):
+            with self.subTest(text=text):
+                got = flags(text)
+                self.assertNotIn("--discord", got)
+                self.assertNotIn("--discord-app-id", got)
 
     def test_find_call_sites_take_folders_named_like_predicates(self):
         # find's -- ends only its options, never its predicates: a game folder
@@ -1953,6 +1990,41 @@ class SharedLibTests(ScriptTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Cannot lock game", result.stderr)
 
+
+    def test_discord_settings_save_and_return_to_default(self):
+        # The preferences window sends "inherit": "discord" for Default; the
+        # key then leaves the game's file. A malformed choice or ID saves
+        # nothing.
+        home = self.base / "home"
+        games = home / ".config" / "sandbox-game" / "games"
+        games.mkdir(parents=True)
+
+        def save(response):
+            return subprocess.run(
+                ["bash", "-c", '. "$1"; NAME=game; prefs_save "$2"',
+                 "prefs", str(ROOT / "sandbox-game-lib"), json.dumps(response)],
+                env={**os.environ, "HOME": str(home),
+                     "XDG_CONFIG_HOME": str(home / ".config")},
+                capture_output=True, text=True, timeout=30)
+
+        result = save({"scope": "game", "discord": "full",
+                       "discord_app_id": "1493468373311422615"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = (games / "game").read_text()
+        self.assertIn("discord=full\n", text)
+        self.assertIn("discord_app_id=1493468373311422615\n", text)
+
+        result = save({"scope": "game", "discord_app_id": "", "inherit": "discord"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("discord=", (games / "game").read_text())
+
+        for bad in ({"scope": "game", "discord": "sometimes"},
+                    {"scope": "game", "discord": "detect", "discord_app_id": "123"}):
+            before = (games / "game").read_text()
+            result = save(bad)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no settings were saved", result.stderr)
+            self.assertEqual((games / "game").read_text(), before)
 
 class LayerRelocationTests(ScriptTestCase):
     def test_relocate_layers_moves_a_layer_the_game_left_closed(self):

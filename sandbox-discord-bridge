@@ -1,0 +1,2128 @@
+#!/usr/bin/env -S python3 -I
+"""sandbox-discord-bridge --name NAME --mode detect|full [--app-id ID]
+                         [--listen PATH] [--ready-fd N] [--attach-cmd PATH]
+                         [--target PATH]... [--db-cache PATH]
+
+Reports a sandbox's game to the desktop's Discord client over its IPC
+socket, which cannot see into the sandbox itself.
+
+detect: watch the processes of the named sandbox (found through
+sandbox-attach --list, never by trusting names on other command lines),
+match them against Discord's detectable-games list -- or, with --app-id,
+take the sandbox's root process being alive as the game running -- and
+keep a "Playing" activity set for as long as it runs. Full adds a
+filtering discord-ipc socket inside the sandbox (--listen): a game using
+the Discord Game SDK or discord-rpc may set its own presence through it,
+but only SET_ACTIVITY is forwarded (with the helper's pid in place of the
+game's, which the desktop client could not see); every other command is
+refused locally, because games are treated as hostile.
+
+The helper is started per launch by sandbox-game, runs until its parent
+exits or it gets SIGTERM/SIGINT, and never makes the game fail: problems
+are logged to stderr and it keeps retrying, or exits 0.
+"""
+import argparse
+import collections
+import email.utils
+import json
+import os
+import re
+import select
+import selectors
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+OP_HANDSHAKE = 0
+OP_FRAME = 1
+OP_CLOSE = 2
+OP_PING = 3
+OP_PONG = 4
+
+HEADER = struct.Struct("<ii")
+MAX_FRAME_SIZE = 64 * 1024              # refuse any larger frame, from either side
+HEADER_SIZE = HEADER.size
+
+DETECTABLE_URL = "https://discord.com/api/v9/applications/detectable"
+DOWNLOAD_TIMEOUT = 30
+DOWNLOAD_MAX_SIZE = 64 * 1024 * 1024
+CACHE_MAX_AGE = 24 * 3600
+DB_RETRY_INTERVAL = 10 * 60
+
+SCAN_INTERVAL = 5
+CONNECT_TIMEOUT = 3                     # for one non-blocking connect attempt
+HANDSHAKE_TIMEOUT = 10                  # for a sandboxed client's handshake
+# For the Discord client's READY. Vesktop runs Discord's own web code, which
+# lets each connection through a throttle driven by timers in its window, and
+# Chromium holds a hidden window's timers back -- for up to a minute when the
+# window sits in the tray. Waiting is harmless; giving up and reconnecting
+# only queues the attempt again.
+READY_TIMEOUT = 60
+RECONNECT_INITIAL = 5
+RECONNECT_MAX = 60
+
+MAX_CLIENTS = 4                         # full mode: sandboxed IPC clients at once
+RATE_LIMIT = 5                          # forwarded SET_ACTIVITY per client ...
+RATE_WINDOW = 20                        # ... per this many seconds; the rest coalesce
+# What may wait to be read by a sandboxed client. A game that sends pings or
+# refused commands and never reads the answers would otherwise grow this
+# helper's memory without end; past this it is disconnected.
+MAX_CLIENT_BACKLOG = 256 * 1024
+# The parts of an activity a game may set: what Discord shows on the profile.
+# Anything else is dropped, "secrets" above all -- join and spectate tokens
+# that Discord hands to other players' clients, which have no business coming
+# from a sandboxed game -- and whatever Discord adds later stays out until it
+# is listed here.
+ACTIVITY_KEYS = ("type", "name", "state", "state_url", "details", "details_url",
+                 "status_display_type", "timestamps", "assets", "party", "buttons",
+                 "instance")
+
+VANILLA_MINECRAFT = "net.minecraft.client.main.Main"
+
+# Discord's database only contains the main class of vanilla Minecraft;
+# these identify the modded launchers instead.
+MODDED_MINECRAFT = (
+    "--launchTarget fmlclient",
+    "--launchTarget forgeclient",
+    "--launchTarget forge_client",
+    "--launchTarget neoforgeclient",
+    "net.neoforged.fml.startup.Client",
+    "net.fabricmc.loader.impl.launch.knot.KnotClient",
+    "net.fabricmc.loader.launch.knot.KnotClient",
+    "org.quiltmc.loader.impl.launch.knot.KnotClient",
+    "net.minecraft.launchwrapper.Launch",
+    "org.prismlauncher.EntryPoint",
+    "org.polymc.EntryPoint",
+    "org.multimc.EntryPoint",
+    "com.modrinth.theseus.MinecraftLaunch",
+)
+
+WINE_LOADERS = ("wine", "wine64", "wine-preloader", "wine64-preloader")
+# x86 emulators used on arm64: /proc/pid/exe is the emulator, the actual
+# program is in argv.
+EMULATORS = ("box64", "fexinterpreter", "fexloader",
+             "qemu-x86_64", "qemu-x86_64-static")
+
+APP_ID_RE = re.compile(r"[0-9]{17,20}")
+
+
+def log(message):
+    try:
+        print(f"sandbox-discord-bridge: {message}", file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Game detection: a port of GameDetection's matcher and Linux process list.
+
+def normalize_path(path):
+    """Lowercase and turn backslashes into slashes, as GameDetection does."""
+    result = []
+    for char in path:
+        if char == "\\":
+            result.append("/")
+        elif "A" <= char <= "Z":
+            result.append(chr(ord(char) + 32))
+        else:
+            result.append(char)
+    return "".join(result)
+
+
+def base_name(path):
+    slash = path.rfind("/")
+    return path[slash + 1:] if slash >= 0 else path
+
+
+def has_path_suffix(path, suffix):
+    """Whether PATH ends with SUFFIX at a path boundary: 'hl2.exe' and
+    'bin/hl2.exe' match 'hl2.exe', 'xhl2.exe' does not."""
+    if not path.endswith(suffix):
+        return False
+    return len(path) == len(suffix) or path[len(path) - len(suffix) - 1] == "/"
+
+
+def has_argument(args, wanted):
+    """Whole-word search, so '-game hl2' does not match '-game hl2mp'."""
+    start = 0
+    while True:
+        pos = args.find(wanted, start)
+        if pos < 0:
+            return False
+        end = pos + len(wanted)
+        starts_word = pos == 0 or args[pos - 1].isspace()
+        ends_word = end == len(args) or args[end].isspace()
+        if starts_word and ends_word:
+            return True
+        start = pos + 1
+
+
+Game = collections.namedtuple("Game", ["id", "name"])
+Rule = collections.namedtuple("Rule", ["path", "exact_name", "args", "game"])
+
+
+class Process:
+    __slots__ = ("pid", "path", "args", "windows_binary", "steam_app_id")
+
+    def __init__(self, pid, path, args, windows_binary, steam_app_id=""):
+        self.pid = pid
+        self.path = path                # normalized with normalize_path
+        self.args = args
+        self.windows_binary = windows_binary
+        self.steam_app_id = steam_app_id
+
+    def __repr__(self):
+        return (f"Process(pid={self.pid!r}, path={self.path!r}, args={self.args!r}, "
+                f"windows_binary={self.windows_binary!r}, "
+                f"steam_app_id={self.steam_app_id!r})")
+
+
+class Database:
+    """The detectable-games rules, indexed by executable basename.
+
+    Windows entries match Windows binaries (usually under Wine) and linux
+    entries native ones; a process carries which kind it is. Rules attach
+    to the last game added, as in GameDetection.
+    """
+
+    def __init__(self):
+        self.games = []
+        self.windows_rules = {}
+        self.native_rules = {}
+        self.steam_apps = {}
+
+    def add_game(self, game_id, name):
+        self.games.append(Game(game_id, name))
+        return len(self.games) - 1
+
+    def add_rule(self, rules, path, exact_name, args):
+        if not self.games:
+            return
+        rules.setdefault(base_name(path), []).append(
+            Rule(path, exact_name, args or "", len(self.games) - 1))
+
+    def _add_minecraft_rules(self, rules, jvm):
+        for args in MODDED_MINECRAFT:
+            self.add_rule(rules, jvm, True, args)
+        # Unlike the official launcher, third-party ones may use java.exe.
+        if jvm == "javaw.exe":
+            self.add_rule(rules, "java.exe", True, VANILLA_MINECRAFT)
+            for args in MODDED_MINECRAFT:
+                self.add_rule(rules, "java.exe", True, args)
+
+    def add_executable(self, os_name, name, args=""):
+        # The arguments identify the game for these, not the JVM, so macOS
+        # entries work on Linux as well.
+        if os_name == "darwin" and name == ">java" and args:
+            os_name = "linux"
+        if os_name == "win32":
+            rules = self.windows_rules
+        elif os_name == "linux":
+            rules = self.native_rules
+        else:
+            return
+        if not name or not self.games:
+            return
+        exact_name = name.startswith(">")
+        if exact_name:
+            name = name[1:]
+        if not name:
+            return
+        path = normalize_path(name)
+        if exact_name and args == VANILLA_MINECRAFT:
+            self._add_minecraft_rules(rules, path)
+        self.add_rule(rules, path, exact_name, args)
+
+    def add_steam_app(self, app_id):
+        # Some ids in the database have stray trailing whitespace.
+        if not isinstance(app_id, str):
+            return
+        app_id = app_id.rstrip(" \t")
+        if app_id and self.games:
+            self.steam_apps[app_id] = len(self.games) - 1
+
+    def is_steam_app(self, app_id):
+        return app_id in self.steam_apps
+
+    def is_candidate(self, path, windows_binary):
+        rules = self.windows_rules if windows_binary else self.native_rules
+        return base_name(path) in rules
+
+    def match(self, process):
+        if process.steam_app_id:
+            index = self.steam_apps.get(process.steam_app_id)
+            return self.games[index] if index is not None else None
+        rules = self.windows_rules if process.windows_binary else self.native_rules
+        candidates = rules.get(base_name(process.path))
+        if not candidates:
+            return None
+        # Several games can share an executable name, like hl2.exe. Prefer
+        # the most specific rule: a longer path, and any rule naming
+        # arguments at all beats one that does not.
+        best = None
+        best_score = 0
+        for rule in candidates:
+            if not rule.exact_name and not has_path_suffix(process.path, rule.path):
+                continue
+            if rule.args and not has_argument(process.args, rule.args):
+                continue
+            score = len(rule.path) + (0x10000 if rule.args else 0)
+            if score > best_score:
+                best = rule
+                best_score = score
+        return self.games[best.game] if best is not None else None
+
+
+def build_database(entries):
+    """A Database from parsed detectable JSON, skipping bad entries.
+    The parsed JSON is dropped once the index is built."""
+    database = Database()
+    if not isinstance(entries, list):
+        return database
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        game_id, name = entry.get("id"), entry.get("name")
+        if not isinstance(game_id, str) or not isinstance(name, str) \
+                or not game_id or not name:
+            continue
+        database.add_game(game_id, name)
+        executables = entry.get("executables")
+        if isinstance(executables, list):
+            for executable in executables:
+                if not isinstance(executable, dict):
+                    continue
+                os_name = executable.get("os")
+                exe_name = executable.get("name")
+                args = executable.get("arguments", "")
+                if not isinstance(os_name, str) or not isinstance(exe_name, str):
+                    continue
+                if not isinstance(args, str):
+                    args = ""
+                database.add_executable(os_name, exe_name, args)
+        skus = entry.get("third_party_skus")
+        if isinstance(skus, list):
+            for sku in skus:
+                if not isinstance(sku, dict) or sku.get("distributor") != "steam":
+                    continue
+                steam_id = sku.get("id")
+                if isinstance(steam_id, int) and not isinstance(steam_id, bool):
+                    steam_id = str(steam_id)
+                if isinstance(steam_id, str):
+                    database.add_steam_app(steam_id)
+    return database
+
+
+def is_wine_loader(name):
+    return name in WINE_LOADERS
+
+
+def is_emulator(name):
+    return name in EMULATORS
+
+
+def is_absolute_path(path):
+    return path.startswith("/") or (len(path) >= 2 and path[1] == ":")
+
+
+def is_wine_system_path(path):
+    # Wine's own services, like C:\windows\system32\explorer.exe, or
+    # Proton's steam.exe stub.
+    return path.startswith("c:/windows/") or "/drive_c/windows/" in path
+
+
+def get_steam_app_id(argv):
+    """(app id, command index) for 'reaper SteamLaunch AppId=400 -- ./game',
+    as GameDetection's process_linux.cc; ('', 0) when it is not that."""
+    if len(argv) < 2 or argv[1] != "SteamLaunch":
+        return "", 0
+    app_id = ""
+    for index in range(2, len(argv)):
+        if argv[index] == "--":
+            command = index + 1
+            return (app_id if command < len(argv) else ""), command
+        if argv[index].startswith("AppId="):
+            app_id = argv[index][len("AppId="):]
+    return "", 0
+
+
+def join_args(argv, start):
+    return " ".join(argv[start:])
+
+
+def read_argv(proc_root, pid):
+    try:
+        with open(os.path.join(proc_root, str(pid), "cmdline"), "rb") as stream:
+            content = stream.read()
+    except OSError:
+        return []
+    # Wine pads the cmdline with NULs after moving argv around, so empty
+    # items are skipped.
+    return [os.fsdecode(part) for part in content.split(b"\0") if part]
+
+
+def read_link(proc_root, pid, name):
+    return os.readlink(os.path.join(proc_root, str(pid), name))
+
+
+# Wine's own programs, loaded from the runner's library folders rather than
+# from the prefix: Proton's services.exe, explorer.exe and the rest.
+WINE_BUILTIN_DIRS = ("/lib/wine/", "/lib64/wine/", "/lib32/wine/")
+MAPS_MAX_SIZE = 8 * 1024 * 1024
+
+
+def mapped_files(proc_root, pid):
+    """The files PID has mapped, in order and once each, as normalized Unix
+    paths. Reading maps takes the same access as reading /proc/PID/exe."""
+    try:
+        with open(os.path.join(proc_root, str(pid), "maps"), "rb") as stream:
+            data = stream.read(MAPS_MAX_SIZE)
+    except OSError:
+        return []
+    found = []
+    for line in data.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6 or not parts[5].startswith(b"/"):
+            continue
+        path = normalize_path(os.fsdecode(parts[5]))
+        if path.endswith(" (deleted)"):
+            path = path[:-len(" (deleted)")]
+        if path not in found:
+            found.append(path)
+    return found
+
+
+def mapped_executables(proc_root, pid, files=None):
+    """Where a Windows program under Wine comes from, when its command line
+    no longer says: candidate .exe paths, best first.
+
+    Wine does not always leave the program's path in /proc/PID/cmdline, and
+    anti-cheat software hides more: a game under one was seen with an empty
+    process name, "-timestamps" for a command line and no file mapping of its
+    own .exe at all. What it cannot hide is what it loaded. First the .exe
+    files mapped (the program's own image, normally; Wine's builtin ones
+    left out), then, for Unity games, NAME.exe beside a NAME_Data folder the
+    process has files from: Unity keeps a game's data there, next to it."""
+    if files is None:
+        files = mapped_files(proc_root, pid)
+    found = []
+    for path in files:
+        if path.endswith(".exe") and path not in found \
+                and not any(folder in path for folder in WINE_BUILTIN_DIRS):
+            found.append(path)
+    for path in files:
+        parts = path.split("/")
+        for index, part in enumerate(parts[:-1]):
+            if part.endswith("_data") and len(part) > len("_data") and index > 0:
+                exe = "/".join(parts[:index] + [part[:-len("_data")] + ".exe"])
+                if exe not in found:
+                    found.append(exe)
+                break
+    return found
+
+
+def list_processes(database, proc_root="/proc", pids=None):
+    """GameDetection's listProcesses, restricted to PIDS (all of /proc
+    when None). A process whose exe (or, for a relative Wine path, cwd)
+    cannot be read -- another uid, non-dumpable -- is skipped."""
+    if pids is None:
+        try:
+            names = os.listdir(proc_root)
+        except OSError:
+            return []
+        pids = sorted(int(name) for name in names if name.isdigit())
+    processes = []
+    for pid in pids:
+        try:
+            exe = read_link(proc_root, pid, "exe")
+        except OSError:
+            continue
+        if exe.endswith(" (deleted)"):
+            exe = exe[:-len(" (deleted)")]
+        exe_path = normalize_path(exe)
+        exe_name = base_name(exe_path)
+
+        if exe_name == "reaper":
+            argv = read_argv(proc_root, pid)
+            app_id, command_index = get_steam_app_id(argv)
+            if app_id and database.is_steam_app(app_id) \
+                    and command_index < len(argv):
+                processes.append(Process(pid, normalize_path(argv[command_index]),
+                                         "", False, app_id))
+            continue
+
+        wine = is_wine_loader(exe_name)
+        emulated = is_emulator(exe_name)
+
+        if not wine and not emulated:
+            if database.is_candidate(exe_path, False):
+                processes.append(Process(pid, exe_path,
+                                         join_args(read_argv(proc_root, pid), 1),
+                                         False))
+            continue
+
+        argv = read_argv(proc_root, pid)
+        # Wine replaces argv with the path of the Windows executable, so
+        # loaders are usually gone by now. That does not reach /proc under
+        # an emulator, where argv is "box64 wine game.exe".
+        index = 1 if emulated else 0
+        while index < len(argv) \
+                and is_wine_loader(base_name(normalize_path(argv[index]))):
+            wine = True
+            index += 1
+
+        path = normalize_path(argv[index]) if index < len(argv) else ""
+        # Under Wine the first item names the program only if it is one: when
+        # Wine has lost the path it is an argument such as "-timestamps", and
+        # joined to a working folder in C:\windows it would pass for one of
+        # Wine's own programs.
+        if wine and not path.endswith(".exe"):
+            path = ""
+        if path and wine and not is_absolute_path(path):
+            try:
+                path = normalize_path(read_link(proc_root, pid, "cwd")) + "/" + path
+            except OSError:
+                path = ""
+        if wine and path and is_wine_system_path(path):
+            continue                     # Wine's own services and explorer
+        if path and database.is_candidate(path, wine):
+            processes.append(Process(pid, path, join_args(argv, index + 1), wine))
+            continue
+        if not wine:
+            continue
+        # No usable path in the command line: the program's mapped image.
+        # Its arguments are then whatever the command line still holds.
+        for mapped in mapped_executables(proc_root, pid):
+            if database.is_candidate(mapped, True) and not is_wine_system_path(mapped):
+                processes.append(Process(pid, mapped, join_args(argv, index), True))
+                break
+    return processes
+
+
+def detect_games(database, processes):
+    """One detection per game, first found: [(Game, Process), ...]."""
+    detections = []
+    seen = set()
+    for process in processes:
+        game = database.match(process)
+        if game is not None and game.id not in seen:
+            seen.add(game.id)
+            detections.append((game, process))
+    return detections
+
+
+# ---------------------------------------------------------------------------
+# The sandbox's processes, through /proc.
+
+def parse_proc_stat(data):
+    """(pid, ppid, start_time) from /proc/PID/stat bytes. The command name
+    in parentheses may contain spaces and parentheses, so parse after the
+    last ')': what follows is field 3 onwards -- ppid is its second item
+    (field 4) and start_time its twentieth (field 22)."""
+    close = data.rfind(b")")
+    if close < 0:
+        raise ValueError("no closing paren in stat")
+    fields = data[close + 1:].split()
+    if len(fields) < 20:
+        raise ValueError("short stat")
+    pid = int(data[:data.find(b"(")].strip())
+    return pid, int(fields[1]), int(fields[19])
+
+
+def read_proc_stat(proc_root, pid):
+    with open(os.path.join(proc_root, str(pid), "stat"), "rb") as stream:
+        return parse_proc_stat(stream.read())
+
+
+def proc_start_time(proc_root, pid):
+    return read_proc_stat(proc_root, pid)[2]
+
+
+def collect_descendants(root_pid, proc_root="/proc"):
+    """Every descendant of ROOT_PID in PROC_ROOT, including it, from one
+    snapshot of parent links. Processes vanishing mid-scan are skipped."""
+    children = {}
+    try:
+        names = os.listdir(proc_root)
+    except OSError:
+        return []
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            _, ppid, _ = read_proc_stat(proc_root, pid)
+        except (OSError, ValueError):
+            continue
+        children.setdefault(ppid, []).append(pid)
+    for siblings in children.values():
+        siblings.sort()
+    descendants = []
+    seen = set()
+    queue = collections.deque([root_pid])
+    while queue:
+        pid = queue.popleft()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        descendants.append(pid)
+        queue.extend(children.get(pid, ()))
+    return descendants
+
+
+# ---------------------------------------------------------------------------
+# The detectable database: own cache, Vesktop's copy, then download.
+
+def default_db_cache_path():
+    cache_home = os.environ.get("XDG_CACHE_HOME") \
+        or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(cache_home, "sandbox-game", "discord-detectable.json")
+
+
+def default_vesktop_db_path():
+    return os.path.join(os.path.expanduser("~"), ".var", "app",
+                        "dev.vencord.Vesktop", "config", "vesktop",
+                        "sessionData", "arrpc-detectable-db.json")
+
+
+def _parse_database_bytes(data):
+    entries = json.loads(data)
+    if not isinstance(entries, list):
+        raise ValueError("detectable database is not a list")
+    return build_database(entries)
+
+
+def _read_database(path):
+    with open(path, "rb") as stream:
+        data = stream.read(DOWNLOAD_MAX_SIZE + 1)
+    if len(data) > DOWNLOAD_MAX_SIZE:
+        raise ValueError("detectable database too large")
+    return _parse_database_bytes(data)
+
+
+def _is_fresh(path, now):
+    try:
+        return now - os.stat(path).st_mtime < CACHE_MAX_AGE
+    except OSError:
+        return False
+
+
+def _write_cache_atomically(path, data):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, 0o700, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".discord-detectable-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def download_detectable(cache_path, if_modified_since=None):
+    """Fetch the database. Returns (status, body): (200, bytes) for a new
+    copy, (304, None) when the cached one is still current. Bodies over
+    64 MiB are refused; other failures raise."""
+    headers = {}
+    if if_modified_since is not None:
+        headers["If-Modified-Since"] = \
+            email.utils.formatdate(if_modified_since, usegmt=True)
+    request = urllib.request.Request(DETECTABLE_URL, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT) as response:
+            status = getattr(response, "status", 200) or 200
+            if status == 304:
+                return 304, None
+            chunks = []
+            total = 0
+            while total <= DOWNLOAD_MAX_SIZE:
+                chunk = response.read(min(1024 * 1024,
+                                            DOWNLOAD_MAX_SIZE + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > DOWNLOAD_MAX_SIZE:
+                    raise ValueError("detectable database too large")
+                chunks.append(chunk)
+            return status, b"".join(chunks)
+    except urllib.error.HTTPError as error:
+        if error.code == 304:
+            return 304, None
+        raise
+
+
+def _tag(database, source):
+    database.source = source
+    return database
+
+
+def load_database(cache_path, vesktop_path=None, download=None, now=None):
+    """The database to match with, or None when no usable copy exists.
+
+    In order: our cache if younger than a day, then Vesktop's copy if
+    younger than a day, then a download (written to our cache atomically,
+    or the cache touched on 304). On any failure, whichever stale copy
+    exists, ours first. The caller retries in ten minutes when this
+    returns None."""
+    if vesktop_path is None:
+        vesktop_path = default_vesktop_db_path()
+    if download is None:
+        download = download_detectable     # looked up now, so tests can patch it
+    if now is None:
+        now = time.time()
+
+    for path in (cache_path, vesktop_path):
+        if path and _is_fresh(path, now):
+            try:
+                return _tag(_read_database(path), path)
+            except Exception:
+                pass                       # unreadable or malformed: try the next
+
+    since = None
+    if cache_path:
+        try:
+            since = os.stat(cache_path).st_mtime
+        except OSError:
+            pass
+    try:
+        status, body = download(cache_path, since)
+        if status == 304:
+            try:
+                os.utime(cache_path, None)
+            except OSError:
+                pass
+            try:
+                return _tag(_read_database(cache_path), cache_path)
+            except Exception:
+                pass
+        elif status == 200 and body is not None:
+            try:
+                _write_cache_atomically(cache_path, body)
+            except OSError:
+                pass                       # the copy in hand is still usable
+            try:
+                return _tag(_parse_database_bytes(body), DETECTABLE_URL)
+            except Exception:
+                pass
+    except Exception:
+        pass                               # stale copies below
+
+    for path in (cache_path, vesktop_path):
+        if path:
+            try:
+                return _tag(_read_database(path), path + " (out of date)")
+            except Exception:
+                continue
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Discord IPC framing and targets.
+
+def encode_frame(opcode, payload):
+    if isinstance(payload, bytes):
+        data = payload
+    elif isinstance(payload, str):
+        data = payload.encode()
+    else:
+        data = json.dumps(payload).encode()
+    return HEADER.pack(opcode, len(data)) + data
+
+
+class ProtocolError(Exception):
+    """A frame no peer should have sent: a bad opcode, a negative length,
+    or more than MAX_FRAME_SIZE of payload."""
+
+
+class FrameReader:
+    """Splits a byte stream into (opcode, payload) frames."""
+
+    def __init__(self):
+        self.buffer = bytearray()
+
+    def feed(self, data):
+        self.buffer += data
+        frames = []
+        while len(self.buffer) >= HEADER_SIZE:
+            opcode, size = HEADER.unpack_from(self.buffer)
+            if opcode < OP_HANDSHAKE or opcode > OP_PONG or size < 0:
+                raise ProtocolError(f"bad frame header {opcode}/{size}")
+            if size > MAX_FRAME_SIZE:
+                raise ProtocolError("frame too large")
+            if len(self.buffer) < HEADER_SIZE + size:
+                break
+            payload = bytes(self.buffer[HEADER_SIZE:HEADER_SIZE + size])
+            del self.buffer[:HEADER_SIZE + size]
+            frames.append((opcode, payload))
+        return frames
+
+
+def parse_frame_json(payload):
+    return json.loads(payload.decode("utf-8"))
+
+
+def runtime_dir():
+    return os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+
+def default_targets(runtime=None):
+    if runtime is None:
+        runtime = runtime_dir()
+    patterns = (
+        ".flatpak/dev.vencord.Vesktop/xdg-run/discord-ipc-{n}",
+        "discord-ipc-{n}",
+        "app/com.discordapp.Discord/discord-ipc-{n}",
+        ".flatpak/com.discordapp.Discord/xdg-run/discord-ipc-{n}",
+    )
+    targets = []
+    for pattern in patterns:
+        for number in range(10):
+            targets.append(os.path.join(runtime, pattern.format(n=number)))
+    return targets
+
+
+def _same_file(first, second):
+    """Whether two paths are the same file, by resolved path or by inode
+    (a bind mount, or a socket reached through another name)."""
+    if not first or not second:
+        return False
+    if os.path.realpath(first) == os.path.realpath(second):
+        return True
+    try:
+        one, two = os.stat(first), os.stat(second)
+    except OSError:
+        return False
+    return (one.st_dev, one.st_ino) == (two.st_dev, two.st_ino)
+
+
+def is_excluded_target(path, listen_path=None, runtime=None):
+    """Never connect to our own --listen socket, nor to anything under
+    RT/sandbox-game-sockets/: those belong to another sandbox's helper,
+    and answering through them would loop."""
+    if _same_file(path, listen_path):
+        return True
+    if runtime is None:
+        runtime = runtime_dir()
+    base = os.path.join(runtime, "sandbox-game-sockets")
+    for candidate in (os.path.realpath(path), os.path.abspath(path)):
+        for folder in (os.path.realpath(base), os.path.abspath(base)):
+            if candidate == folder or candidate.startswith(folder + os.sep):
+                return True
+    return False
+
+
+def resolve_attach_cmd(given=None):
+    """sandbox-attach beside this script, then one on PATH."""
+    if given:
+        return given
+    beside = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                          "sandbox-attach")
+    return beside if os.path.exists(beside) else "sandbox-attach"
+
+
+# ---------------------------------------------------------------------------
+# Connections. One selector, one thread: the helper's own upstream link
+# (per detected app id), and in full mode one pair per sandboxed client.
+
+class OwnUpstream:
+    """Our own connection to the Discord client, for one application id."""
+
+    __slots__ = ("app_id", "sock", "out", "reader", "state", "ready",
+                 "target_index", "deadline", "retry_at", "backoff",
+                 "desired_start_ms", "sent_start_ms", "activity_active",
+                 "error_logged", "closing_after_flush", "dead", "failure_logged")
+
+    def __init__(self, app_id):
+        self.app_id = app_id
+        self.sock = None
+        self.out = bytearray()
+        self.reader = FrameReader()
+        self.state = "new"              # new, connecting, await_ready, ready, wait_retry
+        self.ready = False
+        self.target_index = 0
+        self.deadline = None
+        self.retry_at = 0.0
+        self.backoff = RECONNECT_INITIAL
+        self.desired_start_ms = None
+        self.sent_start_ms = None
+        self.activity_active = False
+        self.error_logged = False
+        self.closing_after_flush = False
+        self.dead = False
+        self.failure_logged = False     # "nothing answered" said once per streak
+
+
+class ProxyUpstream:
+    """A full-mode client's connection to the Discord client."""
+
+    __slots__ = ("proxy", "app_id", "sock", "out", "reader", "state",
+                 "ready", "target_index", "deadline", "closing_after_flush",
+                 "dead")
+
+    def __init__(self, proxy, app_id):
+        self.proxy = proxy
+        self.app_id = app_id
+        self.sock = None
+        self.out = bytearray()
+        self.reader = FrameReader()
+        self.state = "new"
+        self.ready = False
+        self.target_index = 0
+        self.deadline = None
+        self.closing_after_flush = False
+        self.dead = False
+
+
+class Proxy:
+    """One sandboxed client of the --listen socket, and its upstream."""
+
+    __slots__ = ("client_sock", "client_out", "client_reader", "stage",
+                 "client_id", "deadline", "close_deadline", "upstream",
+                 "rate_times", "pending", "last_forwarded_has_activity",
+                 "client_closing", "dead")
+
+    def __init__(self, client_sock, now):
+        self.client_sock = client_sock
+        self.client_out = bytearray()
+        self.client_reader = FrameReader()
+        self.stage = "handshake"        # handshake, connecting, active
+        self.client_id = None
+        self.deadline = now + HANDSHAKE_TIMEOUT
+        self.close_deadline = None
+        self.upstream = None
+        self.rate_times = collections.deque()
+        self.pending = None             # (object to forward, has_activity)
+        self.last_forwarded_has_activity = False
+        self.client_closing = False     # a close frame is queued; shut when sent
+        self.dead = False
+
+    def effective_has_activity(self):
+        # The newest thing the client asked for, forwarded or still
+        # coalesced behind the rate limit, is what the desktop shows.
+        if self.pending is not None:
+            return self.pending[1]
+        return self.last_forwarded_has_activity
+
+
+class Bridge:
+    def __init__(self, *, name, mode, app_id=None, listen_path=None,
+                 ready_fd=None, attach_cmd=None, targets=None,
+                 db_cache_path=None, proc_root="/proc", vesktop_path=None):
+        self.name = name
+        self.mode = mode
+        self.app_id = app_id
+        self.listen_path = listen_path
+        self.ready_fd = ready_fd
+        self.attach_cmd = resolve_attach_cmd(attach_cmd)
+        self.targets = list(targets) if targets is not None else default_targets()
+        self.db_cache_path = db_cache_path or default_db_cache_path()
+        self.vesktop_path = vesktop_path
+        self.proc_root = proc_root
+        self.runtime = runtime_dir()
+
+        self.sel = selectors.DefaultSelector()
+        self.parent_pid = os.getppid()
+        self.stop = False
+        self.ready_written = False
+
+        self.database = None
+        self.next_db_retry = 0.0
+        self.db_failure_logged = False
+
+        self.root_pid = None
+        self.root_start = None
+        self.root_misses = 0
+        self.last_reported = None       # the game id last logged as detected
+        self.next_scan = 0.0
+        self.detection = None           # (app_id, start_ms) while a game runs
+
+        self.own = None
+        self.proxies = []
+        self.listener = None
+        self.listen_identity = None
+
+    # -- finding and matching the sandbox's processes ----------------------
+
+    def _forget_root(self):
+        self.root_pid = None
+        self.root_start = None
+        self.detection = None
+
+    def _find_root(self):
+        try:
+            result = subprocess.run([self.attach_cmd, "--list"],
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL,
+                                    text=True, timeout=10, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0:
+            return None
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if len(fields) < 2 or fields[:2] == ["NAME", "PID"]:
+                continue
+            if fields[0] == self.name and fields[1].isdigit():
+                pid = int(fields[1])
+                try:
+                    start = proc_start_time(self.proc_root, pid)
+                except (OSError, ValueError):
+                    return None          # gone again already: look again next scan
+                self.root_pid, self.root_start = pid, start
+                log(f"found sandbox {self.name} (pid {pid})")
+                self.root_misses = 0
+                return pid
+        # In full mode the helper starts before the sandbox does, so the
+        # first few misses are expected; a sandbox still missing after half
+        # a minute is worth one line.
+        self.root_misses += 1
+        if self.root_misses == 6:
+            log(f"no running sandbox named {self.name} in {self.attach_cmd} --list yet; still looking")
+        return None
+
+    def _root_alive(self):
+        if self.root_pid is None:
+            return False
+        try:
+            start = proc_start_time(self.proc_root, self.root_pid)
+        except (OSError, ValueError):
+            self._forget_root()
+            return False
+        if start != self.root_start:
+            # The pid was reused: not the sandbox it was.
+            self._forget_root()
+            return False
+        return True
+
+    def _scan(self):
+        if self.root_pid is not None and not self._root_alive():
+            pass                         # forgotten in _root_alive
+        if self.root_pid is None:
+            self._find_root()
+            if self.root_pid is None:
+                self.detection = None
+                return
+        if self.app_id:
+            # No database at all: the game counts as running while the
+            # sandbox's root pid is alive.
+            start_ms = self.detection[1] \
+                if self.detection and self.detection[0] == self.app_id \
+                else int(time.time() * 1000)
+            self.detection = (self.app_id, start_ms)
+            self._report(self.app_id, f"application ID {self.app_id} from the preferences")
+            return
+        if self.database is None:
+            self.detection = None
+            return
+        descendants = collect_descendants(self.root_pid, self.proc_root)
+        processes = list_processes(self.database, self.proc_root, descendants)
+        found = detect_games(self.database, processes)
+        if not found:
+            self.detection = None
+            self._report(None, "")
+            return
+        game, process = found[0]
+        self._report(game.id, f"{game.name} (application ID {game.id}) from {process.path}")
+        start_ms = self.detection[1] \
+            if self.detection and self.detection[0] == game.id \
+            else int(time.time() * 1000)
+        self.detection = (game.id, start_ms)
+
+    def _report(self, game_id, description):
+        """One line when what is detected changes, none while it stays."""
+        if game_id == self.last_reported:
+            return
+        if game_id is None:
+            log("game no longer detected")
+        else:
+            log(f"detected {description}")
+        self.last_reported = game_id
+
+    def _load_database_if_needed(self, now):
+        if self.app_id or self.database is not None or now < self.next_db_retry:
+            return
+        loaded = load_database(self.db_cache_path, self.vesktop_path)
+        if loaded is None:
+            if not self.db_failure_logged:
+                log("no usable detectable-games database; retrying in 10 minutes")
+                self.db_failure_logged = True
+            self.next_db_retry = now + DB_RETRY_INTERVAL
+        else:
+            self.database = loaded
+            self.db_failure_logged = False
+            log(f"loaded {len(loaded.games)} detectable games from {loaded.source}")
+
+    # -- selector bookkeeping ----------------------------------------------
+
+    def _out_buffer(self, kind, obj):
+        return obj.client_out if kind == "client" else obj.out
+
+    def _socket_of(self, kind, obj):
+        return obj.client_sock if kind == "client" else obj.sock
+
+    def _update_events(self, kind, obj):
+        sock = self._socket_of(kind, obj)
+        if sock is None or getattr(obj, "dead", False):
+            return
+        if kind == "client" and obj.client_closing:
+            want = selectors.EVENT_WRITE if obj.client_out else 0
+        elif kind in ("own", "proxy_up") and obj.closing_after_flush:
+            want = selectors.EVENT_WRITE if obj.out else 0
+        elif kind in ("own", "proxy_up") and obj.state == "connecting":
+            want = selectors.EVENT_WRITE
+        else:
+            want = selectors.EVENT_READ
+            if self._out_buffer(kind, obj):
+                want |= selectors.EVENT_WRITE
+        if not want:
+            want = selectors.EVENT_READ
+        data = (kind, obj)
+        try:
+            if sock.fileno() in self.sel.get_map():
+                self.sel.modify(sock, want, data)
+            else:
+                self.sel.register(sock, want, data)
+        except (KeyError, ValueError, OSError):
+            pass
+
+    def _close_sock(self, sock):
+        if sock is None:
+            return
+        try:
+            self.sel.unregister(sock)
+        except (KeyError, ValueError, OSError):
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _queue(self, kind, obj, opcode, payload):
+        out = self._out_buffer(kind, obj)
+        frame = encode_frame(opcode, payload)
+        if kind == "client" and len(out) + len(frame) > MAX_CLIENT_BACKLOG:
+            self._close_proxy(obj)
+            return
+        out += frame
+        self._flush(kind, obj)
+        if not getattr(obj, "dead", False):
+            self._update_events(kind, obj)
+
+    def _flush(self, kind, obj):
+        sock = self._socket_of(kind, obj)
+        out = self._out_buffer(kind, obj)
+        if sock is None:
+            return False
+        while out:
+            try:
+                sent = sock.send(out)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                self._fail_socket(kind, obj)
+                return False
+            if sent <= 0:
+                self._fail_socket(kind, obj)
+                return False
+            del out[:sent]
+        if not out:
+            self._after_flush(kind, obj)
+        return not getattr(obj, "dead", False)
+
+    def _after_flush(self, kind, obj):
+        if kind == "client":
+            if obj.client_closing:
+                self._close_proxy(obj)
+        elif obj.closing_after_flush:
+            self._close_sock(obj.sock)
+            obj.sock = None
+            obj.ready = False
+            obj.dead = True
+            obj.closing_after_flush = False
+
+    def _fail_socket(self, kind, obj):
+        if kind == "client":
+            self._close_proxy(obj)
+        elif kind == "own":
+            self._own_disconnected(obj, time.monotonic())
+        else:
+            proxy = obj.proxy
+            if proxy.dead:
+                self._close_sock(obj.sock)
+                obj.sock = None
+                obj.dead = True
+            elif obj.ready:
+                self._close_proxy(proxy)
+            else:
+                self._fail_proxy_upstream_attempt(proxy, obj, time.monotonic())
+
+    # -- our own upstream connection ----------------------------------------
+
+    def _excluded(self, path):
+        return is_excluded_target(path, self.listen_path, self.runtime)
+
+    def _new_socket(self):
+        return socket.socket(socket.AF_UNIX, socket.SOCK_STREAM
+                             | socket.SOCK_CLOEXEC | socket.SOCK_NONBLOCK)
+
+    def _start_own_attempts(self, now):
+        up = self.own
+        if up is None or up.dead:
+            return
+        while up.target_index < len(self.targets):
+            path = self.targets[up.target_index]
+            if self._excluded(path):
+                up.target_index += 1
+                continue
+            try:
+                sock = self._new_socket()
+            except OSError:
+                up.target_index += 1
+                continue
+            up.sock = sock
+            up.reader = FrameReader()
+            up.ready = False
+            up.sent_start_ms = None
+            up.activity_active = False
+            up.error_logged = False
+            up.closing_after_flush = False
+            try:
+                sock.connect(path)
+            except (BlockingIOError, InterruptedError):
+                up.state = "connecting"
+                up.deadline = now + CONNECT_TIMEOUT
+                self._update_events("own", up)
+                return
+            except OSError:
+                self._close_sock(sock)
+                up.sock = None
+                up.target_index += 1
+                continue
+            self._own_connected(up, now)
+            return
+        # Every target refused: back off, doubling up to a minute.
+        if not up.failure_logged:
+            up.failure_logged = True
+            log("no Discord client answered on any of its sockets (is Vesktop running with "
+                "Rich Presence on?); trying again every minute or less")
+        up.state = "wait_retry"
+        up.deadline = None
+        up.retry_at = now + up.backoff
+        up.backoff = min(up.backoff * 2, RECONNECT_MAX)
+
+    def _own_connected(self, up, now):
+        up.state = "await_ready"
+        up.deadline = now + READY_TIMEOUT
+        self._update_events("own", up)
+        self._queue("own", up, OP_HANDSHAKE, {"v": 1, "client_id": up.app_id})
+
+    def _fail_own_attempt(self, up, now):
+        """A connect or handshake failed: close this attempt and try the
+        next target (or back off, when there are none left)."""
+        self._close_sock(up.sock)
+        up.sock = None
+        up.ready = False
+        up.sent_start_ms = None
+        up.activity_active = False
+        up.state = "new"
+        up.deadline = None
+        if self.own is not up or up.dead:
+            up.dead = True
+            return
+        up.target_index += 1
+        self._start_own_attempts(now)
+
+    def _own_disconnected(self, up, now):
+        """The connection dropped (or errored) while the game runs: keep
+        the link and reconnect after a backoff, with the same start."""
+        was_ready = up.ready
+        self._close_sock(up.sock)
+        up.sock = None
+        up.ready = False
+        up.sent_start_ms = None
+        up.activity_active = False
+        up.deadline = None
+        if self.own is not up or up.dead or up.closing_after_flush:
+            up.dead = True
+            return
+        if was_ready:
+            up.state = "wait_retry"
+            up.retry_at = now + up.backoff
+            up.backoff = min(up.backoff * 2, RECONNECT_MAX)
+            up.target_index = 0
+        else:
+            up.state = "new"
+            up.target_index += 1
+            self._start_own_attempts(now)
+
+    def _queue_own_activity(self, up, start_ms):
+        up.sent_start_ms = start_ms
+        up.activity_active = True
+        self._queue("own", up, OP_FRAME, {
+            "cmd": "SET_ACTIVITY",
+            "args": {"pid": os.getpid(),
+                     "activity": {"timestamps": {"start": start_ms}}},
+            "nonce": str(uuid.uuid4()),
+        })
+
+    def _queue_own_clear(self, up):
+        up.sent_start_ms = None
+        up.activity_active = False
+        self._queue("own", up, OP_FRAME, {
+            "cmd": "SET_ACTIVITY",
+            "args": {"pid": os.getpid()},
+            "nonce": str(uuid.uuid4()),
+        })
+
+    def _drop_own_link(self, up):
+        """Forget UP, clearing its activity first if it has one showing."""
+        if self.own is up:
+            self.own = None
+        up.desired_start_ms = None
+        if up.sock is None:
+            up.dead = True
+            return
+        if up.ready and up.activity_active:
+            # Send the clear, then close once it is flushed.
+            up.activity_active = False
+            up.sent_start_ms = None
+            up.closing_after_flush = True
+            self._queue("own", up, OP_FRAME, {
+                "cmd": "SET_ACTIVITY",
+                "args": {"pid": os.getpid()},
+                "nonce": str(uuid.uuid4()),
+            })
+            if up.sock is not None and not up.dead:
+                self._update_events("own", up)
+        else:
+            self._close_sock(up.sock)
+            up.sock = None
+            up.dead = True
+
+    def _any_full_activity(self):
+        return any(not proxy.dead and not proxy.client_closing
+                   and proxy.effective_has_activity()
+                   for proxy in self.proxies)
+
+    def _reconcile_own(self, now=None):
+        if now is None:
+            now = time.monotonic()
+        if self.detection is None:
+            if self.own is not None:
+                self._drop_own_link(self.own)
+            return
+        app_id, start_ms = self.detection
+        # While a sandboxed client shows an activity of its own, ours is
+        # cleared; it comes back, with the same start, when none does.
+        desired_start = None if self._any_full_activity() else start_ms
+        if self.own is not None and self.own.app_id != app_id:
+            self._drop_own_link(self.own)
+        if self.own is None:
+            up = OwnUpstream(app_id)
+            up.desired_start_ms = desired_start
+            self.own = up
+            self._start_own_attempts(now)
+            return
+        up = self.own
+        up.desired_start_ms = desired_start
+        if up.ready and up.sock is not None:
+            if desired_start is not None and up.sent_start_ms != desired_start:
+                self._queue_own_activity(up, desired_start)
+            elif desired_start is None and up.activity_active:
+                self._queue_own_clear(up)
+        elif up.state == "wait_retry" and now >= up.retry_at:
+            up.target_index = 0
+            self._start_own_attempts(now)
+        elif up.state == "new" and up.sock is None:
+            self._start_own_attempts(now)
+
+    def _own_readable(self, up, now):
+        sock = up.sock
+        while up.sock is sock and not up.dead:
+            try:
+                data = up.sock.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                self._own_disconnected(up, now)
+                return
+            if not data:
+                self._own_disconnected(up, now)
+                return
+            try:
+                frames = up.reader.feed(data)
+            except ProtocolError:
+                self._own_disconnected(up, now)
+                return
+            for opcode, payload in frames:
+                if up.dead or up.sock is not sock:
+                    return
+                if opcode == OP_PING:
+                    self._queue("own", up, OP_PONG, payload)
+                elif opcode == OP_CLOSE:
+                    if not up.failure_logged:
+                        log(f"{self.targets[up.target_index]} closed the connection for application "
+                            f"ID {up.app_id}: {payload[:200].decode('utf-8', 'replace')}")
+                    self._own_disconnected(up, now)
+                    return
+                elif opcode == OP_FRAME:
+                    try:
+                        message = parse_frame_json(payload)
+                    except (ValueError, UnicodeDecodeError):
+                        self._own_disconnected(up, now)
+                        return
+                    if not isinstance(message, dict):
+                        self._own_disconnected(up, now)
+                        return
+                    if message.get("evt") == "READY" and up.state == "await_ready":
+                        up.ready = True
+                        up.state = "ready"
+                        up.deadline = None
+                        up.backoff = RECONNECT_INITIAL
+                        up.failure_logged = False
+                        log(f"connected to Discord at {self.targets[up.target_index]}")
+                        if up.desired_start_ms is not None:
+                            self._queue_own_activity(up, up.desired_start_ms)
+                    elif message.get("evt") == "ERROR" and not up.error_logged:
+                        up.error_logged = True
+                        log(f"Discord client error: {message.get('data')!r}"[:300])
+                # Pongs and stray handshakes need no answer.
+
+    def _own_writable(self, up, now):
+        if up.state == "connecting":
+            if self._connect_failed(up.sock):
+                self._fail_own_attempt(up, now)
+            else:
+                self._own_connected(up, now)
+            return
+        self._flush("own", up)
+        if not up.dead and up.sock is not None:
+            self._update_events("own", up)
+
+    # -- full mode: the filtering socket -------------------------------------
+
+    def _setup_listener(self):
+        path = self.listen_path
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            raise OSError(f"cannot inspect {path}: {error.strerror}") from error
+        else:
+            if stat.S_ISSOCK(info.st_mode):
+                os.unlink(path)          # a stale socket from an earlier run
+            else:
+                raise OSError(f"{path} exists and is not a socket")
+        listener = self._new_socket()
+        old_umask = os.umask(0o177)      # the socket file gets mode 0600
+        try:
+            listener.bind(path)
+            listener.listen(16)
+        finally:
+            os.umask(old_umask)
+        self.listener = listener
+        try:
+            info = os.stat(path)
+            self.listen_identity = (info.st_dev, info.st_ino)
+        except OSError:
+            self.listen_identity = None
+        self.sel.register(listener, selectors.EVENT_READ, ("listen", None))
+
+    def _accept_clients(self, now):
+        for _ in range(16):
+            try:
+                conn, _ = self.listener.accept()
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            if len(self.proxies) >= MAX_CLIENTS:
+                conn.close()             # more than four: refused at once
+                continue
+            conn.setblocking(False)
+            proxy = Proxy(conn, now)
+            self.proxies.append(proxy)
+            self._update_events("client", proxy)
+
+    def _rate_allows(self, proxy, now):
+        cutoff = now - RATE_WINDOW
+        while proxy.rate_times and proxy.rate_times[0] <= cutoff:
+            proxy.rate_times.popleft()
+        if len(proxy.rate_times) >= RATE_LIMIT:
+            return False
+        proxy.rate_times.append(now)
+        return True
+
+    def _forward_proxy_set(self, proxy, obj, has_activity):
+        proxy.last_forwarded_has_activity = has_activity
+        up = proxy.upstream
+        if up is not None and up.sock is not None:
+            self._queue("proxy_up", up, OP_FRAME, obj)
+
+    def _flush_pending(self, proxy, now):
+        if proxy.pending is None or proxy.stage != "active":
+            return
+        up = proxy.upstream
+        if up is None or not up.ready:
+            return
+        if self._rate_allows(proxy, now):
+            obj, has_activity = proxy.pending
+            proxy.pending = None
+            self._forward_proxy_set(proxy, obj, has_activity)
+
+    def _proxy_set_activity(self, proxy, message, now):
+        args = message.get("args")
+        if not isinstance(args, dict):
+            args = {}
+        activity = args.get("activity")
+        has_activity = isinstance(activity, dict)
+        forwarded = {"cmd": "SET_ACTIVITY", "args": {"pid": os.getpid()}}
+        if has_activity:
+            forwarded["args"]["activity"] = {key: activity[key] for key in ACTIVITY_KEYS
+                                             if key in activity}
+        nonce = message.get("nonce")
+        if isinstance(nonce, str) and len(nonce) <= 64:
+            forwarded["nonce"] = nonce
+        up = proxy.upstream
+        if proxy.stage == "active" and up is not None and up.ready \
+                and self._rate_allows(proxy, now):
+            proxy.pending = None
+            self._forward_proxy_set(proxy, forwarded, has_activity)
+        else:
+            # Coalesced: only the newest is kept, for when the window allows.
+            proxy.pending = (forwarded, has_activity)
+        self._reconcile_own(now)
+
+    def _reject_client(self, proxy, message, now):
+        proxy.pending = None
+        proxy.last_forwarded_has_activity = False
+        proxy.client_closing = True
+        proxy.close_deadline = now + 2
+        if proxy.upstream is not None:
+            up = proxy.upstream
+            proxy.upstream = None
+            up.dead = True
+            self._close_sock(up.sock)
+            up.sock = None
+        self._queue("client", proxy, OP_CLOSE, {"code": 4000, "message": message})
+        if not proxy.dead and proxy.client_sock is not None:
+            self._update_events("client", proxy)
+        self._reconcile_own(now)
+
+    def _close_proxy(self, proxy):
+        if proxy.dead:
+            return
+        proxy.dead = True
+        proxy.pending = None
+        proxy.last_forwarded_has_activity = False
+        self._close_sock(proxy.client_sock)
+        proxy.client_sock = None
+        if proxy.upstream is not None:
+            up = proxy.upstream
+            proxy.upstream = None
+            up.dead = True
+            self._close_sock(up.sock)
+            up.sock = None
+        if proxy in self.proxies:
+            self.proxies.remove(proxy)
+        self._reconcile_own()
+
+    def _dispatch_client_frame(self, proxy, opcode, payload, now):
+        if proxy.client_closing:
+            return
+        if proxy.stage == "handshake":
+            if opcode != OP_HANDSHAKE:
+                self._reject_client(proxy, "handshake required", now)
+                return
+            try:
+                message = parse_frame_json(payload)
+            except (ValueError, UnicodeDecodeError):
+                self._reject_client(proxy, "invalid handshake", now)
+                return
+            if not isinstance(message, dict):
+                self._reject_client(proxy, "invalid handshake", now)
+                return
+            version = message.get("v")
+            client_id = message.get("client_id")
+            if version != 1 or isinstance(version, bool):
+                self._reject_client(proxy, "invalid version", now)
+                return
+            if not isinstance(client_id, str) \
+                    or not APP_ID_RE.fullmatch(client_id):
+                self._reject_client(proxy, "invalid client_id", now)
+                return
+            proxy.client_id = client_id
+            proxy.stage = "connecting"
+            proxy.deadline = None
+            proxy.upstream = ProxyUpstream(proxy, client_id)
+            self._start_proxy_upstream(proxy, now)
+            return
+
+        if proxy.client_closing:
+            return
+        if opcode == OP_PING:
+            self._queue("client", proxy, OP_PONG, payload)
+        elif opcode == OP_PONG:
+            pass
+        elif opcode == OP_CLOSE:
+            self._close_proxy(proxy)
+        elif opcode == OP_HANDSHAKE:
+            self._reject_client(proxy, "already did handshake", now)
+        else:                            # OP_FRAME
+            try:
+                message = parse_frame_json(payload)
+            except (ValueError, UnicodeDecodeError):
+                self._close_proxy(proxy)
+                return
+            if not isinstance(message, dict):
+                self._close_proxy(proxy)
+                return
+            cmd = message.get("cmd")
+            if cmd != "SET_ACTIVITY":
+                reply = {"cmd": cmd, "evt": "ERROR", "nonce": message.get("nonce"),
+                         "data": {"code": 4006,
+                                  "message": "not allowed by the sandbox"}}
+                self._queue("client", proxy, OP_FRAME, reply)
+                return
+            self._proxy_set_activity(proxy, message, now)
+
+    def _client_readable(self, proxy, now):
+        while proxy.client_sock is not None and not proxy.dead:
+            try:
+                data = proxy.client_sock.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                self._close_proxy(proxy)
+                return
+            if not data:
+                self._close_proxy(proxy)
+                return
+            try:
+                frames = proxy.client_reader.feed(data)
+            except ProtocolError:
+                self._close_proxy(proxy)
+                return
+            for opcode, payload in frames:
+                if proxy.dead or proxy.client_sock is None:
+                    return
+                self._dispatch_client_frame(proxy, opcode, payload, now)
+
+    def _client_writable(self, proxy):
+        self._flush("client", proxy)
+        if not proxy.dead and proxy.client_sock is not None:
+            self._update_events("client", proxy)
+
+    # -- a client's upstream connection --------------------------------------
+
+    def _start_proxy_upstream(self, proxy, now):
+        up = proxy.upstream
+        if up is None or proxy.dead:
+            return
+        while up.target_index < len(self.targets):
+            path = self.targets[up.target_index]
+            if self._excluded(path):
+                up.target_index += 1
+                continue
+            try:
+                sock = self._new_socket()
+            except OSError:
+                up.target_index += 1
+                continue
+            up.sock = sock
+            up.reader = FrameReader()
+            up.ready = False
+            up.closing_after_flush = False
+            try:
+                sock.connect(path)
+            except (BlockingIOError, InterruptedError):
+                up.state = "connecting"
+                up.deadline = now + CONNECT_TIMEOUT
+                self._update_events("proxy_up", up)
+                return
+            except OSError:
+                self._close_sock(sock)
+                up.sock = None
+                up.target_index += 1
+                continue
+            self._proxy_up_connected(proxy, up, now)
+            return
+        proxy.upstream = None
+        up.dead = True
+        self._reject_client(proxy, "no Discord client available", now)
+
+    def _proxy_up_connected(self, proxy, up, now):
+        up.state = "await_ready"
+        up.deadline = now + READY_TIMEOUT
+        self._update_events("proxy_up", up)
+        self._queue("proxy_up", up, OP_HANDSHAKE,
+                    {"v": 1, "client_id": up.app_id})
+
+    def _fail_proxy_upstream_attempt(self, proxy, up, now):
+        self._close_sock(up.sock)
+        up.sock = None
+        up.ready = False
+        up.state = "new"
+        up.deadline = None
+        if proxy.dead or proxy.upstream is not up:
+            up.dead = True
+            return
+        up.target_index += 1
+        self._start_proxy_upstream(proxy, now)
+
+    def _proxy_up_readable(self, proxy, up, now):
+        sock = up.sock
+        while up.sock is sock and not up.dead and not proxy.dead:
+            try:
+                data = up.sock.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                self._proxy_up_disconnected(proxy, up, now)
+                return
+            if not data:
+                self._proxy_up_disconnected(proxy, up, now)
+                return
+            try:
+                frames = up.reader.feed(data)
+            except ProtocolError:
+                self._close_proxy(proxy)
+                return
+            for opcode, payload in frames:
+                if proxy.dead or up.sock is not sock:
+                    return
+                if opcode == OP_PING:
+                    self._queue("proxy_up", up, OP_PONG, payload)
+                elif opcode == OP_CLOSE:
+                    if up.state == "await_ready":
+                        self._fail_proxy_upstream_attempt(proxy, up, now)
+                    else:
+                        self._close_proxy(proxy)
+                    return
+                elif opcode == OP_PONG:
+                    pass
+                elif up.state == "await_ready":
+                    # Waiting for READY; anything else is not relayed yet.
+                    if opcode == OP_FRAME:
+                        try:
+                            message = parse_frame_json(payload)
+                        except (ValueError, UnicodeDecodeError):
+                            message = None
+                        if isinstance(message, dict) \
+                                and message.get("evt") == "READY":
+                            up.ready = True
+                            up.state = "ready"
+                            up.deadline = None
+                            proxy.stage = "active"
+                            self._queue("client", proxy, OP_FRAME, payload)
+                            self._flush_pending(proxy, now)
+                            self._reconcile_own(now)
+                else:
+                    # Forwarded as they are (the size limit was enforced
+                    # by the reader); pings were answered above.
+                    self._queue("client", proxy, opcode, payload)
+
+    def _proxy_up_disconnected(self, proxy, up, now):
+        if proxy.dead:
+            return
+        if not up.ready:
+            self._fail_proxy_upstream_attempt(proxy, up, now)
+        else:
+            self._close_proxy(proxy)
+
+    def _proxy_up_writable(self, proxy, up, now):
+        if up.state == "connecting":
+            if self._connect_failed(up.sock):
+                self._fail_proxy_upstream_attempt(proxy, up, now)
+            else:
+                self._proxy_up_connected(proxy, up, now)
+            return
+        self._flush("proxy_up", up)
+        if not proxy.dead and up.sock is not None:
+            self._update_events("proxy_up", up)
+
+    @staticmethod
+    def _connect_failed(sock):
+        if sock is None:
+            return True
+        try:
+            return sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0
+        except OSError:
+            return True
+
+    # -- timers, the loop, and shutdown ---------------------------------------
+
+    def _check_timeouts(self, now):
+        up = self.own
+        if up is not None and up.sock is not None and up.deadline is not None \
+                and now >= up.deadline and up.state in ("connecting", "await_ready"):
+            self._fail_own_attempt(up, now)
+        for proxy in list(self.proxies):
+            if proxy.dead:
+                continue
+            if proxy.stage == "handshake" and proxy.deadline is not None \
+                    and now >= proxy.deadline:
+                self._reject_client(proxy, "handshake timeout", now)
+                continue
+            if proxy.client_closing and proxy.close_deadline is not None \
+                    and now >= proxy.close_deadline:
+                self._close_proxy(proxy)
+                continue
+            up = proxy.upstream
+            if up is not None and up.sock is not None \
+                    and up.deadline is not None and now >= up.deadline \
+                    and up.state in ("connecting", "await_ready"):
+                self._fail_proxy_upstream_attempt(proxy, up, now)
+                continue
+            self._flush_pending(proxy, now)
+
+    def _next_timeout(self, now):
+        candidates = [0.5, self.next_scan, self.next_db_retry]
+        if self.database is None and not self.app_id:
+            candidates.append(self.next_db_retry)
+        if self.own is not None:
+            if self.own.state == "wait_retry":
+                candidates.append(self.own.retry_at)
+            if self.own.deadline is not None:
+                candidates.append(self.own.deadline)
+        for proxy in self.proxies:
+            if proxy.deadline is not None:
+                candidates.append(proxy.deadline)
+            if proxy.close_deadline is not None:
+                candidates.append(proxy.close_deadline)
+            up = proxy.upstream
+            if up is not None and up.deadline is not None:
+                candidates.append(up.deadline)
+            if proxy.pending is not None and proxy.rate_times:
+                candidates.append(proxy.rate_times[0] + RATE_WINDOW)
+        future = [when - now for when in candidates if when > now]
+        return min([0.5] + future) if future else 0.0
+
+    def _signal_ready(self):
+        if self.ready_fd is None or self.ready_written:
+            return
+        self.ready_written = True
+        try:
+            os.write(self.ready_fd, b"ready\n")
+        except OSError:
+            pass
+        try:
+            os.close(self.ready_fd)
+        except OSError:
+            pass
+        self.ready_fd = None
+
+    def _setup(self):
+        if self.mode == "full" and self.listen_path:
+            try:
+                self._setup_listener()
+            except OSError as error:
+                log(f"cannot listen on {self.listen_path}: {error}")
+                self.listener = None
+        # Once listening (or, in detect mode, at the start).
+        self._signal_ready()
+
+    def run(self):
+        def stop(_signum, _frame):
+            self.stop = True
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        self._setup()
+        try:
+            while not self.stop:
+                if os.getppid() != self.parent_pid:
+                    break                # the process that started us is gone
+                now = time.monotonic()
+                self._load_database_if_needed(time.time())
+                if now >= self.next_scan:
+                    self._scan()
+                    self.next_scan = time.monotonic() + SCAN_INTERVAL
+                self._reconcile_own(now)
+                self._check_timeouts(now)
+                timeout = self._next_timeout(time.monotonic())
+                try:
+                    events = self.sel.select(timeout)
+                except (OSError, InterruptedError):
+                    continue
+                for key, mask in events:
+                    kind, obj = key.data
+                    now = time.monotonic()
+                    if kind == "listen":
+                        self._accept_clients(now)
+                    elif kind == "own":
+                        if obj.dead:
+                            continue
+                        if mask & selectors.EVENT_WRITE:
+                            self._own_writable(obj, now)
+                        if not obj.dead and obj.sock is not None \
+                                and mask & selectors.EVENT_READ:
+                            self._own_readable(obj, now)
+                    elif kind == "client":
+                        if obj.dead:
+                            continue
+                        if mask & selectors.EVENT_WRITE:
+                            self._client_writable(obj)
+                        if not obj.dead and obj.client_sock is not None \
+                                and mask & selectors.EVENT_READ:
+                            self._client_readable(obj, now)
+                    elif kind == "proxy_up":
+                        if obj.dead or obj.proxy.dead:
+                            continue
+                        if mask & selectors.EVENT_WRITE:
+                            self._proxy_up_writable(obj.proxy, obj, now)
+                        if not obj.dead and not obj.proxy.dead \
+                                and obj.sock is not None \
+                                and mask & selectors.EVENT_READ:
+                            self._proxy_up_readable(obj.proxy, obj, now)
+        finally:
+            self._shutdown()
+        return 0
+
+    def _shutdown(self):
+        # Clear our own activity if we can still reach the client; a
+        # client's upstream closes with the socket, which clears its.
+        up = self.own
+        if up is not None and up.sock is not None and up.ready \
+                and up.activity_active:
+            up.out += encode_frame(OP_FRAME, {
+                "cmd": "SET_ACTIVITY",
+                "args": {"pid": os.getpid()},
+                "nonce": str(uuid.uuid4()),
+            })
+            up.activity_active = False
+            deadline = time.monotonic() + 1.0
+            while up.out and time.monotonic() < deadline:
+                try:
+                    sent = up.sock.send(up.out)
+                except (BlockingIOError, InterruptedError):
+                    try:
+                        select.select([], [up.sock], [], 0.1)
+                    except (OSError, ValueError):
+                        break
+                    continue
+                except OSError:
+                    break
+                if sent <= 0:
+                    break
+                del up.out[:sent]
+        for key in list(self.sel.get_map().values()):
+            fileobj = key.fileobj
+            try:
+                self.sel.unregister(fileobj)
+            except (KeyError, ValueError, OSError):
+                pass
+            try:
+                fileobj.close()
+            except (OSError, AttributeError):
+                pass
+        for proxy in self.proxies:
+            for sock in (proxy.client_sock,
+                         proxy.upstream.sock if proxy.upstream else None):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        if self.own is not None and self.own.sock is not None:
+            try:
+                self.own.sock.close()
+            except OSError:
+                pass
+        if self.listener is not None:
+            try:
+                self.listener.close()
+            except OSError:
+                pass
+        try:
+            self.sel.close()
+        except OSError:
+            pass
+        if self.listen_path and self.listen_identity is not None:
+            try:
+                info = os.stat(self.listen_path)
+                if stat.S_ISSOCK(info.st_mode) \
+                        and (info.st_dev, info.st_ino) == self.listen_identity:
+                    os.unlink(self.listen_path)
+            except OSError:
+                pass
+
+
+
+def _probe(path, app_id):
+    """What the Discord client at PATH answers. With an application ID, a
+    handshake: READY, or the reason it closed, and how long that took.
+    Without one, only a ping. Nothing is set either way."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+    sock.settimeout(READY_TIMEOUT + 5)
+    started = time.monotonic()
+    def took():
+        return f"after {time.monotonic() - started:.1f} s"
+    try:
+        sock.connect(path)
+        if app_id:
+            sock.sendall(encode_frame(OP_HANDSHAKE, {"v": 1, "client_id": app_id}))
+        else:
+            sock.sendall(encode_frame(OP_PING, b"1"))
+        reader = FrameReader()
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                return f"closed the connection without an answer {took()}"
+            for opcode, payload in reader.feed(data):
+                text = payload[:300].decode("utf-8", "replace")
+                if opcode == OP_PONG:
+                    return "answers (no game detected to try a handshake with)"
+                if opcode == OP_CLOSE:
+                    return f"refused application ID {app_id} {took()}: {text}"
+                try:
+                    message = parse_frame_json(payload)
+                except (ValueError, UnicodeDecodeError):
+                    message = None
+                # READY carries the account's user record: never printed.
+                if opcode == OP_FRAME and isinstance(message, dict) \
+                        and message.get("evt") == "READY":
+                    return f"accepts application ID {app_id} ({took()})"
+                event = message.get("evt") if isinstance(message, dict) else None
+                return f"answered with opcode {opcode}, event {event!r} {took()}"
+    except socket.timeout:
+        return f"no answer to the handshake for application ID {app_id} {took()}"
+    except (OSError, ProtocolError) as error:
+        return f"no answer ({error}) {took()}"
+    finally:
+        sock.close()
+
+
+def diagnose(bridge):
+    """--diagnose: print what the helper would see, once, and change nothing."""
+    def out(text):
+        print(text, flush=True)
+    out(f"sandbox-attach --list ({bridge.attach_cmd}):")
+    try:
+        listing = subprocess.run([bridge.attach_cmd, "--list"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, timeout=30,
+                                 check=False).stdout
+    except (OSError, subprocess.TimeoutExpired) as error:
+        listing = f"(could not run it: {error})"
+    out("  " + listing.strip().replace("\n", "\n  "))
+    bridge._find_root()
+    app_ids = []
+    if bridge.root_pid is None:
+        out(f"no running sandbox named {bridge.name}")
+    elif bridge.app_id:
+        out(f"sandbox {bridge.name}: pid {bridge.root_pid}; application ID {bridge.app_id} "
+            "from the preferences, no detection")
+        app_ids.append(bridge.app_id)
+    else:
+        out(f"sandbox {bridge.name}: pid {bridge.root_pid}")
+        database = load_database(bridge.db_cache_path, bridge.vesktop_path)
+        if database is None:
+            out("no detectable-games list could be loaded or downloaded")
+        else:
+            out(f"detectable-games list: {len(database.games)} games from {database.source}")
+            pids = collect_descendants(bridge.root_pid, bridge.proc_root)
+            out(f"{len(pids)} processes in the sandbox:")
+            for pid in pids:
+                try:
+                    exe = read_link(bridge.proc_root, pid, "exe")
+                except OSError as error:
+                    exe = f"(exe unreadable: {error.strerror})"
+                argv = read_argv(bridge.proc_root, pid)
+                first = argv[0] if argv else ""
+                out(f"  {pid}: {exe}" + (f"  argv[0]: {first[:160]}" if first != exe else ""))
+                if is_wine_loader(base_name(normalize_path(exe))):
+                    mapped = mapped_executables(bridge.proc_root, pid)
+                    try:
+                        os.close(os.open(os.path.join(bridge.proc_root, str(pid), "maps"), os.O_RDONLY))
+                        readable = ""
+                    except OSError as error:
+                        readable = f" (maps unreadable: {error.strerror})"
+                    out(f"      .exe (loaded, or beside a Unity NAME_Data folder): {', '.join(mapped) or 'none'}{readable}")
+            processes = list_processes(database, bridge.proc_root, pids)
+            if not processes:
+                out("none of them has an executable name that is in the list")
+            for process in processes:
+                game = database.match(process)
+                out(f"  candidate {process.path}: " +
+                    (f"{game.name} (application ID {game.id})" if game else "no rule matches its path"))
+            for game, _process in detect_games(database, processes):
+                app_ids.append(game.id)
+    out("Discord client sockets:")
+    seen = False
+    for path in bridge.targets:
+        if not os.path.exists(path):
+            continue
+        seen = True
+        if bridge._excluded(path):
+            out(f"  {path}: skipped (a sandbox's own socket)")
+            continue
+        out(f"  {path}: {_probe(path, app_ids[0] if app_ids else None)}")
+    if not seen:
+        out(f"  none of the {len(bridge.targets)} usual paths exists (first: {bridge.targets[0]})")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="sandbox-discord-bridge",
+        description="Report a sandbox's game to the desktop Discord client; "
+                    "in full mode also filter the game's own IPC socket.")
+    parser.add_argument("--name", required=True, help="the sandbox's name")
+    parser.add_argument("--mode", choices=("detect", "full"))
+    parser.add_argument("--diagnose", action="store_true",
+                        help="print what the helper sees for the running sandbox NAME -- its "
+                             "processes, the match, the Discord sockets -- and exit; sets nothing")
+    parser.add_argument("--app-id", help="Discord application id, 17-20 digits; "
+                                         "empty means detect from the process list")
+    parser.add_argument("--listen", help="full mode: the socket to create inside the sandbox")
+    parser.add_argument("--ready-fd", type=int,
+                        help="write 'ready' to this fd once listening (or at start in detect mode), then close it")
+    parser.add_argument("--attach-cmd",
+                        help="sandbox-attach to run with --list (default: beside this script, then PATH)")
+    parser.add_argument("--target", action="append", dest="targets",
+                        help="a Discord client socket to try, in order (repeatable)")
+    parser.add_argument("--db-cache", help="cache file for the detectable-games database")
+    args = parser.parse_args(argv)
+
+    if args.mode is None and not args.diagnose:
+        parser.error("--mode is required")
+    if args.app_id is not None and not APP_ID_RE.fullmatch(args.app_id):
+        parser.error("--app-id must be 17 to 20 decimal digits")
+    if args.mode == "detect" and args.listen:
+        parser.error("--listen is only valid with --mode full")
+    if args.ready_fd is not None and args.ready_fd < 0:
+        parser.error("--ready-fd must not be negative")
+
+    bridge = Bridge(
+        name=args.name,
+        mode=args.mode or "detect",
+        app_id=args.app_id or None,
+        listen_path=args.listen,
+        ready_fd=args.ready_fd,
+        attach_cmd=args.attach_cmd,
+        targets=args.targets,
+        db_cache_path=args.db_cache,
+    )
+    if args.diagnose:
+        return diagnose(bridge)
+    try:
+        return bridge.run()
+    except Exception as error:           # never make the game fail
+        log(str(error))
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

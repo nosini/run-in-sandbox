@@ -7272,6 +7272,157 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.env["DISPLAY"] = ":123"
         return json.loads(self.cli(*options, self.game, "/bin/true").stdout)
 
+    def discord_scripts(self):
+        """A sandbox-game in a temp folder, with a stand-in Discord helper
+        beside it: the stand-in records its arguments and PID, and when
+        given --ready-fd it makes the --listen socket and writes ready.
+        Beside the script is where helper() looks first, so the stand-in
+        is the one a launch runs, bridge or no bridge in the checkout."""
+        scripts = self.base / "discord-scripts"
+        scripts.mkdir(exist_ok=True)
+        for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
+                     "sandbox-landlock", "sandbox-attach"):
+            shutil.copy2(ROOT / name, scripts / name)
+        log = self.base / "discord-helper.log"
+        self.env["DISCORD_STUB_LOG"] = str(log)
+        stub = scripts / "sandbox-discord-bridge"
+        stub.write_text(
+            "#!/usr/bin/env -S python3 -I\n"
+            "import os, socket, sys, time\n"
+            "with open(os.environ['DISCORD_STUB_LOG'], 'a', encoding='utf-8') as f:\n"
+            "    f.write('%d %s\\n' % (os.getpid(), ' '.join(sys.argv[1:])))\n"
+            "args = sys.argv[1:]\n"
+            "listener = None\n"
+            "if '--listen' in args:\n"
+            "    listener = socket.socket(socket.AF_UNIX)\n"
+            "    listener.bind(args[args.index('--listen') + 1])\n"
+            "    listener.listen(1)\n"
+            "if '--ready-fd' in args:\n"
+            "    fd = int(args[args.index('--ready-fd') + 1])\n"
+            "    os.write(fd, b'ready\\n')\n"
+            "    os.close(fd)\n"
+            "while True:\n"
+            "    time.sleep(0.05)\n", encoding="utf-8")
+        stub.chmod(0o755)
+        return scripts / "sandbox-game", log
+
+    def discord_recorded(self, *options):
+        """Record bwrap's arguments for a launch of the copied sandbox-game."""
+        script, log = self.discord_scripts()
+        bindir = self.base / "bin"
+        bindir.mkdir(exist_ok=True)
+        recorder = bindir / "bwrap"
+        recorder.write_text('#!/usr/bin/python3\nimport json,sys\n'
+                            'if sys.argv[1:] == ["--help"]: print("--overlay")\n'
+                            'else: print(json.dumps(sys.argv[1:]))\n')
+        recorder.chmod(0o755)
+        gs = bindir / "gamescope"
+        gs.write_text("#!/bin/sh\nexit 99\n")
+        gs.chmod(0o755)
+        self.env["PATH"] = str(bindir) + ":/usr/bin:/bin"
+        if not (self.runtime / "wayland-0").exists():
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(str(self.runtime / "wayland-0"))
+            self.addCleanup(sock.close)
+        self.env["WAYLAND_DISPLAY"] = "wayland-0"
+        self.env["DISPLAY"] = ":123"
+        result = subprocess.run([str(script), *options, str(self.game), "/bin/true"],
+                                env=self.env, capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout), log
+
+    def discord_calls(self, log):
+        if not log.exists():
+            return []
+        calls = []
+        for line in log.read_text(encoding="utf-8").splitlines():
+            pid, rest = line.split(" ", 1)
+            calls.append((int(pid), rest.split()))
+        return calls
+
+    def assert_discord_helper_gone(self, pid):
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+            time.sleep(0.05)
+        self.fail(f"Discord helper {pid} is still running")
+
+    def test_discord_flags_are_checked_before_anything_starts(self):
+        app_id = "123456789012345678"
+        cases = [
+            (("--discord", "whenever"), "--discord must be off, detect or full"),
+            (("--discord=whenever",), "--discord must be off, detect or full"),
+            (("--discord",), "--discord needs off, detect or full"),
+            (("--discord", "detect", "--discord-app-id", "123"),
+             "--discord-app-id must be a Discord application ID: 17 to 20 digits"),
+            (("--discord", "full", "--discord-app-id=12345678901234567890x"),
+             "--discord-app-id must be a Discord application ID: 17 to 20 digits"),
+            (("--discord", "detect", "--discord-app-id="),
+             "--discord-app-id must be a Discord application ID: 17 to 20 digits"),
+            (("--discord-app-id", app_id), "it needs --discord detect or full"),
+            (("--discord", "off", "--discord-app-id", app_id),
+             "it needs --discord detect or full"),
+        ]
+        for options, message in cases:
+            with self.subTest(options=options):
+                result = self.cli(*options, "--headless", self.game, "/bin/true",
+                                  check=False)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_discord_helper_runs_and_full_binds_its_socket(self):
+        app_id = "123456789012345678"
+        dest = f"{self.runtime}/discord-ipc-0"
+
+        def pairs(args):
+            return list(zip(args, args[1:]))
+
+        def binds(args):
+            return [(args[i + 1], args[i + 2]) for i, a in enumerate(args)
+                    if a == "--ro-bind"]
+
+        def value(argv, option):
+            return argv[argv.index(option) + 1] if option in argv else None
+
+        # Full, under gamescope: the helper is started early enough to
+        # make its socket, bwrap binds it where clients look, and the
+        # inner Landlock domain may connect to that one socket.
+        args, log = self.discord_recorded("--discord", "full",
+                                          "--discord-app-id", app_id)
+        (pid, argv), = self.discord_calls(log)
+        self.assertEqual(value(argv, "--name"), "game")
+        self.assertEqual(value(argv, "--mode"), "full")
+        self.assertEqual(value(argv, "--app-id"), app_id)
+        listen = value(argv, "--listen")
+        self.assertTrue(listen.endswith("/discord-ipc-0"), argv)
+        self.assertIsNotNone(value(argv, "--ready-fd"), argv)
+        self.assertTrue(value(argv, "--attach-cmd").endswith("/sandbox-attach"), argv)
+        self.assertIn((listen, dest), binds(args))
+        self.assertIn(("--ro", dest), pairs(args))
+        self.assertIn(("--unix-connect", dest), pairs(args))
+        self.assert_discord_helper_gone(pid)
+        log.unlink()
+
+        # Detect: the helper runs, with no socket and nothing bound.
+        args, log = self.discord_recorded("--discord", "detect")
+        (pid, argv), = self.discord_calls(log)
+        self.assertEqual(value(argv, "--mode"), "detect")
+        self.assertNotIn("--listen", argv)
+        self.assertNotIn("--app-id", argv)
+        self.assertNotIn(dest, [dst for _, dst in binds(args)])
+        self.assert_discord_helper_gone(pid)
+        log.unlink()
+
+        # Off, the default spelled out: no helper runs at all.
+        args, log = self.discord_recorded("--discord", "off")
+        self.assertEqual(self.discord_calls(log), [])
+        self.assertNotIn(dest, [dst for _, dst in binds(args)])
+
     def test_old_overlay_layers_move_under_overlay_intact(self):
         capture = self.home / "game-sandboxes" / "game"
         (capture / "rw" / "bin").mkdir(parents=True)
@@ -7757,6 +7908,8 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.assertIn("systemd-run --help 2>/dev/null 4<&-", probe)
         self.assertIn("14<&- 18>&- 19<&- 20<&- 21<&-)", probe)
         self.assertIn("4<&- 5<&- 6<&- 7<&- 8<&- 9<&- 14<&- 18>&- 19<&- 20<&- 21<&-", probe)
+        discord = source.split('python3 -I "$DISCORD_HELPER"', 1)[1].split("\n    DISCORD_PID=$!", 1)[0]
+        self.assertIn("4<&- 5<&- 6<&- 7<&- 8<&- 9<&- 14<&- 18>&- 19<&- 20<&- 21<&-", discord)
 
     def test_invalid_separate_uid_is_refused(self):
         capture = self.home / "game-sandboxes" / "bad-uid"
