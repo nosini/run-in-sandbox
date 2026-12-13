@@ -580,6 +580,8 @@ class GetRuntimeTests(unittest.TestCase):
         tool = importlib.util.module_from_spec(
             importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(tool)
+        handler = next(h for h in tool._opener().handlers
+                       if isinstance(h, urllib.request.HTTPRedirectHandler))
         for old, new, allowed in [("HTTPS://a.test/x", "http://b.test/y", False),
                                   ("https://a.test/x", "HTTPS://b.test/y", True),
                                   ("http://a.test/x", "https://b.test/y", True),
@@ -587,7 +589,7 @@ class GetRuntimeTests(unittest.TestCase):
                                   ("http://a.test/x", "ftp://b.test/y", False),
                                   ("http://a.test/x", "data:,x", False)]:
             with self.subTest(f"{old} -> {new}"):
-                redirect = lambda: tool.NoDowngrade().redirect_request(
+                redirect = lambda: handler.redirect_request(
                     urllib.request.Request(old), None, 302, "Found", {}, new)
                 if allowed:
                     self.assertEqual(redirect().full_url, new)
@@ -1084,6 +1086,39 @@ class GetRuntimeTests(unittest.TestCase):
                 self.assertRaises(tool.Failure) as caught:
             tool.game_need(str(folder))
         self.assertIn("exited 4", str(caught.exception))
+
+    def test_query_modes_do_not_load_the_download_stack(self):
+        script = """
+import runpy, sys
+sys.argv = sys.argv[1:]
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+finally:
+    for module in ("http.client", "urllib.error", "urllib.request"):
+        if module in sys.modules:
+            print("unexpected import", module, file=sys.stderr)
+"""
+        other = self.base / "Other"
+        other.mkdir()
+        for args, code in ((("--list",), 0), (("--needs", str(other)), 3),
+                           (("--remove", str(other)), 1)):
+            with self.subTest(args):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-c", script, str(ROOT / "sandbox-get-runtime"), *args],
+                    env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertNotIn("unexpected import", result.stderr)
+
+    def test_list_sources_the_game_library_once(self):
+        self.assertEqual(self.run_tool("kirikiri", str(self.kirikiri_binary())).returncode, 0)
+        tool = self.load_tool()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(tool, "lib", wraps=tool.lib) as lib:
+            found = tool.installed()
+        lib.assert_called_once()
+        self.assertIn(dict(engine="kirikiri", version="local", status="ready",
+                           kind="binary", folder=str(self.data / "kirikiri"),
+                           removable=True), found)
 
     def test_list_and_remove_only_touch_their_own_folders(self):
         self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))

@@ -62,8 +62,8 @@ import base64
 import bz2
 import contextlib
 import errno
+import functools
 import hashlib
-import http.client
 import io
 import json
 import os
@@ -75,9 +75,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import urllib.error
-import urllib.parse
-import urllib.request
 import zipfile
 import zlib
 from pathlib import Path
@@ -130,42 +127,53 @@ class Failure(Exception):
 # ---- HTTP -------------------------------------------------------------------
 
 def scheme(url):
+    import urllib.parse
     return urllib.parse.urlsplit(url).scheme.lower()
 
 
-class NoDowngrade(urllib.request.HTTPRedirectHandler):
-    """Follow redirects to HTTP(S) only, and never from HTTPS to HTTP."""
+@functools.cache
+def _opener():
+    """Load the HTTP stack only when downloading a runtime."""
+    import urllib.error
+    import urllib.request
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # newurl is already joined with the request's URL.
-        allowed = ("https",) if scheme(req.full_url) == "https" else ("http", "https")
-        if scheme(newurl) not in allowed:
-            raise urllib.error.HTTPError(newurl, code, f"redirect to {scheme(newurl)}: refused",
-                                         headers, fp)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+    class NoDowngrade(urllib.request.HTTPRedirectHandler):
+        """Follow redirects to HTTP(S) only, and never from HTTPS to HTTP."""
 
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            # newurl is already joined with the request's URL.
+            allowed = ("https",) if scheme(req.full_url) == "https" else ("http", "https")
+            if scheme(newurl) not in allowed:
+                raise urllib.error.HTTPError(newurl, code,
+                                             f"redirect to {scheme(newurl)}: refused",
+                                             headers, fp)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-# Only HTTP(S): build_opener would add file:, ftp: and data: handlers too.
-OPENER = urllib.request.OpenerDirector()
-for handler in (urllib.request.ProxyHandler(), urllib.request.UnknownHandler(),
-                urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(),
-                urllib.request.HTTPDefaultErrorHandler(), NoDowngrade(),
-                urllib.request.HTTPErrorProcessor()):
-    OPENER.add_handler(handler)
+    # Only HTTP(S): build_opener would add file:, ftp: and data: too.
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.ProxyHandler(), urllib.request.UnknownHandler(),
+                    urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(),
+                    urllib.request.HTTPDefaultErrorHandler(), NoDowngrade(),
+                    urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener
 
 
 def request(url, headers=None):
+    import http.client
+    import urllib.request
     try:
         if scheme(url) not in ("http", "https"):
             raise Failure(f"{url}: only HTTP and HTTPS downloads are made")
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
-        return OPENER.open(req, timeout=TIMEOUT)
+        return _opener().open(req, timeout=TIMEOUT)
     except (ValueError, http.client.HTTPException) as e:
         raise Failure(f"{url}: not a usable download address or answer: {e}") from None
 
 
 def read_body(response, size):
     """RESPONSE.read(SIZE), a body cut short being a Failure."""
+    import http.client
     try:
         return response.read(size)
     except http.client.HTTPException as e:
@@ -182,6 +190,7 @@ def read_capped(response, limit, url):
 
 def fetch_bytes(url, limit=MAX_TEXT):
     """The body of URL as bytes, or None when the server says 404."""
+    import urllib.error
     try:
         with request(url) as response:
             return read_capped(response, limit, url)
@@ -234,6 +243,7 @@ class RangeFile(io.RawIOBase):
     is all that is fetched."""
 
     def __init__(self, url, label):
+        import urllib.error
         self.url = url
         try:
             with request(url, {"Range": "bytes=0-0"}) as response:
@@ -326,6 +336,7 @@ class RangeFile(io.RawIOBase):
 
 def download(url, dest, label):
     """URL into the file DEST; returns its SHA-256, or None on a 404."""
+    import urllib.error
     digest = hashlib.sha256()
     try:
         response = request(url)
@@ -795,6 +806,15 @@ def safe_members(archive, dest, tops):
         yield member
 
 
+def sdk_filter(member, destination):
+    # The data filter discards directory permissions. Keep the restricted,
+    # owner-writable mode safe_members set instead of inheriting the umask.
+    filtered = tarfile.data_filter(member, destination)
+    if filtered.isdir():
+        filtered.mode = member.mode
+    return filtered
+
+
 def get_renpy(text):
     if not re.fullmatch(r"[0-9]{1,9}(\.[0-9]{1,9}){1,3}", text):
         raise Failure(f"not a Ren'Py version: {text!r} (for example 8.3.7 or 7.3.5)")
@@ -847,7 +867,7 @@ def get_renpy(text):
         unpacked = stage / "unpacked"
         unpacked.mkdir()
         tops = set()
-        extra = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+        extra = {"filter": sdk_filter} if hasattr(tarfile, "data_filter") else {}
         with bz2.BZ2File(archive_path, "rb") as compressed, \
                 tarfile.open(fileobj=LimitedReader(compressed), mode="r:") as archive:
             archive.extractall(unpacked, members=safe_members(archive, unpacked, tops), **extra)
@@ -975,6 +995,7 @@ def verify_kirikiri_checksums(tag, sums_bytes, sigs, stage):
 def latest_kirikiri():
     """The latest krkrsdl3 release for this machine:
     (tag, asset_name, binary_url, sums_url, sig_urls)."""
+    import urllib.error
     base = (os.environ.get("SANDBOX_KIRIKIRI_RELEASES") or KIRIKIRI_RELEASES).rstrip("/")
     url = f"{base}/latest"
     try:
@@ -1151,6 +1172,8 @@ done
 renpy_sdks | while IFS= read -r d; do
     printf 'renpy\t%s\tsdk\tsdk\t%s\n' "$(renpy_version "$d" || true)" "$d"
 done
+printf '\0'
+find_kirikiri_runtime || true
 '''
 
 
@@ -1171,6 +1194,8 @@ def installed():
     status, kind, folder (a template folder, an SDK, or an editor binary)
     and removable."""
     _, out = lib(LIST_QUERY)
+    # Keep the single krkrsdl3 path separate from the tabular records.
+    out, _, runtime = out.partition("\0")
     found = []
     for line in out.splitlines():
         fields = line.split("\t")
@@ -1181,8 +1206,6 @@ def installed():
         found.append(dict(engine=engine, version=version, status=status, kind=kind,
                           folder=folder, removable=removable(folder)))
     # Wherever sandbox-game would find it: $KRKRSDL3 and PATH too.
-    _, out = lib("find_kirikiri_runtime || true")
-    runtime = out.strip()
     if runtime:
         folder = os.path.dirname(os.path.abspath(runtime))
         ours = os.path.basename(runtime) == "krkrsdl3" \
@@ -1278,7 +1301,9 @@ def main(argv):
     except Failure as e:
         print(f"sandbox-get-runtime: {e}", file=sys.stderr)
         return 1
-    except (urllib.error.URLError, OSError, zipfile.BadZipFile, tarfile.TarError) as e:
+    # urllib.error.URLError is an OSError, and is deliberately not named
+    # here: query paths must not import urllib even to handle an error.
+    except (OSError, zipfile.BadZipFile, tarfile.TarError) as e:
         if query_only:
             print(f"sandbox-get-runtime: {e}", file=sys.stderr)
         else:

@@ -881,6 +881,68 @@ wait
         entry.update(selection=str(self.home / "absent/Original game"), directory=str(self.home / "absent/Original game"))
         self.assertEqual(self.library.find_game_folders([entry]), {entry["name"]: []})
 
+    def test_folder_index_reuses_listings_and_names_until_a_nested_move(self):
+        root = self.home / "Games"
+        nested = root / "Shelf/Series"
+        nested.mkdir(parents=True)
+        (root / "Other").mkdir()
+        self.library.save_game_folders([root])
+        self.library.capture("find-me").mkdir(parents=True)
+        entry = self.library.entry("find-me")
+        self.assertEqual(self.library.find_game_folders([entry]), {"find-me": []})
+
+        other = core.Library(self.library.backend, ROOT, self.library.launcher,
+                             home=self.home, config=self.library.config)
+        with patch.object(os, "scandir", wraps=os.scandir) as scan, \
+                patch.object(other, "sandbox_names", wraps=other.sandbox_names) as names:
+            self.assertEqual(other.find_game_folders([entry]), {"find-me": []})
+            scan.assert_not_called()
+            names.assert_not_called()
+            (nested / "Unrelated").mkdir()
+            self.assertEqual(other.find_game_folders([entry]), {"find-me": []})
+            scan.assert_called_once_with(nested)
+            names.assert_called_once_with(["Unrelated"])
+
+        moved = self.native_game(nested / "Find Me")
+        updated, = other.refresh()
+        self.assertEqual(updated["directory"], str(moved))
+        moved.rename(nested / "Moved")
+        self.assertEqual(other.find_game_folders([updated]), {"find-me": []})
+
+    def test_folder_index_rescan_and_bad_cache(self):
+        root = self.home / "Games"
+        game = self.native_game(root / "Find Me")
+        self.library.capture("find-me").mkdir(parents=True)
+        self.library.save_game_folders([root])
+        entry = self.library.entry("find-me")
+        for _ in range(2):
+            self.assertEqual(self.library.find_game_folders([entry]), {"find-me": [str(game)]})
+            self.library.folder_index.write_text("{")
+        self.library.entries(rescan=True)
+        self.assertFalse(self.library.folder_index.exists())
+        self.library.folder_index.mkdir()
+        self.assertEqual(self.library.find_game_folders([entry]), {"find-me": [str(game)]})
+
+    def test_folder_index_rechecks_leaf_and_name_map(self):
+        helpers = self.home / "helpers"
+        helpers.mkdir()
+        script = helpers / "sandbox-game-lib"
+        shutil.copyfile(ROOT / "sandbox-game-lib", script)
+        self.library.helpers = helpers
+        self.library.capture("alias").mkdir(parents=True)
+        entry = self.library.entry("alias")
+        root = self.home / "Games"
+        game = self.native_game(root / "Shelf/Series/Find Me")
+        self.library.save_game_folders([root])
+        self.assertEqual(self.library.find_game_folders([entry]), {"alias": []})
+        script.write_text(script.read_text().replace('    # ["NIKKE"]="nikke"',
+                                                     '    ["Find Me"]="alias"'))
+        self.assertEqual(self.library.find_game_folders([entry]), {"alias": [str(game)]})
+        outside = self.home / "Outside"
+        game.rename(outside)
+        game.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(self.library.find_game_folders([entry]), {"alias": []})
+
     def test_overlapping_search_roots_each_get_their_full_search_depth(self):
         self.library.capture("find-me").mkdir(parents=True)
         entry, = self.library.entries()
@@ -1509,6 +1571,185 @@ wait
             self.elf(helpers / "Game.x86", machine=3)
             self.assertEqual(self.native_binaries(helpers), ["Game.x86"])
             self.assertEqual(self.native_binaries(game), ["Foo.x86_64", "Bigger"])
+
+    def test_refresh_batches_proton_and_reuses_only_unchanged_descriptions(self):
+        games = []
+        for name in ("first", "second"):
+            game = self.home / name
+            games.append(game)
+            game.mkdir()
+            (game / "Game.exe").write_bytes(b"MZ")
+            (self.library.capture(name) / "compat/pfx").mkdir(parents=True)
+            self.library.save_entry(dict(name=name, title=name, kind="existing",
+                                         selection=str(game), directory=str(game), engine="proton"))
+        with patch.object(self.library, "_describe_batch", wraps=self.library._describe_batch) as batch:
+            self.library.refresh()
+            batch.assert_called_once_with([(str(game), game.name) for game in games])
+
+        # Even another manager process reads the cache from the captures.
+        other = core.Library(self.library.backend, ROOT, self.library.launcher, home=self.home)
+        with patch.object(other, "_describe_batch", wraps=other._describe_batch) as batch:
+            other.refresh()
+            batch.assert_not_called()
+            (games[0] / "Game.exe").touch()
+            other.refresh()
+            batch.assert_called_once_with([(str(games[0]), "first")])
+            batch.reset_mock()
+            (games[1] / "www").mkdir()
+            (games[1] / "www/index.html").touch()
+            other.refresh()
+            batch.assert_called_once_with([(str(games[1]), "second")])
+            self.assertEqual(other.entry("second")["engine"], "nwjs")
+
+    def test_runtime_batch_rechecks_installed_engine_and_manual_rescan(self):
+        data = self.home / "data"
+        runtime = data / "kirikiri/krkrsdl3"
+        for name in ("one", "two"):
+            game = self.home / name
+            game.mkdir()
+            (game / "startup.tjs").write_text("// start")
+            (game / "Game.exe").write_bytes(b"MZ")
+            self.library.capture(name).mkdir(parents=True)
+            self.library.save_entry(dict(name=name, title=name, kind="existing",
+                                         selection=str(game), directory=str(game), engine="proton"))
+        with patch.dict(os.environ, HOME=str(self.home), XDG_DATA_HOME=str(data),
+                        KRKRSDL3="", PATH="/usr/bin:/bin"), \
+                patch.object(self.library, "_describe_batch", wraps=self.library._describe_batch) as batch:
+            def check(engine, calls, rescan=False):
+                entries = self.library.entries(rescan=rescan)
+                self.assertEqual(self.library.runtimes(entries), [self.library.RUNTIMES[engine]] * 2)
+                self.assertEqual(batch.call_count, calls)
+
+            check("proton", 1)
+            check("proton", 1)
+            check("proton", 2, rescan=True)
+            runtime.parent.mkdir(parents=True)
+            runtime.touch(mode=0o755)
+            check("kiri", 3)
+            check("kiri", 3)
+            runtime.unlink()
+            check("proton", 4)
+
+    def test_describe_batch_isolates_failures_in_one_bash_call(self):
+        # A stub sandbox-game-lib: *bad* selections fail in game_engine,
+        # after it tries to read stdin -- which must not take the next pair.
+        helpers = self.home / "helpers"
+        helpers.mkdir()
+        (helpers / "sandbox-game-lib").write_text(r'''
+printf 'sourced\n' >> "$DESCRIBE_MARKER"
+resolve_selection() {
+    R_GAMEDIR="$1"
+}
+game_engine() {
+    IFS= read -r -d '' stolen || true
+    case "$1" in
+        *bad*) return 1 ;;
+        *) R_ENGINE=fake ;;
+    esac
+}
+renpy_without_wayland() {
+    case "$1" in
+        *renpy*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+godot_without_wayland() { return 1; }
+is_dotnet() {
+    case "$1" in
+        *dotnet*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+has_windows_exe() {
+    case "$1" in
+        *windows*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+''')
+        marker = self.home / "sourced"
+        library = core.Library(ROOT / "sandbox-game", helpers, ROOT / "Sandbox game",
+                               home=self.home, config=self.home / "config", data=self.home / "data")
+        pairs = [("/games/renpy dotnet windows", "good"), ("/games/bad", "bad"),
+                 ("/games/plain", "plain")]
+        with patch.dict(os.environ, {"DESCRIBE_MARKER": str(marker)}), \
+                patch.object(core.subprocess, "run", wraps=core.subprocess.run) as run:
+            self.assertEqual(library._describe_batch([]), [])
+            result = library._describe_batch(pairs)
+        self.assertEqual(result, [
+            dict(directory="/games/renpy dotnet windows", engine="fake", renpy_x11=True,
+                 dotnet=True, can_proton=True),
+            None,
+            dict(directory="/games/plain", engine="fake", renpy_x11=False,
+                 dotnet=False, can_proton=False)])
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["timeout"], 20 * len(pairs))
+        self.assertEqual(marker.read_text(), "sourced\n")
+
+    def test_describe_raises_called_process_error_when_batch_fails(self):
+        selection = self.home / "Games/Game"
+        info = dict(directory=str(selection), engine="native", renpy_x11=False,
+                    dotnet=False, can_proton=False)
+        with patch.object(self.library, "_describe_batch", return_value=[info]) as batch:
+            self.assertEqual(self.library.describe(selection, "game"), info)
+        batch.assert_called_once_with([(str(selection), "game")])
+        with patch.object(self.library, "_describe_batch", return_value=[None]):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.library.describe(selection, "game")
+
+    def test_describe_batch_preserves_odd_paths(self):
+        games = [self.native_game(self.home / "Games" / name) for name in (
+            "Odd $Game `tick` 'single' \"double\" \\back %s",
+            "Line\nBreak\tTab",
+            "-Dash Game",
+            "Trailing ",
+        )]
+        bad_bytes = Path(os.fsdecode(os.path.join(
+            os.fsencode(self.home / "Games"), b"Bad \xff\xfe Name")))
+        games.append(self.native_game(bad_bytes))
+        windows = self.home / "Games" / "Windows $offer\nLine"
+        windows.mkdir(parents=True)
+        (windows / "Game.exe").write_bytes(b"MZ")
+        pairs = [(str(game), "game") for game in games]
+        pairs.append((str(games[2] / "play.sh"), "launcher"))
+        pairs.append((str(windows / "Game.exe"), "windows"))
+        expected = [dict(directory=str(game), engine="native", renpy_x11=False,
+                         dotnet=False, can_proton=False) for game in games]
+        expected.append(dict(directory=str(games[2]), engine="native", renpy_x11=False,
+                             dotnet=False, can_proton=False))
+        expected.append(dict(directory=str(windows), engine="proton", renpy_x11=False,
+                             dotnet=False, can_proton=True))
+        result = self.library._describe_batch(pairs)
+        self.assertEqual(result, expected)
+        self.assertEqual(self.library.describe(bad_bytes, "game"), result[len(games) - 1])
+
+    def test_parallel_descriptions_overlap_and_preserve_order(self):
+        pairs = [(f"/games/{i}", f"game{i}") for i in range(9)]
+        barrier = threading.Barrier(4)
+
+        def fake(chunk):
+            barrier.wait(timeout=5)  # all four calls must overlap
+            return [dict(directory=selection, engine=name) for selection, name in chunk]
+
+        with patch.object(self.library, "_describe_batch", side_effect=fake) as batch:
+            result = self.library.descriptions(pairs)
+        self.assertEqual(sorted(len(call.args[0]) for call in batch.call_args_list), [2, 2, 2, 3])
+        self.assertEqual([(info["directory"], info["engine"]) for info in result], pairs)
+
+    def test_parallel_descriptions_failed_chunk_keeps_other_chunks(self):
+        pairs = [(f"/games/{i}", f"game{i}") for i in range(8)]
+
+        def fake(chunk):
+            if pairs[3] in chunk:
+                raise subprocess.TimeoutExpired("describe", 40)
+            return [None if name == "game0" else dict(directory=selection, engine=name)
+                    for selection, name in chunk]
+
+        with patch.object(self.library, "detection_files", side_effect=OSError("no fingerprint")), \
+                patch.object(self.library, "_describe_batch", side_effect=fake):
+            result = self.library.descriptions(pairs)
+        self.assertEqual([info and info["engine"] for info in result],
+                         [None, "game1", None, None, "game4", "game5", "game6", "game7"])
 
     def test_settings_keep_unknown_keys_and_defaults_separate(self):
         entry = self.library.create("game")

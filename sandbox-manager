@@ -457,13 +457,16 @@ def main():
             box.append(label)
             return label
 
-        def with_locations(self, entries):
+        def with_locations(self, entries, step):
             # Where each game lives, found here once rather than on every keystroke,
             # whether its folder is there, and what runs it: never looked at on
             # the main thread.
-            return [(entry, self.library.installation(entry), self.library.folder_state(entry),
-                     self.library.runtime(entry))
-                    for entry in entries]
+            with core.timed(f"{step} locations ({len(entries)} games)"):
+                locations = [(entry, self.library.installation(entry), self.library.folder_state(entry))
+                             for entry in entries]
+            with core.timed(f"{step} runtimes"):
+                runtimes = self.library.runtimes(entries)
+            return [(*location, runtime) for location, runtime in zip(locations, runtimes)]
 
         def show_count(self):
             count = f"{len(self.entries)} sandbox{'es' if len(self.entries) != 1 else ''}"
@@ -487,6 +490,10 @@ def main():
                     self.nwjs_list = None
             self.count.set_label("Refreshing library…")
             def loaded(located, error):
+                with core.timed("reload display"):
+                    display(located, error)
+
+            def display(located, error):
                 if self.reload_request is not request:
                     return
                 if error:
@@ -531,7 +538,11 @@ def main():
                     self.content.set_visible_child_name("empty")
                     self.window_title.set_title("Sandbox Manager")
                 self.poll(True)
-            self.work(lambda: self.with_locations(self.library.entries()), loaded)
+            def load():
+                with core.timed("reload entries"):
+                    entries = self.library.entries(rescan=rescan)
+                return self.with_locations(entries, "reload")
+            self.work(load, loaded)
 
         def refresh_runtimes(self, then=None):
             """What runs each game, read again without rebuilding the list or the
@@ -561,8 +572,10 @@ def main():
                 self.update_state()
                 if then:
                     then()
-            self.work(lambda: {name: (entry, self.library.runtime(entry))
-                               for name, entry in entries.items()}, done)
+            def load():
+                runtimes = self.library.runtimes(entries.values())
+                return {name: (entries[name], runtime) for name, runtime in zip(entries, runtimes)}
+            self.work(load, done)
 
         def search_folders(self):
             """Reconnect missing games found in the game folders, with the library
@@ -581,7 +594,7 @@ def main():
                     # Read again rather than shown as found: a game edited or
                     # located since the search started keeps those changes.
                     self.reload()
-            self.work(lambda: self.with_locations(self.library.refresh()), searched)
+            self.work(lambda: self.with_locations(self.library.refresh(), "refresh"), searched)
 
         def select_row(self, _, row):
             if row is None:

@@ -133,6 +133,14 @@ the same one the launcher goes by: the launcher does not tell XP, VX and
 VX Ace apart, nor MV and MZ. A game added by an older version has its engine
 detected once its folder is found, and keeps it.
 
+The manager caches engine detection in each sandbox's `detect.json`. Changes
+to the selected file, the top level of the game folder, or installed runtimes
+can trigger a new check. When four or more games need checking, the manager
+splits the work among four workers. After changes deeper in a game folder,
+**Refresh library** clears the detection cache and the folder index. To see
+how long each step takes, close the manager and start it from a terminal with
+`SANDBOX_MANAGER_TIMING=1 sandbox-manager`.
+
 Game icons are picked up from the selected executable's embedded icon or nearby
 PNG/ICO files. Extraction and image decoding run in a separate bwrap sandbox,
 and the manager caches a small PNG. No icon searches or downloads are made.
@@ -224,7 +232,10 @@ also lists the Proton and NW.js installs found.
 Open **Game folders…** in the manager menu to set default search locations for
 external games, then choose **Save and search**. On startup and library refresh,
 the manager shows the library straight away, then searches those locations
-and up to three folder levels below them for missing games in the background. A folder matches when `sandbox-game` would give it the same
+and up to three folder levels below them for missing games in the background.
+It reuses the names and listings of unchanged folders across launches,
+checking nested folders independently so moves below the top level are
+still found. A folder matches when `sandbox-game` would give it the same
 sandbox name as the game's original folder or, for older entries without a
 recorded location, as the sandbox itself (a sandbox named with `--name` cannot
 be matched this way). A folder that only one missing game matches, and no other

@@ -3,6 +3,7 @@
 No GTK imports here: every game and installer still runs through sandbox-game.
 Metadata lives outside the writable mounts handed to games.
 """
+import concurrent.futures
 import fcntl
 import json
 import hashlib
@@ -10,13 +11,16 @@ import os
 import re
 import selectors
 import shlex
+import shutil
 import signal
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -31,9 +35,26 @@ ICON_TIMEOUT = 5
 ICON_TMPFS_BYTES = 64 * 1024 * 1024
 
 
+@contextmanager
+def timed(step):
+    if os.environ.get("SANDBOX_MANAGER_TIMING") != "1":
+        yield
+        return
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        print(f"sandbox-manager: {step} {(time.perf_counter() - start) * 1000:.1f} ms",
+              file=sys.stderr)
+
+
 def safe_resolve(path, strict=False):
     """PATH resolved, or None when the filesystem cannot answer (a loop, EACCES)."""
     try:
+        # Since Python 3.13 non-strict resolve() also tolerates symlink
+        # loops. Only missing paths (e.g. unmounted drives) are wanted.
+        if not strict and hasattr(os.path, "ALLOW_MISSING"):
+            return Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
         return Path(path).resolve(strict=strict)
     except (OSError, RuntimeError):
         return None
@@ -164,6 +185,10 @@ class Library:
             os.environ.get("XDG_CONFIG_HOME") or self.home / ".config") / "sandbox-game"
         self.data = Path(data) if data is not None else Path(
             os.environ.get("XDG_DATA_HOME") or self.home / ".local/share")
+        cache = self.home / ".cache"
+        if home is None and os.environ.get("XDG_CACHE_HOME"):
+            cache = Path(os.environ["XDG_CACHE_HOME"])
+        self.folder_index = cache / "sandbox-game/folder-index.json"
         self.desktop = Path(desktop) if desktop is not None else None
         # Held briefly around each write, so each one is over what the last saved.
         self.lock = threading.RLock()
@@ -188,11 +213,23 @@ class Library:
         upper = capture / "overlay" / "rw"
         return upper if upper.exists() else capture / "rw"
 
-    def entries(self):
+    def entries(self, rescan=False):
         if not self.root.exists():
             return []
         entries = [self.load_entry(capture) for capture in self.root.iterdir()
                    if capture.is_dir() and not capture.is_symlink() and valid_name(capture.name)]
+        if rescan:
+            try:
+                self.folder_index.unlink(missing_ok=True)
+            except OSError:
+                pass
+            # Drop even descriptions only used later by Settings or the
+            # background search. The first lookup repopulates each one.
+            for entry in entries:
+                try:
+                    (self.capture(entry["name"]) / "detect.json").unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    pass
         return sorted(entries, key=lambda entry: entry["title"].casefold())
 
     def entry(self, name):
@@ -343,32 +380,81 @@ class Library:
             raise ValueError("Cannot name game folders")
         return names
 
-    def walk_game_folders(self):
-        """(folder, resolved) for the game folders and three levels below them:
-        no symbolic links, nothing inside a sandbox."""
-        visited, folders = {}, {}
+    def walk_game_folders(self, previous, listings):
+        """Check each directory down to depth three, only listing children
+        where the parent changed. A nested move need not touch the root."""
+        visited = {}
         captures = safe_resolve(self.root)
         if captures is None:
             return []
         pending = [(folder, 0) for folder in self.game_folders()]
         while pending:
             folder, depth = pending.pop()
+            # Each child adds one non-symlink component to a checked
+            # parent. Only configured roots can start inside a capture.
+            if folder == captures:
+                continue
+            if depth == 3:
+                # Leaves need no listing. Only stat them when they match.
+                visited.setdefault(folder, depth)
+                continue
             try:
-                if folder.is_symlink() or not folder.is_dir():
+                info = folder.lstat()
+                if not stat.S_ISDIR(info.st_mode):
+                    continue  # never descend through a symlink, even on a cache hit
+                if depth == 0:
+                    folder = safe_resolve(folder, strict=True)
+                    if folder is None or folder.is_relative_to(captures):
+                        continue
+                if visited.get(folder, 4) <= depth:
                     continue
-                resolved = safe_resolve(folder)
-                if resolved is None or visited.get(resolved, 4) <= depth \
-                        or resolved.is_relative_to(captures):
-                    continue
-                visited[resolved] = depth
-                folders.setdefault(resolved, folder)
-                if depth < 3:
+                visited[folder] = depth
+                stamp = [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
+                cached = previous.get(str(folder))
+                if (isinstance(cached, list) and len(cached) == 2 and cached[0] == stamp
+                        and isinstance(cached[1], list)
+                        and all(isinstance(name, str) and name and not name.startswith(".")
+                                and "/" not in name and "\0" not in name for name in cached[1])):
+                    names = cached[1]
+                else:
                     with os.scandir(folder) as children:
-                        pending.extend((Path(child.path), depth + 1) for child in children
-                                       if not child.name.startswith(".") and child.is_dir(follow_symlinks=False))
+                        names = [child.name for child in children if not child.name.startswith(".")
+                                 and child.is_dir(follow_symlinks=False)]
+                listings[str(folder)] = [stamp, names]
+                pending.extend((folder / name, depth + 1) for name in names)
             except (OSError, RuntimeError):
                 continue  # unavailable drives must not hide the rest of the library
-        return [(folder, resolved) for resolved, folder in folders.items()]
+        return list(visited)
+
+    def indexed_folders(self, recorded):
+        """Reuse derive_name results across launches and repeated basenames.
+        The index contains candidates only. Check actual games on every search."""
+        cache = read_json(self.folder_index)
+        previous = cache.get("listings")
+        listings = {}
+        folders = self.walk_game_folders(previous if isinstance(previous, dict) else {}, listings)
+        if not folders:
+            return [], {}
+        # The map in sandbox-game-lib and Bash's locale affect derive_name.
+        locale = [os.environ.get(var) for var in ("LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE")]
+        rules = self.fingerprint([self.helpers / "sandbox-game-lib"], json.dumps(locale).encode()).hex()
+        known = cache.get("names") if cache.get("rules") == rules else None
+        if not isinstance(known, dict):
+            known = {}
+        bases = {folder.name for folder in folders}
+        bases.update(Path(path).name for path in recorded)
+        names = {base: known[base] for base in bases
+                 if isinstance(known.get(base), str) and valid_name(known[base])}
+        missing = sorted(bases - names.keys())
+        if missing:
+            names.update(zip(missing, self.sandbox_names(missing)))
+        current = dict(rules=rules, listings=listings, names=names)
+        if current != cache:
+            try:
+                atomic_write(self.folder_index, json.dumps(current))
+            except OSError:
+                pass  # a read-only cache must not stop reconnection
+        return folders, names
 
     def find_game_folders(self, entries):
         """Match known games under configured roots; never execute game launchers."""
@@ -379,20 +465,22 @@ class Library:
         found = {entry["name"]: {} for entry in entries}
         wanted = [entry for entry in entries
                   if entry.get("kind") == "existing" and self.installation(entry) != "sandbox"]
-        folders = self.walk_game_folders() if wanted else []
+        if not wanted:
+            return found
+        # A renamed display title must not change which files a sandbox uses.
+        recorded = [entry["directory"] for entry in wanted if entry.get("directory")]
+        folders, names = self.indexed_folders(recorded)
         if not folders:
             return found
-        # Folders are named as sandbox-game names them. A sandbox goes by its
-        # recorded folder's name or, recorded before folders were, its own; a
-        # renamed display title must not change which files a sandbox uses.
-        recorded = [entry["directory"] for entry in wanted if entry.get("directory")]
-        names = self.sandbox_names([folder for folder, _ in folders] + recorded)
-        recorded_names = iter(names[len(folders):])
         keys = {}
         for entry in wanted:
-            keys.setdefault(next(recorded_names) if entry.get("directory") else entry["name"], []).append(entry)
-        for (_, resolved), name in zip(folders, names):
-            for entry in keys.get(name, []):
+            key = names[Path(entry["directory"]).name] if entry.get("directory") else entry["name"]
+            keys.setdefault(key, []).append(entry)
+        for resolved in folders:
+            matches = keys.get(names[resolved.name])
+            if not matches or safe_resolve(resolved, strict=True) != resolved or not resolved.is_dir():
+                continue
+            for entry in matches:
                 selection = resolved
                 if entry.get("directory") and entry.get("selection"):
                     try:
@@ -428,12 +516,17 @@ class Library:
     def refresh(self):
         """entries(), once missing games found in the game folders are reconnected."""
         with self.search_lock:
-            entries = self.redetect_proton(self.entries())
-            states = {entry["name"]: self.folder_state(entry) for entry in entries
-                      if entry.get("kind") == "existing"}
-            found = self.search_game_folders([entry for entry in entries
-                                              if states.get(entry["name"]) == "missing"])
-            with self.lock:
+            with timed("refresh entries"):
+                entries = self.entries()
+            with timed("refresh Proton detection"):
+                entries = self.redetect_proton(entries)
+            with timed("refresh folder states"):
+                states = {entry["name"]: self.folder_state(entry) for entry in entries
+                          if entry.get("kind") == "existing"}
+            with timed("refresh folder search"):
+                found = self.search_game_folders([entry for entry in entries
+                                                  if states.get(entry["name"]) == "missing"])
+            with timed("refresh reconnect"), self.lock:
                 return self.apply_search(entries, states, found)
 
     def redetect_proton(self, entries):
@@ -443,22 +536,45 @@ class Library:
         Proton, and never offer Remove Windows prefix. Games with a prefix are
         always looked at, since nothing else shows the difference; others only
         when an EVB-packed .exe makes that likely."""
-        result = []
+        candidates = []
         for entry in entries:
             try:
-                selection = entry.get("selection", "")
-                if entry.get("engine") == "proton" and entry.get("kind") != "windows" and selection \
-                        and Path(selection).exists() \
+                if entry.get("engine") == "proton" and entry.get("kind") != "windows" \
                         and ((self.capture(entry["name"]) / "compat" / "pfx").is_dir()
                              or self.proton_may_run_natively(entry)):
-                    engine = self.describe(selection, entry["name"]).get("engine", "")
-                    if engine and engine != "proton":
-                        with self.lock:
-                            entry = self.update_entry(entry["name"], engine=engine)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                pass  # an unavailable game keeps what was saved
+                    candidates.append(entry)
+            except (OSError, ValueError):
+                continue
+        engines = self.detect_engines(candidates)
+        result = []
+        for entry in entries:
+            engine = engines.get(entry["name"])
+            if engine and engine != "proton":
+                try:
+                    entry = self.update_entry(entry["name"], engine=engine)
+                except (OSError, RuntimeError, ValueError):
+                    pass
             result.append(entry)
         return result
+
+    def detect_engines(self, entries):
+        """Only available games with successful detections, keyed by name."""
+        pairs = []
+        for entry in entries:
+            selection = entry.get("selection")
+            try:
+                if selection and Path(selection).exists():
+                    pairs.append((selection, entry["name"]))
+            except (OSError, ValueError):
+                continue
+        try:
+            if len(pairs) == 1:
+                answers = [self.describe(*pairs[0])]
+            else:
+                answers = self.descriptions(pairs)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return {}
+        return {name: info["engine"] for (_, name), info in zip(pairs, answers) if info}
 
     @staticmethod
     def proton_may_run_natively(entry):
@@ -863,30 +979,207 @@ class Library:
                                     "wayland": "0", "host_x11": "0", "gamescope": "1"})
         return entry
 
+    def detection_files(self):
+        """Inputs shared by the batch. Follow the runtime search paths in
+        sandbox-game-lib, including unpacked SDKs and explicit overrides."""
+        yield self.helpers / "sandbox-game-lib"
+        for var, helper in (("SANDBOX_GODOT_PACK", "sandbox-godot-pack"),
+                            ("SANDBOX_KIRIKIRI_PREP", "sandbox-kirikiri-prep")):
+            yield Path(os.environ.get(var) or self.helpers / helper)
+        home = Path.home()
+        data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+        yield data / "kirikiri/krkrsdl3"
+        if os.environ.get("KRKRSDL3"):
+            yield Path(os.environ["KRKRSDL3"])
+        if binary := shutil.which("krkrsdl3"):
+            yield Path(binary)
+
+        sdks, godot = [], []
+        for base in (data, home / ".local/opt", home, Path("/opt")):
+            sdks.extend(base.glob("renpy*"))
+            godot.extend(base.glob("godot*"))
+        if os.environ.get("RENPY_SDK_DIR"):
+            sdks.append(Path(os.environ["RENPY_SDK_DIR"]))
+        for sdk in sdks:
+            yield sdk
+            yield sdk / "renpy.sh"
+            yield from self.renpy_files(sdk)
+        if os.environ.get("GODOT_RUNTIME"):
+            godot.append(Path(os.environ["GODOT_RUNTIME"]))
+        for base in (data / "godot/templates", data / "godot/export_templates"):
+            godot.extend(base.glob("*"))
+        for folder in godot:
+            yield folder
+            yield from folder.glob("Godot_v*")
+            for templates in (folder, folder / "templates"):
+                yield templates / "version.txt"
+                yield from templates.glob("linux_*")
+
+    @staticmethod
+    def renpy_files(folder):
+        yield folder / "renpy/vc_version.py"
+        yield folder / "renpy/__init__.py"
+        for lib in (folder / "lib").glob(f"*linux-{os.uname().machine}"):
+            yield lib
+            yield lib / "renpy"
+            yield from lib.glob("*.so*")
+            yield from lib.glob("*/*.so*")
+
+    def game_files(self, selection, directory):
+        # Even extensionless files at the top can be Linux launchers. Avoid
+        # walking the whole game tree on every load. Refresh library covers
+        # deeper changes such as an executable added in a nested bin folder.
+        folder = Path(directory)
+        yield Path(selection)
+        yield folder.resolve(strict=True)
+        yield from folder.iterdir()
+        for app in ("www", "package.nw"):
+            yield folder / app / "index.html"
+            yield folder / app / "package.json"
+        yield folder / "data/startup.tjs"
+        yield folder / "Resources/data/project.json"
+        yield from self.renpy_files(folder)
+
+    @staticmethod
+    def fingerprint(files, seed=b""):
+        digest = hashlib.sha256(seed)
+        for path in sorted(files):
+            try:
+                info = path.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            digest.update(os.fsencode(path) + b"\0")
+            digest.update(f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}\0".encode())
+        return digest.digest()
+
+    def _describe_chunked(self, pairs):
+        """_describe_batch(PAIRS), in up to four balanced chunks run in
+        parallel. A failed chunk gives None for its games and leaves the
+        others alone; smaller lists keep the single call, and its errors."""
+        if len(pairs) < 4:
+            return self._describe_batch(pairs)
+        chunks, start = [], 0
+        size, extra = divmod(len(pairs), 4)
+        for index in range(4):
+            end = start + size + (index < extra)
+            chunks.append(pairs[start:end])
+            start = end
+        answers = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(self._describe_batch, chunk) for chunk in chunks]
+            for chunk, future in zip(chunks, futures):
+                try:
+                    answers.extend(future.result())
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    answers.extend([None] * len(chunk))
+        return answers
+
+    def descriptions(self, pairs):
+        """Return descriptions in order, batching only the cache misses.
+        The cache is disposable. Never create or restore a capture for it."""
+        if not pairs:
+            return []
+        try:
+            overrides = [os.environ.get(var) for var in
+                         ("RENPY_SDK_DIR", "GODOT_RUNTIME", "KRKRSDL3")]
+            shared = self.fingerprint(self.detection_files(), json.dumps(overrides).encode())
+        except OSError:
+            return self._describe_chunked(pairs)
+        results = [None] * len(pairs)
+        missing = []
+        for index, (selection, name) in enumerate(pairs):
+            try:
+                path = self.capture(name) / "detect.json"
+                cache = read_json(path)
+                info = cache.get("info")
+                if cache.get("selection") == selection and isinstance(info, dict) \
+                        and isinstance(info.get("directory"), str) and isinstance(info.get("engine"), str) \
+                        and all(type(info.get(k)) is bool for k in ("renpy_x11", "dotnet", "can_proton")):
+                    files = self.game_files(selection, info["directory"])
+                    if cache.get("key") == self.fingerprint(files, shared).hex():
+                        results[index] = info
+                        continue
+            except (OSError, RuntimeError, ValueError):
+                pass
+            missing.append(index)
+        if missing:
+            with timed(f"engine detection ({len(missing)} of {len(pairs)} games)"):
+                answers = self._describe_chunked([pairs[i] for i in missing])
+            for index, info in zip(missing, answers):
+                results[index] = info
+                if info is None:
+                    continue
+                selection, name = pairs[index]
+                try:
+                    path = self.capture(name) / "detect.json"
+                    files = self.game_files(selection, info["directory"])
+                    key = self.fingerprint(files, shared).hex()
+                    atomic_write(path, json.dumps(dict(key=key, selection=selection, info=info)), parents=False)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+        return results
+
+    def _describe_batch(self, pairs):
+        """Describe (selection, name) pairs in order, returning None on failure.
+        One bash process sources sandbox-game-lib once, takes the pairs
+        NUL-separated on stdin (however long they are), and answers with
+        six NUL-separated fields per game on stdout, so odd folder names
+        survive."""
+        if not pairs:
+            return []
+        if any("\0" in field for pair in pairs for field in pair):
+            raise ValueError("Invalid game selection or name")
+        # Each game runs in its own set -e subshell, holding no game state
+        # for the next and with stdin from /dev/null, so nothing it does can
+        # take the next pair. Its status is read afterwards: -e is ignored
+        # in a condition, however it is set inside the subshell.
+        script = r'''
+. "$1/sandbox-game-lib" || exit 1
+while IFS= read -r -d '' selection && IFS= read -r -d '' name; do
+    (
+        set -e
+        resolve_selection "$selection"
+        NAME="$name"
+        game_engine "$selection" auto
+        renpy=0; dotnet=0; windows=0
+        if renpy_without_wayland "$R_GAMEDIR"; then renpy=1; fi
+        if godot_without_wayland "$R_GAMEDIR"; then renpy=1; fi
+        if is_dotnet "$R_GAMEDIR"; then dotnet=1; fi
+        if has_windows_exe "$R_GAMEDIR"; then windows=1; fi
+        printf '1\0%s\0%s\0%s\0%s\0%s\0' "$R_GAMEDIR" "$R_ENGINE" "$renpy" "$dotnet" "$windows"
+    ) </dev/null
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        printf '0\0\0\0\0\0\0'
+    fi
+done
+'''
+        result = subprocess.run(
+            ["bash", "-c", script, "describe", str(self.helpers)],
+            input=b"".join(os.fsencode(field) + b"\0"
+                           for pair in pairs for field in pair),
+            check=True, capture_output=True, timeout=20 * len(pairs))
+        fields = result.stdout.split(b"\0")
+        if len(fields) != 6 * len(pairs) + 1 or fields[-1]:
+            raise ValueError("Incomplete game descriptions")
+        described = []
+        for index in range(len(pairs)):
+            group = fields[index * 6:(index + 1) * 6]
+            if group[0] != b"1":
+                described.append(None)
+                continue
+            described.append(dict(
+                directory=os.fsdecode(group[1]), engine=os.fsdecode(group[2]),
+                renpy_x11=group[3] == b"1", dotnet=group[4] == b"1",
+                can_proton=group[5] == b"1"))
+        return described
+
     def describe(self, selection, name):
         """Use the same engine detection as the file manager, without a GUI."""
-        script = '''
-set -e
-. "$1/sandbox-game-lib"
-resolve_selection "$2"
-NAME="$3"
-game_engine "$2" auto
-renpy=0; dotnet=0; windows=0
-if renpy_without_wayland "$R_GAMEDIR"; then renpy=1; fi
-if godot_without_wayland "$R_GAMEDIR"; then renpy=1; fi
-if is_dotnet "$R_GAMEDIR"; then dotnet=1; fi
-if has_windows_exe "$R_GAMEDIR"; then windows=1; fi
-python3 -I - "$R_GAMEDIR" "$R_ENGINE" "$renpy" "$dotnet" "$windows" <<'PY'
-import json, sys
-d, engine, renpy, dotnet, windows = sys.argv[1:]
-print(json.dumps(dict(directory=d, engine=engine, renpy_x11=renpy == "1",
-                     dotnet=dotnet == "1", can_proton=windows == "1")))
-PY
-'''
-        result = subprocess.run(["bash", "-c", script, "describe", str(self.helpers),
-                                 str(selection), name], check=True, capture_output=True,
-                                text=True, timeout=20)
-        return json.loads(result.stdout)
+        info = self.descriptions([(str(selection), name)])[0]
+        if info is None:
+            raise subprocess.CalledProcessError(1, "describe")
+        return info
 
     def add_existing(self, selection, name=None):
         selection = safe_resolve(selection, strict=True)
@@ -1017,7 +1310,8 @@ PY
     def engine_runtimes(self):
         """Installed Godot runtimes and Ren'Py SDKs, as dicts: engine, version,
         status, kind, folder, removable."""
-        result = self.runtime_tool_run("--list")
+        with timed("installed runtimes"):
+            result = self.runtime_tool_run("--list")
         if result.returncode:
             raise RuntimeError(self.runtime_tool_error(result))
         found = []
@@ -1046,7 +1340,8 @@ PY
         directory = entry.get("directory")
         if not directory or not Path(directory).is_dir():
             return None
-        result = self.runtime_tool_run("--needs", "--", directory)
+        with timed("runtime requirements"):
+            result = self.runtime_tool_run("--needs", "--", directory)
         if result.returncode == 3:
             return None
         if result.returncode:
@@ -1399,38 +1694,43 @@ PY
         return False
 
     def runtime(self, entry):
-        """What Play starts the game with, or "" while that is unknown. Like
-        uses_proton, a launch_with=proton setting wins. Captures from before the
-        engine was saved are detected once and remember it; never call this on
-        the main thread."""
-        if entry.get("kind") == "windows" or self.settings(entry["name"]).get("launch_with") == "proton":
-            return self.RUNTIMES["proton"]
+        """What Play starts the game with, or "" while that is unknown."""
+        return self.runtimes([entry])[0]
+
+    def runtimes(self, entries):
+        """Look up runtime-dependent games and older captures together.
+        Like uses_proton, an explicit launch_with=proton wins. Run off GTK."""
+        checks, candidates = {}, []
+        for entry in entries:
+            name = entry["name"]
+            if entry.get("kind") == "windows" or self.settings(name).get("launch_with") == "proton":
+                continue
+            engine = entry.get("engine")
+            folder = entry.get("directory")
+            windows_renpy = bool(folder) and self.is_renpy_windows_only(folder)
+            windows_godot = bool(folder) and self.is_godot_windows_only(folder)
+            kirikiri = engine in ("kiri", "proton") and bool(folder) and self.is_kirikiri(folder)
+            checks[name] = windows_renpy, windows_godot, kirikiri
+            if not engine or windows_renpy or windows_godot or kirikiri:
+                candidates.append(entry)
+
+        engines = self.detect_engines(candidates)
+        return [self.runtime_label(entry, checks[entry["name"]], engines.get(entry["name"]))
+                if entry["name"] in checks else self.RUNTIMES["proton"] for entry in entries]
+
+    def runtime_label(self, entry, checks, detected):
+        windows_renpy, windows_godot, kirikiri = checks
         engine = entry.get("engine", "")
-        selection = entry.get("selection", "")
-        # A Ren'Py game released for Windows only runs natively once the SDK of
-        # its version is unpacked, and under Proton until then (or once it is
-        # gone): looked at again each time rather than remembered.
-        windows_renpy = bool(entry.get("directory")) and self.is_renpy_windows_only(entry["directory"])
-        # A Godot one follows its official runtime the same way.
-        windows_godot = bool(entry.get("directory")) and self.is_godot_windows_only(entry["directory"])
-        # A KiriKiri game too, on krkrsdl3 once that is installed.
-        kirikiri = engine in ("kiri", "proton") and bool(entry.get("directory")) \
-            and self.is_kirikiri(entry["directory"])
-        if (not engine or windows_renpy or windows_godot or kirikiri) and selection:
+        # A KiriKiri game without an .exe loses its label with krkrsdl3.
+        # A failed check (None) leaves the saved engine alone.
+        if detected is not None and (detected or (kirikiri and engine == "kiri")) and detected != engine:
+            engine = detected
             try:
-                if Path(selection).exists():
-                    detected = self.describe(selection, entry["name"]).get("engine", "")
-                    # A KiriKiri game without an .exe has no engine once
-                    # krkrsdl3 is gone: the saved "kiri" goes with it.
-                    if (detected or (kirikiri and engine == "kiri")) and detected != engine:
-                        engine = detected
-                        with self.lock:
-                            self.update_entry(entry["name"], engine=engine)
-                        # And in the entry the caller holds: Overview, shortcuts
-                        # and uses_proton read it next, not the saved file.
-                        entry["engine"] = engine
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                pass  # an unavailable game shows no runtime, as before
+                self.update_entry(entry["name"], engine=engine)
+                # Overview, shortcuts and uses_proton read the held copy next.
+                entry["engine"] = engine
+            except (OSError, RuntimeError, ValueError):
+                pass
         if windows_renpy and engine in ("native", "proton"):
             return self.RENPY_SDK if engine == "native" else self.RENPY_PROTON
         if windows_godot and engine in ("native", "proton"):
