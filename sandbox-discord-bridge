@@ -116,7 +116,8 @@ def sanitize_activity(activity):
             stamp = value.get(key)
             if _plain_int(stamp) and 0 <= stamp < 2 ** 63:
                 timestamps[key] = stamp
-        cleaned["timestamps"] = timestamps
+        if timestamps:
+            cleaned["timestamps"] = timestamps
     value = activity.get("assets")
     if isinstance(value, dict):
         assets = {}
@@ -124,7 +125,8 @@ def sanitize_activity(activity):
             asset = value.get(key)
             if isinstance(asset, str) and len(asset) <= 256:
                 assets[key] = asset
-        cleaned["assets"] = assets
+        if assets:
+            cleaned["assets"] = assets
     value = activity.get("party")
     if isinstance(value, dict):
         party = {}
@@ -135,7 +137,8 @@ def sanitize_activity(activity):
         if isinstance(size, list) and len(size) == 2 \
                 and all(_plain_int(item) and 0 <= item <= 1_000_000 for item in size):
             party["size"] = list(size)
-        cleaned["party"] = party
+        if party:
+            cleaned["party"] = party
     if isinstance(activity.get("instance"), bool):
         cleaned["instance"] = activity["instance"]
     return cleaned
@@ -1165,6 +1168,7 @@ class Bridge:
                 self.database = loaded
                 self.db_failure_logged = False
                 log(f"loaded {len(loaded.games)} detectable games from {loaded.source}")
+                self.next_scan = now         # scan with it now, not up to 5 s later
             return
         if now < self.next_db_retry:
             return
@@ -1999,7 +2003,11 @@ class Bridge:
             up = proxy.upstream
             if up is not None and up.deadline is not None:
                 candidates.append(up.deadline)
-            if proxy.pending is not None and self.activity_rate_times:
+            # Only a client _flush_pending would serve: a pending update
+            # waiting for READY must not make an old rate entry look due
+            # on every turn, which would spin the loop.
+            if proxy.pending is not None and proxy.stage == "active" \
+                    and up is not None and up.ready and self.activity_rate_times:
                 candidates.append(self.activity_rate_times[0] + RATE_WINDOW)
         if any(when <= now for when in candidates):
             return 0.0

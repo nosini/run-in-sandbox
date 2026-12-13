@@ -543,6 +543,14 @@ class SanitizeActivityTests(unittest.TestCase):
             "party": {"id": "party-1"},
         })
 
+    def test_fully_stripped_nested_objects_are_left_out(self):
+        self.assertEqual(bridge.sanitize_activity({
+            "state": "menu",
+            "timestamps": {"start": "soon"},
+            "assets": {"large_url": "https://evil.example"},
+            "party": {"size": [1]},
+        }), {"state": "menu"})
+
     def test_valid_activity_passes_at_the_limits(self):
         valid = {
             "name": "n" * 128,
@@ -563,9 +571,9 @@ class SanitizeActivityTests(unittest.TestCase):
         self.assertEqual(bridge.sanitize_activity("not a dict"), {})
         self.assertEqual(bridge.sanitize_activity(None), {})
         self.assertEqual(bridge.sanitize_activity(
-            {"party": {"size": [1, 1_000_001]}}), {"party": {}})
+            {"party": {"size": [1, 1_000_001]}}), {})
         self.assertEqual(bridge.sanitize_activity(
-            {"timestamps": {"start": -1}}), {"timestamps": {}})
+            {"timestamps": {"start": -1}}), {})
 
 
 class FakeSocket:
@@ -656,6 +664,21 @@ class NextTimeoutTests(BridgeUnitTestCase):
         instance.proxies.append(proxy)
         self.assertEqual(instance._next_timeout(now), 0.0)
 
+    def test_pending_update_waiting_for_ready_does_not_spin(self):
+        # A client still waiting for READY holds a pending update; an old
+        # rate entry must not read as due on every turn while it waits.
+        instance = self.make(mode="full")
+        now = time.monotonic()
+        instance.next_scan = now + 100
+        instance.next_db_retry = now + 100
+        instance.activity_rate_times.append(now - bridge.RATE_WINDOW - 5)
+        proxy = bridge.Proxy(FakeSocket(), now)
+        proxy.deadline = None
+        proxy.stage = "connecting"
+        proxy.pending = ({"cmd": "SET_ACTIVITY"}, True)
+        instance.proxies.append(proxy)
+        self.assertEqual(instance._next_timeout(now), 0.5)
+
 
 class BackgroundLoadTests(BridgeUnitTestCase):
     def test_load_runs_on_thread_and_is_picked_up_once(self):
@@ -695,10 +718,28 @@ class BackgroundLoadTests(BridgeUnitTestCase):
             instance._load_database_if_needed(time.monotonic())
             self.assertEqual(len([line for line in logs if "retrying" in line]), 1)
 
+    def test_loaded_database_is_scanned_with_at_once(self):
+        # The first scan ran before the database was there; the next one
+        # must not wait a whole scan interval once it has loaded.
+        instance = self.make()
+        loaded = bridge.Database()
+        loaded.source = "test"
+        with patch.object(bridge, "load_database", lambda *_args: loaded), \
+                patch.object(bridge, "log", lambda _line: None):
+            now = time.monotonic()
+            instance.next_scan = now + bridge.SCAN_INTERVAL
+            instance._load_database_if_needed(now)
+            instance.db_thread.join(timeout=5)
+            harvest = time.monotonic()
+            instance._load_database_if_needed(harvest)
+        self.assertIs(instance.database, loaded)
+        self.assertLessEqual(instance.next_scan, harvest)
+
 
 class OneRecvTests(BridgeUnitTestCase):
-    """Each readable handler takes one recv per event (item 8). The old
-    loop-until-EAGAIN code drains all three queued pongs in one call."""
+    """Each readable handler takes one recv per event, so a peer streaming
+    frames cannot starve the loop; reading until EAGAIN would drain all
+    three queued pongs in one call."""
 
     def pong_chunks(self):
         return [bridge.encode_frame(bridge.OP_PONG, b"1")] * 3
