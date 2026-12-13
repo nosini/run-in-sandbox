@@ -2,12 +2,15 @@
 framing and targets, and the helper end to end against a fake Discord
 client. No network: downloads are faked and the Discord client is a Unix
 socket in a temp dir."""
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import resource
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -35,6 +38,9 @@ bridge = _load("sandbox_discord_bridge")
 
 APP_ID = "123456789012345678"
 CLIENT_ID = "220000000000000001"
+PLACEHOLDER_USER = {"id": "0", "username": "discord-user", "discriminator": "0",
+                    "global_name": None, "avatar": None, "bot": False,
+                    "flags": 0, "premium_type": 0}
 
 
 def make_process(path, args="", windows=False, steam=""):
@@ -351,6 +357,22 @@ class DatabaseLoadingTests(unittest.TestCase):
         self.assertEqual([p.name for p in self.cache.parent.iterdir()],
                          [self.cache.name])
 
+    def test_download_junk_keeps_stale_cache(self):
+        # A 200 with an unusable body (captive portal, bad JSON, JSON that
+        # is not a list, JSON nested too deeply) must not replace the last
+        # usable cache; the stale copy is served instead.
+        for body in (b"<html><body>captive portal</body></html>",
+                     b"this is not json",
+                     b'{"not": "a list"}',
+                     b"[" * 32000 + b"]" * 32000):
+            with self.subTest(body=body[:20]):
+                self.write(self.cache, [sample_entry("cache1", "CacheGame")],
+                           age=30 * 3600)
+                before = self.cache.read_bytes()
+                db = self.load(FakeDownload(result=(200, body)))
+                self.assertEqual(db.match(make_process("/x/gamebin")).id, "cache1")
+                self.assertEqual(self.cache.read_bytes(), before)
+
     def test_stale_fallback_own_cache_first(self):
         self.write(self.cache, [sample_entry("cache1", "CacheGame")], age=30 * 3600)
         self.write(self.vesktop, [sample_entry("vesk1", "VesktopGame")], age=30 * 3600)
@@ -414,6 +436,9 @@ class DatabaseLoadingTests(unittest.TestCase):
             status, body = bridge.download_detectable("cache.json", 1700000000)
         self.assertEqual((status, body), (200, b"[{}]"))
         self.assertEqual(captured["timeout"], 30)
+        # discord.com answers urllib's default agent with a 403.
+        self.assertEqual(captured["request"].get_header("User-agent"),
+                         "sandbox-discord-bridge")
         self.assertEqual(
             captured["request"].get_header("If-modified-since"),
             bridge.email.utils.formatdate(1700000000, usegmt=True))
@@ -442,6 +467,10 @@ class FrameAndTargetTests(unittest.TestCase):
             bridge.FrameReader().feed(struct.pack("<ii", 1, 70000))
         with self.assertRaises(bridge.ProtocolError):
             bridge.FrameReader().feed(struct.pack("<ii", 99, 0))
+
+    def test_parse_frame_json_too_deep_is_value_error(self):
+        with self.assertRaises(ValueError):
+            bridge.parse_frame_json(b"[" * 32000)
 
     def test_default_targets_order(self):
         targets = bridge.default_targets("/rt")
@@ -484,6 +513,351 @@ class FrameAndTargetTests(unittest.TestCase):
                     str(listen), str(runtime)))
             finally:
                 listener.close()
+
+
+class SanitizeActivityTests(unittest.TestCase):
+    def test_hostile_activity_is_sanitized(self):
+        hostile = {
+            "name": "n" * 129,
+            "state": "in game",
+            "details": "level 3",
+            "type": True,
+            "status_display_type": False,
+            "timestamps": {"start": 0, "end": 2 ** 63, "expires_at": 5},
+            "assets": {"large_image": "cover", "large_url": "https://evil.example",
+                       "small_image": "icon", "small_text": "t" * 257,
+                       "small_url": "https://evil.example"},
+            "party": {"id": "party-1", "size": [True, 3], "max": 9},
+            "instance": 1,
+            "buttons": [{"label": "click", "url": "https://evil.example"}],
+            "state_url": "https://evil.example",
+            "details_url": "https://evil.example",
+            "secrets": {"join": "token", "spectate": "token"},
+            "unknown": {"nested": [1, 2, 3]},
+        }
+        self.assertEqual(bridge.sanitize_activity(hostile), {
+            "state": "in game",
+            "details": "level 3",
+            "timestamps": {"start": 0},
+            "assets": {"large_image": "cover", "small_image": "icon"},
+            "party": {"id": "party-1"},
+        })
+
+    def test_valid_activity_passes_at_the_limits(self):
+        valid = {
+            "name": "n" * 128,
+            "state": "s" * 128,
+            "details": "d" * 128,
+            "type": 5,
+            "status_display_type": 2,
+            "timestamps": {"start": 0, "end": 2 ** 63 - 1},
+            "assets": {"large_image": "a" * 256, "large_text": "b" * 256,
+                       "small_image": "c" * 256, "small_text": "d" * 256},
+            "party": {"id": "p" * 128, "size": [0, 1_000_000]},
+            "instance": True,
+        }
+        self.assertEqual(bridge.sanitize_activity(valid), valid)
+        for bad_type in (1, 4, "2", 2.0, None):
+            cleaned = bridge.sanitize_activity({"type": bad_type})
+            self.assertNotIn("type", cleaned)
+        self.assertEqual(bridge.sanitize_activity("not a dict"), {})
+        self.assertEqual(bridge.sanitize_activity(None), {})
+        self.assertEqual(bridge.sanitize_activity(
+            {"party": {"size": [1, 1_000_001]}}), {"party": {}})
+        self.assertEqual(bridge.sanitize_activity(
+            {"timestamps": {"start": -1}}), {"timestamps": {}})
+
+
+class FakeSocket:
+    """recv returns the queued chunks, then BlockingIOError, as a
+    non-blocking socket at the end of its input would."""
+
+    def __init__(self, chunks=(), send_error=None):
+        self.chunks = list(chunks)
+        self.send_error = send_error
+        self.recv_calls = 0
+        self.sent = bytearray()
+        self.closed = False
+
+    def recv(self, _size):
+        self.recv_calls += 1
+        if self.chunks:
+            return self.chunks.pop(0)
+        raise BlockingIOError
+
+    def send(self, data):
+        if self.send_error is not None:
+            raise self.send_error
+        self.sent += data
+        return len(data)
+
+    def fileno(self):
+        return -1
+
+    def close(self):
+        self.closed = True
+
+
+def make_bridge(test, **overrides):
+    kwargs = {"name": "gameone", "mode": "detect", "targets": [],
+              "db_cache_path": "/nonexistent/cache.json",
+              "vesktop_path": "/nonexistent/vesktop.json",
+              "attach_cmd": "/bin/true"}
+    kwargs.update(overrides)
+    created = bridge.Bridge(**kwargs)
+    test.addCleanup(created.sel.close)
+    return created
+
+
+class BridgeUnitTestCase(unittest.TestCase):
+    def make(self, **overrides):
+        return make_bridge(self, **overrides)
+
+
+class NextTimeoutTests(BridgeUnitTestCase):
+    def test_overdue_db_retry_is_due_now(self):
+        instance = self.make()
+        now = time.monotonic()
+        instance.next_scan = now + 100
+        instance.next_db_retry = now - 5
+        self.assertEqual(instance._next_timeout(now), 0.0)
+
+    def test_earliest_future_deadline_wins_capped(self):
+        instance = self.make()
+        now = time.monotonic()
+        instance.next_scan = now + 100
+        instance.next_db_retry = now + 0.2
+        self.assertAlmostEqual(instance._next_timeout(now), 0.2, places=6)
+        instance.next_db_retry = now + 100
+        self.assertEqual(instance._next_timeout(now), 0.5)
+
+    def test_inactive_db_retry_does_not_spin(self):
+        # With an application ID the database is never loaded, and once
+        # loaded its retry deadline is inactive: neither may read as due.
+        instance = self.make(app_id=APP_ID)
+        now = time.monotonic()
+        instance.next_scan = now + 100
+        instance.next_db_retry = now - 5
+        self.assertEqual(instance._next_timeout(now), 0.5)
+
+        loaded = self.make()
+        loaded.database = bridge.Database()
+        loaded.next_scan = now + 100
+        loaded.next_db_retry = now - 5
+        self.assertEqual(loaded._next_timeout(now), 0.5)
+
+    def test_overdue_proxy_deadline_is_due_now(self):
+        instance = self.make(app_id=APP_ID)
+        now = time.monotonic()
+        instance.next_scan = now + 100
+        instance.next_db_retry = now + 100
+        proxy = bridge.Proxy(FakeSocket(), now)
+        proxy.deadline = now - 1
+        instance.proxies.append(proxy)
+        self.assertEqual(instance._next_timeout(now), 0.0)
+
+
+class BackgroundLoadTests(BridgeUnitTestCase):
+    def test_load_runs_on_thread_and_is_picked_up_once(self):
+        instance = self.make()
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+
+        def blocking_load(*_args):
+            calls.append(1)
+            started.set()
+            release.wait(timeout=3)
+            return None
+
+        logs = []
+        with patch.object(bridge, "load_database", blocking_load), \
+                patch.object(bridge, "log", logs.append):
+            instance._load_database_if_needed(time.monotonic())
+            self.assertTrue(started.wait(timeout=5), "load never started")
+            # While it blocks a second call must not start another load.
+            instance._load_database_if_needed(time.monotonic())
+            time.sleep(0.2)
+            self.assertEqual(len(calls), 1)
+            release.set()
+            deadline = time.monotonic() + 5
+            while instance.db_thread is not None \
+                    and time.monotonic() < deadline:
+                harvest = time.monotonic()
+                instance._load_database_if_needed(harvest)
+                time.sleep(0.01)
+            self.assertIsNone(instance.db_thread)
+            self.assertEqual(len(calls), 1)
+            self.assertAlmostEqual(instance.next_db_retry,
+                                   harvest + bridge.DB_RETRY_INTERVAL, delta=2)
+            # One failure line for the streak, however often we look again.
+            instance._load_database_if_needed(time.monotonic())
+            self.assertEqual(len([line for line in logs if "retrying" in line]), 1)
+
+
+class OneRecvTests(BridgeUnitTestCase):
+    """Each readable handler takes one recv per event (item 8). The old
+    loop-until-EAGAIN code drains all three queued pongs in one call."""
+
+    def pong_chunks(self):
+        return [bridge.encode_frame(bridge.OP_PONG, b"1")] * 3
+
+    def test_client_readable_one_recv(self):
+        instance = self.make(mode="full")
+        fake = FakeSocket(self.pong_chunks())
+        proxy = bridge.Proxy(fake, time.monotonic())
+        proxy.stage = "active"
+        instance.proxies.append(proxy)
+        instance._client_readable(proxy, time.monotonic())
+        self.assertEqual(fake.recv_calls, 1)
+        instance._client_readable(proxy, time.monotonic())
+        self.assertEqual(fake.recv_calls, 2)
+
+    def test_own_readable_one_recv(self):
+        instance = self.make()
+        fake = FakeSocket(self.pong_chunks())
+        up = bridge.OwnUpstream(APP_ID)
+        up.sock = fake
+        up.state = "ready"
+        instance.own = up
+        instance._own_readable(up, time.monotonic())
+        self.assertEqual(fake.recv_calls, 1)
+
+    def test_proxy_up_readable_one_recv(self):
+        instance = self.make(mode="full")
+        fake = FakeSocket(self.pong_chunks())
+        proxy = bridge.Proxy(FakeSocket(), time.monotonic())
+        proxy.stage = "active"
+        up = bridge.ProxyUpstream(proxy, CLIENT_ID)
+        up.sock = fake
+        up.state = "ready"
+        proxy.upstream = up
+        instance._proxy_up_readable(proxy, up, time.monotonic())
+        self.assertEqual(fake.recv_calls, 1)
+
+
+class OwnCloseLogTests(BridgeUnitTestCase):
+    def test_close_reason_suppresses_no_answer_line(self):
+        instance = self.make(targets=["/fake/discord-ipc-0"])
+        fake = FakeSocket([bridge.encode_frame(bridge.OP_CLOSE,
+                                               b"unknown application")])
+        up = bridge.OwnUpstream(APP_ID)
+        up.sock = fake
+        up.state = "await_ready"
+        instance.own = up
+        logs = []
+        with patch.object(bridge, "log", logs.append):
+            instance._own_readable(up, time.monotonic())
+        self.assertTrue(up.failure_logged)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("closed the connection for application ID", logs[0])
+        self.assertNotIn("no Discord client answered", logs[0])
+
+
+class DetachedOwnTests(BridgeUnitTestCase):
+    def test_detached_link_is_closed_at_its_deadline(self):
+        instance = self.make(mode="full", app_id=APP_ID)
+        fake = FakeSocket(send_error=BlockingIOError())
+        up = bridge.OwnUpstream(APP_ID)
+        up.sock = fake
+        up.ready = True
+        up.activity_active = True
+        instance.own = up
+        before = time.monotonic()
+        instance._drop_own_link(up)
+        after = time.monotonic()
+        self.assertIsNone(instance.own)
+        self.assertIn(up, instance.detached_own)
+        self.assertIsNotNone(up.detach_deadline)
+        self.assertGreaterEqual(up.detach_deadline, before + 5)
+        self.assertLessEqual(up.detach_deadline, after + 5)
+        self.assertFalse(fake.closed)
+        self.assertTrue(up.out)          # the clear is still flushing
+
+        instance._check_timeouts(time.monotonic())
+        self.assertFalse(fake.closed)
+
+        instance._check_timeouts(up.detach_deadline + 1)
+        self.assertTrue(fake.closed)
+        self.assertIsNone(up.sock)
+        self.assertTrue(up.dead)
+        self.assertEqual(instance.detached_own, [])
+
+
+class ListenerSetupTests(BridgeUnitTestCase):
+    def test_bind_failure_closes_the_socket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            instance = self.make(
+                mode="full",
+                listen_path=str(Path(tmp) / "missing" / "sock"))
+            tracked = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(tracked.close)
+            with patch.object(instance, "_new_socket", lambda: tracked):
+                with self.assertRaises(OSError):
+                    instance._setup_listener()
+            self.assertEqual(tracked.fileno(), -1)
+
+    def test_path_over_107_bytes_is_refused_clearly(self):
+        instance = self.make(mode="full",
+                             listen_path="/" + "x" * 120 + ".sock")
+        logs = []
+        with patch.object(bridge, "log", logs.append):
+            instance._setup()
+        self.assertIsNone(instance.listener)
+        self.assertTrue(any("107" in line and "AF_UNIX" in line for line in logs),
+                        logs)
+
+
+class DiagnoseTests(BridgeUnitTestCase):
+    def test_deleted_wine_loader_shows_mapped_executables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proc = base / "proc"
+            proc.mkdir()
+            cache = base / "cache.json"
+            cache.write_text(json.dumps(
+                [{"id": "game1", "name": "Game",
+                  "executables": [{"os": "win32", "name": "game.exe"}]}]))
+            attach = base / "fake-attach"
+            attach.write_text("#!/bin/sh\n"
+                              "printf 'NAME PID KIND\\n'\n"
+                              "printf 'gameone 300 native\\n'\n")
+            attach.chmod(0o755)
+            write_proc(proc, 300, exe="/games/gamebin", argv=["gamebin"])
+            write_proc(proc, 301, ppid=300, exe="/usr/bin/wine64 (deleted)",
+                       argv=["-timestamps"], maps=["/games/game.exe"])
+            instance = bridge.Bridge(
+                name="gameone", mode="detect", attach_cmd=str(attach),
+                targets=[str(base / "nope.sock")],
+                db_cache_path=str(cache),
+                vesktop_path=str(base / "vesktop.json"),
+                proc_root=str(proc))
+            self.addCleanup(instance.sel.close)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                self.assertEqual(bridge.diagnose(instance), 0)
+            self.assertIn(".exe (loaded, or beside a Unity NAME_Data "
+                          "folder): /games/game.exe", out.getvalue())
+
+
+class QueueRecursionTests(BridgeUnitTestCase):
+    def test_encoding_deeply_nested_client_data_closes_client(self):
+        instance = self.make(mode="full")
+        fake = FakeSocket()
+        proxy = bridge.Proxy(fake, time.monotonic())
+        proxy.stage = "active"
+        instance.proxies.append(proxy)
+        deep = []
+        cursor = deep
+        for _ in range(32000):
+            nxt = []
+            cursor.append(nxt)
+            cursor = nxt
+        instance._queue("client", proxy, bridge.OP_FRAME, {"cmd": deep})
+        self.assertTrue(proxy.dead)
+        self.assertTrue(fake.closed)
 
 
 # ---------------------------------------------------------------------------
@@ -540,7 +914,15 @@ class FakeDiscordServer(threading.Thread):
                     if opcode == bridge.OP_HANDSHAKE:
                         conn.sendall(bridge.encode_frame(
                             bridge.OP_FRAME,
-                            {"evt": "READY", "data": {"user": {"id": "1"}}}))
+                            {"evt": "READY",
+                             "data": {"user": {"id": "123456789012345678",
+                                               "username": "realuser",
+                                               "global_name": "Real User",
+                                               "discriminator": "0",
+                                               "avatar": "a_0123456789abcdef",
+                                               "premium_type": 2,
+                                               "email": "real@example.com"},
+                                      "config": {"cdn_host": "cdn.example"}}}))
                     elif opcode == bridge.OP_PING:
                         conn.sendall(bridge.encode_frame(bridge.OP_PONG, payload))
         except OSError:
@@ -804,6 +1186,10 @@ class EndToEndTests(unittest.TestCase):
         client.send(bridge.OP_HANDSHAKE, {"v": 1, "client_id": CLIENT_ID})
         opcode, _payload, parsed = client.recv()
         self.assertEqual((opcode, parsed.get("evt")), (bridge.OP_FRAME, "READY"))
+        # READY's account record is replaced by a placeholder; the rest
+        # of READY (here, data.config) is relayed unchanged.
+        self.assertEqual(parsed["data"]["user"], PLACEHOLDER_USER)
+        self.assertEqual(parsed["data"]["config"], {"cdn_host": "cdn.example"})
 
         def client_handshaked(records):
             if len(records) > 1:
@@ -864,32 +1250,10 @@ class EndToEndTests(unittest.TestCase):
 
         self.wait_for("own activity cleared while client shows one", own_cleared)
 
-        # Rate limit: of a burst, five in twenty seconds are forwarded
-        # (the one above plus four), the newest of the rest is coalesced.
-        for number in range(2, 8):
-            client.send(bridge.OP_FRAME, {
-                "cmd": "SET_ACTIVITY",
-                "args": {"activity": {"details": f"burst{number}"}},
-                "nonce": f"b{number}"})
-
-        def five_forwarded(records):
-            frames = self.set_frames(records, 1)
-            if len(frames) >= 5:
-                return frames
-            return None
-
-        self.wait_for("five forwarded SET_ACTIVITY", five_forwarded)
-        time.sleep(0.8)
-        frames = self.set_frames(self.server.snapshot(), 1)
-        self.assertEqual(len(frames), 5)
-        details = [(f["json"].get("args") or {}).get("activity", {}).get("details")
-                   for f in frames]
-        self.assertEqual(details, ["one", "burst2", "burst3", "burst4", "burst5"])
-
-        # Client1 still has an activity showing (its newest burst is
-        # coalesced behind the rate limit), so the helper's own stays
-        # cleared while it is connected; closing it restores the helper's
-        # own activity, with the same start time.
+        # Closing the client restores the helper's own activity, with
+        # the same start time. (The burst rate limit has its own test
+        # below: it is shared bridge-wide now, so exhausting it here
+        # would stall the rest of this test behind the 20 s window.)
         client.close()
 
         def own_restored(records):
@@ -951,12 +1315,15 @@ class EndToEndTests(unittest.TestCase):
         client2.expect_eof()
         client2.close()
 
-        # Four clients at once; the fifth is refused at once.
+        # Four clients at once; the fifth is refused at once. The extras
+        # reuse client ids already seen: only four distinct ids are
+        # allowed per helper lifetime (tested separately below).
         extras = []
-        for number in range(3, 7):
+        for client_id in (CLIENT_ID, "220000000000000002",
+                          CLIENT_ID, "220000000000000002"):
             extra = TestClient(listen_path)
             extra.send(bridge.OP_HANDSHAKE,
-                       {"v": 1, "client_id": f"22000000000000000{number}"})
+                       {"v": 1, "client_id": client_id})
             opcode, _payload, parsed = extra.recv()
             self.assertEqual(parsed.get("evt"), "READY")
             extras.append(extra)
@@ -1006,6 +1373,249 @@ class EndToEndTests(unittest.TestCase):
             self.fail("the client was not disconnected")
         self.assertLess(received, 4 * 1024 * 1024)
         client.close()
+
+    def wait_own_activity(self):
+        def own_set(records):
+            for frame in self.set_frames(records, 0):
+                activity = (frame["json"].get("args") or {}).get("activity")
+                if isinstance(activity, dict):
+                    return True
+            return None
+
+        self.wait_for("own activity", own_set)
+
+    def test_full_mode_deep_json_closes_only_that_client(self):
+        root = self.sleeper()
+        listen_path = self.runtime / "game-sockets" / "discord-ipc-0"
+        listen_path.parent.mkdir()
+        self.launch_helper("full", root.pid, extra=("--listen", str(listen_path)))
+        client = TestClient(listen_path)
+        client.send(bridge.OP_HANDSHAKE, {"v": 1, "client_id": CLIENT_ID})
+        _opcode, _payload, parsed = client.recv()
+        self.assertEqual(parsed.get("evt"), "READY")
+        # One frame of JSON nested far past the parser's recursion limit.
+        client.sock.sendall(bridge.encode_frame(bridge.OP_FRAME, b"[" * 32000))
+        client.expect_eof(timeout=5)
+        client.close()
+
+        # The helper keeps serving: another client gets its READY and
+        # a ping answered.
+        other = TestClient(listen_path)
+        other.send(bridge.OP_HANDSHAKE,
+                   {"v": 1, "client_id": "220000000000000002"})
+        _opcode, _payload, parsed = other.recv()
+        self.assertEqual(parsed.get("evt"), "READY")
+        other.send(bridge.OP_PING, b"1")
+        opcode, payload, _parsed = other.recv()
+        self.assertEqual((opcode, payload), (bridge.OP_PONG, b"1"))
+        other.close()
+
+    def test_full_mode_hostile_activity_is_sanitized(self):
+        root = self.sleeper()
+        listen_path = self.runtime / "game-sockets" / "discord-ipc-0"
+        listen_path.parent.mkdir()
+        self.launch_helper("full", root.pid, extra=("--listen", str(listen_path)))
+        self.wait_own_activity()
+        client = TestClient(listen_path)
+        client.send(bridge.OP_HANDSHAKE, {"v": 1, "client_id": CLIENT_ID})
+        _opcode, _payload, parsed = client.recv()
+        self.assertEqual(parsed.get("evt"), "READY")
+        client.send(bridge.OP_FRAME, {
+            "cmd": "SET_ACTIVITY",
+            "args": {"pid": 999, "activity": {
+                "name": "ok name",
+                "state": "s" * 200,
+                "details": "kept",
+                "type": 5,
+                "status_display_type": 9,
+                "timestamps": {"start": 123, "end": True, "expires_at": 1},
+                "assets": {"large_image": "img",
+                           "large_url": "https://evil.example",
+                           "small_text": "hover"},
+                "party": {"id": "party-1", "size": [2, 5], "max": 99},
+                "instance": True,
+                "buttons": [{"label": "click", "url": "https://evil.example"}],
+                "state_url": "https://evil.example",
+                "details_url": "https://evil.example",
+                "secrets": {"join": "token"}}},
+            "nonce": "hostile-1"})
+
+        def forwarded(records):
+            for frame in self.set_frames(records, 1):
+                activity = (frame["json"].get("args") or {}).get("activity") or {}
+                if activity.get("details") == "kept":
+                    return frame
+            return None
+
+        frame = self.wait_for("sanitized SET_ACTIVITY", forwarded)
+        self.assertEqual(frame["json"]["args"]["activity"], {
+            "name": "ok name",
+            "details": "kept",
+            "type": 5,
+            "timestamps": {"start": 123},
+            "assets": {"large_image": "img", "small_text": "hover"},
+            "party": {"id": "party-1", "size": [2, 5]},
+            "instance": True,
+        })
+        client.close()
+
+    def test_full_mode_activity_rate_limit_is_shared(self):
+        root = self.sleeper()
+        listen_path = self.runtime / "game-sockets" / "discord-ipc-0"
+        listen_path.parent.mkdir()
+        self.launch_helper("full", root.pid, extra=("--listen", str(listen_path)))
+        self.wait_own_activity()
+
+        def activity(details):
+            return {"cmd": "SET_ACTIVITY",
+                    "args": {"activity": {"details": details}},
+                    "nonce": details}
+
+        client = TestClient(listen_path)
+        client.send(bridge.OP_HANDSHAKE, {"v": 1, "client_id": CLIENT_ID})
+        client.recv()
+        for number in range(1, 8):
+            client.send(bridge.OP_FRAME,
+                        activity("one" if number == 1 else f"burst{number}"))
+
+        def five_forwarded(records):
+            frames = self.set_frames(records, 1)
+            return frames if len(frames) >= 5 else None
+
+        self.wait_for("five forwarded SET_ACTIVITY", five_forwarded)
+        time.sleep(0.8)
+        frames = self.set_frames(self.server.snapshot(), 1)
+        self.assertEqual(len(frames), 5)
+        self.assertEqual(
+            [(f["json"].get("args") or {}).get("activity", {}).get("details")
+             for f in frames],
+            ["one", "burst2", "burst3", "burst4", "burst5"])
+
+        # The budget is the helper's, not the client's: a second client
+        # is coalesced behind the same full window...
+        other = TestClient(listen_path)
+        other.send(bridge.OP_HANDSHAKE,
+                   {"v": 1, "client_id": "220000000000000002"})
+        other.recv()
+        other.send(bridge.OP_FRAME, activity("other"))
+        time.sleep(0.8)
+        self.assertEqual(self.set_frames(self.server.snapshot(), 2), [])
+        other.close()
+
+        # ...and reconnecting does not reset it either.
+        client.close()
+        again = TestClient(listen_path)
+        again.send(bridge.OP_HANDSHAKE, {"v": 1, "client_id": CLIENT_ID})
+        again.recv()
+        again.send(bridge.OP_FRAME, activity("reconnected"))
+        time.sleep(0.8)
+        self.assertEqual(self.set_frames(self.server.snapshot(), 3), [])
+        again.close()
+
+    def test_full_mode_handshake_limits(self):
+        root = self.sleeper()
+        listen_path = self.runtime / "game-sockets" / "discord-ipc-0"
+        listen_path.parent.mkdir()
+        self.launch_helper("full", root.pid, extra=("--listen", str(listen_path)))
+
+        def handshake(client_id):
+            client = TestClient(listen_path)
+            client.send(bridge.OP_HANDSHAKE, {"v": 1, "client_id": client_id})
+            return client
+
+        def expect_ready(client):
+            opcode, _payload, parsed = client.recv()
+            self.assertEqual((opcode, parsed.get("evt")),
+                             (bridge.OP_FRAME, "READY"))
+            self.assertEqual(parsed["data"]["user"], PLACEHOLDER_USER)
+
+        def expect_too_many(client):
+            opcode, _payload, parsed = client.recv()
+            self.assertEqual(opcode, bridge.OP_CLOSE)
+            self.assertEqual(parsed["code"], 4000)
+            self.assertEqual(parsed["message"], "too many connections")
+            client.expect_eof(timeout=5)
+            client.close()
+
+        allowed = 0
+        # Four distinct client ids over the helper's lifetime...
+        for number in range(1, 5):
+            client = handshake(f"22000000000000000{number}")
+            expect_ready(client)
+            allowed += 1
+            client.close()
+        # ...a fifth distinct one is refused the same way, and being
+        # refused does not spend a handshake slot or the distinct slot.
+        client = handshake("220000000000000005")
+        expect_too_many(client)
+
+        # Handshakes are capped bridge-wide: ten in a minute, then no more.
+        while allowed < 10:
+            client = handshake(CLIENT_ID)
+            expect_ready(client)
+            allowed += 1
+            client.close()
+        client = handshake(CLIENT_ID)
+        expect_too_many(client)
+
+    def test_database_load_does_not_stall_full_clients(self):
+        # The load runs on a background thread: while it blocks, a
+        # full-mode client's handshake still reaches the fake Discord
+        # server and its READY still comes back.
+        listen_path = self.runtime / "game-sockets" / "discord-ipc-0"
+        listen_path.parent.mkdir()
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking_load(*_args):
+            started.set()
+            release.wait(timeout=10)
+            return None
+
+        instance = bridge.Bridge(
+            name="gameone", mode="full", listen_path=str(listen_path),
+            attach_cmd="/bin/true", targets=[str(self.server_path)],
+            db_cache_path=str(self.base / "discord-detectable.json"),
+            vesktop_path=str(self.base / "missing-vesktop.json"))
+        outcome = {}
+
+        def client_thread():
+            client = None
+            try:
+                if not started.wait(timeout=5):
+                    raise AssertionError("database load never started")
+                client = TestClient(listen_path)
+                client.send(bridge.OP_HANDSHAKE,
+                            {"v": 1, "client_id": CLIENT_ID})
+                _opcode, _payload, parsed = client.recv(timeout=5)
+                outcome["evt"] = parsed.get("evt")
+                outcome["blocked"] = not release.is_set()
+            except BaseException as error:      # reported in the main thread
+                outcome["error"] = error
+            finally:
+                release.set()
+                instance.stop = True
+                if client is not None:
+                    client.close()
+
+        thread = threading.Thread(target=client_thread, daemon=True)
+        thread.start()
+        old_handlers = (signal.getsignal(signal.SIGTERM),
+                        signal.getsignal(signal.SIGINT))
+        try:
+            with patch.object(bridge, "load_database", blocking_load):
+                instance.run()
+        finally:
+            release.set()
+            thread.join(timeout=10)
+            signal.signal(signal.SIGTERM, old_handlers[0])
+            signal.signal(signal.SIGINT, old_handlers[1])
+        self.assertFalse(thread.is_alive())
+        if "error" in outcome:
+            self.fail(f"client handshake while the load blocked: "
+                      f"{outcome['error']!r}")
+        self.assertEqual(outcome.get("evt"), "READY")
+        self.assertTrue(outcome.get("blocked"))
 
 
 class MappedExecutableTests(unittest.TestCase):
@@ -1065,6 +1675,30 @@ class MappedExecutableTests(unittest.TestCase):
                          ("/compat/pfx/drive_c/nikke/nikke/game/nikke.exe", "-timestamps -x", True))
         self.assertEqual([g.name for g, _ in bridge.detect_games(self.db, processes.values())],
                          ["Game"])
+
+    def test_mapped_fallback_skips_candidate_that_does_not_match(self):
+        # A helper .exe whose basename is in another game's path-qualified
+        # rule comes first; it must not stop the search before the Unity
+        # NAME_Data candidate that really matches.
+        db = bridge.Database()
+        db.add_game("other", "Other")
+        db.add_executable("win32", "other/helper.exe")
+        db.add_game("real", "RealGame")
+        db.add_executable("win32", "realgame.exe")
+        preloader = "/proton/files/lib/wine/i386-unix/wine64-preloader"
+        write_proc(self.proc, 210, exe=preloader, argv=["-timestamps"],
+                   maps=["/games/helper.exe",
+                         "/games/real/realgame_Data/UnityPlayer.dll"])
+        processes = bridge.list_processes(db, str(self.proc))
+        self.assertEqual([p.path for p in processes], ["/games/real/realgame.exe"])
+        self.assertEqual(db.match(processes[0]).id, "real")
+
+    def test_mapped_files_deduplicates_in_order(self):
+        write_proc(self.proc, 211, exe="/usr/bin/tool", argv=["tool"],
+                   maps=["/games/a.exe", "/games/b.dll", "/games/A.EXE",
+                         "/games/a.exe"])
+        self.assertEqual(bridge.mapped_files(str(self.proc), 211),
+                         ["/games/a.exe", "/games/b.dll"])
 
 
 if __name__ == "__main__":

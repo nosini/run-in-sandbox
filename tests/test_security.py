@@ -7306,9 +7306,12 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         stub.chmod(0o755)
         return scripts / "sandbox-game", log
 
-    def discord_recorded(self, *options):
+    def discord_recorded(self, *options, open_descriptors=False,
+                         missing_helper=False, warning_boundary=False):
         """Record bwrap's arguments for a launch of the copied sandbox-game."""
         script, log = self.discord_scripts()
+        if missing_helper:
+            (script.parent / "sandbox-discord-bridge").unlink()
         bindir = self.base / "bin"
         bindir.mkdir(exist_ok=True)
         recorder = bindir / "bwrap"
@@ -7326,9 +7329,27 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
             self.addCleanup(sock.close)
         self.env["WAYLAND_DISPLAY"] = "wayland-0"
         self.env["DISPLAY"] = ":123"
-        result = subprocess.run([str(script), *options, str(self.game), "/bin/true"],
-                                env=self.env, capture_output=True, text=True,
-                                stdin=subprocess.DEVNULL, timeout=20)
+        command = [str(script), *options, str(self.game), "/bin/true"]
+        if open_descriptors:
+            # Descriptors naming the script itself survive sandbox-game's
+            # sweep of inherited ones (it keeps only its own script), so
+            # 10-13 are still open when the ready descriptor is taken.
+            wrapper = bindir / "sandbox-game-open-fds"
+            wrapper.write_text("#!/bin/bash\n"
+                               f'exec 10<"{script}" 11<"{script}" '
+                               f'12<"{script}" 13<"{script}"\n'
+                               f'exec "{script}" "$@"\n')
+            wrapper.chmod(0o755)
+            command = [str(wrapper), *options, str(self.game), "/bin/true"]
+        if warning_boundary:
+            self.env["SANDBOX_WARNING_BOUNDARY"] = str(self.base / "discord-boundary")
+            with open(self.base / "discord-stderr.log", "wb") as stderr:
+                result = subprocess.run(command, env=self.env, stdout=subprocess.PIPE,
+                                        stderr=stderr, text=True,
+                                        stdin=subprocess.DEVNULL, timeout=20)
+        else:
+            result = subprocess.run(command, env=self.env, capture_output=True, text=True,
+                                    stdin=subprocess.DEVNULL, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout), log
 
@@ -7422,6 +7443,91 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         args, log = self.discord_recorded("--discord", "off")
         self.assertEqual(self.discord_calls(log), [])
         self.assertNotIn(dest, [dst for _, dst in binds(args)])
+
+    def test_preferences_discord_round_trip_keeps_app_id(self):
+        # The window is answered with no change: the saved Discord mode
+        # and application ID reach it, and are still in the file after.
+        bindir = self.home / ".local" / "bin"
+        bindir.mkdir(parents=True)
+        for script in ("sandbox-game", "sandbox-game-lib"):
+            (bindir / script).symlink_to(ROOT / script)
+        name = self.cli("--print-name", self.game).stdout.strip()
+        games = self.home / ".config" / "sandbox-game" / "games"
+        games.mkdir(parents=True)
+        settings = games / name
+        app_id = "1493468373311422615"
+        settings.write_text(f"discord=detect\ndiscord_app_id={app_id}\n")
+        self.prepare_dialog(["X11, in gamescope (private Xwayland)", "", "", "",
+                             "", "This game only"])
+        self.env["PATH"] = str(bindir) + ":/usr/bin:/bin"
+        self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(self.game)
+        result = subprocess.run([str(ROOT / "Sandbox game preferences")],
+                                env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        request = json.loads(Path(self.env["DIALOG_RECORD"]).read_text())
+        self.assertEqual(request["values"].get("discord"), "detect")
+        self.assertEqual(request["values"].get("discord_app_id"), app_id)
+        saved = settings.read_text().splitlines()
+        self.assertIn("discord=detect", saved)
+        self.assertIn(f"discord_app_id={app_id}", saved)
+
+    def test_discord_full_binds_socket_with_caller_descriptors_open(self):
+        # Descriptors 10-13 already open in the caller must not push the
+        # ready descriptor onto one start_discord_helper closes (14):
+        # full mode still makes its socket and binds it.
+        def value(argv, option):
+            return argv[argv.index(option) + 1] if option in argv else None
+
+        args, log = self.discord_recorded("--discord", "full", open_descriptors=True)
+        calls = self.discord_calls(log)
+        self.assertEqual(len(calls), 1, calls)   # a failed full start retries as detect
+        (pid, argv), = calls
+        self.assertEqual(value(argv, "--mode"), "full")
+        self.assertEqual(value(argv, "--ready-fd"), "17")
+        listen = value(argv, "--listen")
+        dest = f"{self.runtime}/discord-ipc-0"
+        binds = [(args[i + 1], args[i + 2]) for i, a in enumerate(args)
+                 if a == "--ro-bind"]
+        self.assertIn((listen, dest), binds)
+        self.assert_discord_helper_gone(pid)
+
+    def test_discord_full_socket_path_fits_long_sandbox_name(self):
+        # A 100-character name put the socket path past the 107-byte Unix
+        # socket limit in the per-launch folder; the short folder of its
+        # own keeps it within the limit and is removed afterwards.
+        def value(argv, option):
+            return argv[argv.index(option) + 1] if option in argv else None
+
+        name = "a" * 100
+        args, log = self.discord_recorded("--discord", "full", "--name", name)
+        (pid, argv), = self.discord_calls(log)
+        self.assertEqual(value(argv, "--name"), name)
+        self.assertEqual(value(argv, "--mode"), "full")
+        listen = value(argv, "--listen")
+        self.assertLessEqual(len(listen.encode()), 107, listen)
+        self.assertIn("/sandbox-game-sockets/discord.", listen)
+        self.assertNotIn(name, listen)
+        dest = f"{self.runtime}/discord-ipc-0"
+        binds = [(args[i + 1], args[i + 2]) for i, a in enumerate(args)
+                 if a == "--ro-bind"]
+        self.assertIn((listen, dest), binds)
+        self.assertFalse(Path(listen).parent.exists(),
+                         "the Discord socket folder was left behind")
+        self.assert_discord_helper_gone(pid)
+
+    def test_discord_missing_helper_warning_precedes_boundary(self):
+        # With no helper beside the script, its warning is printed before
+        # the recorded warning-boundary offset in every mode, so the
+        # Nautilus launcher turns it into a notification.
+        for mode in ("detect", "full"):
+            with self.subTest(mode=mode):
+                self.discord_recorded("--discord", mode, missing_helper=True,
+                                      warning_boundary=True)
+                offset = int((self.base / "discord-boundary").read_text().strip())
+                log = (self.base / "discord-stderr.log").read_bytes()
+                warning = b"sandbox-discord-bridge not found"
+                self.assertIn(warning, log)
+                self.assertIn(warning, log[:offset])
 
     def test_old_overlay_layers_move_under_overlay_intact(self):
         capture = self.home / "game-sandboxes" / "game"

@@ -2426,13 +2426,20 @@ OVERLAY_ARGS=(); CLEANUP=(); PROTON_LAYER=""; PASTA_PID=""; PASTA_BIN=""; DISCOR
 PLAY_START=""; FIFOS=""; BW=""; CHILD=""; NET_FAILED=""
 WL_CONTEXT_HELPER=""; WL_CONTEXT_FD=""
 HOSTS_TMP=""; CLEANED=0
-RUNTIME_SOCKETS=""; SOCKET_BIND=""
+RUNTIME_SOCKETS=""; SOCKET_BIND=""; DISCORD_SOCKETS=""
 
 remove_runtime_sockets() {
     [ -z "$RUNTIME_SOCKETS" ] || {
         rm -rf -- "$RUNTIME_SOCKETS"
         rmdir -- "${RUNTIME_SOCKETS%/*}" 2>/dev/null || true
         RUNTIME_SOCKETS=""
+    }
+}
+remove_discord_sockets() {
+    [ -z "$DISCORD_SOCKETS" ] || {
+        rm -rf -- "$DISCORD_SOCKETS"
+        rmdir -- "${DISCORD_SOCKETS%/*}" 2>/dev/null || true
+        DISCORD_SOCKETS=""
     }
 }
 end_security_context() {
@@ -2514,6 +2521,7 @@ cleanup() {
     # helper takes its own socket out of it as it ends.
     end_discord_helper
     remove_runtime_sockets
+    remove_discord_sockets
     end_security_context
     if [ -n "$FIFOS" ]; then rm -rf -- "$FIFOS"; FIFOS=""; fi
     if [ -n "$HOSTS_TMP" ]; then rm -f -- "$HOSTS_TMP"; HOSTS_TMP=""; fi
@@ -4005,9 +4013,11 @@ fi
 # use a named pipe rather than this socket; binding it anyway costs
 # nothing, and a bridge inside the prefix could use it later.
 #
-# The socket is made by the helper before bwrap binds it, in the
-# per-launch folder runtime_socket() makes for the sockets this launch
-# binds, so it is started here, while bwrap's arguments are still being
+# The socket is made by the helper before bwrap binds it, in a folder
+# of its own under sandbox-game-sockets/ named only for this launch: a
+# long sandbox name in the per-launch folder runtime_socket() makes
+# would take the socket path past the 107 bytes a Unix socket path may
+# be. It is started here, while bwrap's arguments are still being
 # built, and waited for on a pipe of its own: the helper writes "ready"
 # to the descriptor it is given once it is listening. Five seconds of
 # silence -- a helper that died, or never made the socket -- ends it
@@ -4026,20 +4036,22 @@ fi
 # helper is one warning, and the launch carries on without it.
 DISCORD_ARGS=(); DISCORD_LISTEN=""; DISCORD_HELPER=""; DISCORD_ATTACH=""; DISCORD_UNAVAILABLE=0
 DISCORD_READY_FD=""; DISCORD_READY_FIFO=""
+find_discord_helper() {
+    [ "$DISCORD_UNAVAILABLE" = 0 ] || return 1
+    [ -n "$DISCORD_HELPER" ] && return 0
+    DISCORD_HELPER="$(helper sandbox-discord-bridge)"
+    DISCORD_ATTACH="$(helper sandbox-attach)"
+    if [ -z "$DISCORD_HELPER" ] || [ -z "$DISCORD_ATTACH" ]; then
+        DISCORD_HELPER=""; DISCORD_ATTACH=""
+        DISCORD_UNAVAILABLE=1
+        echo "sandbox-game: warning: sandbox-discord-bridge not found (run install.sh); $NAME runs without Discord detection" >&2
+        return 1
+    fi
+}
 start_discord_helper() {              # $1 = detect | full
     local mode="$1"
     local -a helper_args=( --name "$NAME" --mode "$mode" )
-    [ "$DISCORD_UNAVAILABLE" = 0 ] || return 1
-    if [ -z "$DISCORD_HELPER" ]; then
-        DISCORD_HELPER="$(helper sandbox-discord-bridge)"
-        DISCORD_ATTACH="$(helper sandbox-attach)"
-        if [ -z "$DISCORD_HELPER" ] || [ -z "$DISCORD_ATTACH" ]; then
-            DISCORD_HELPER=""; DISCORD_ATTACH=""
-            DISCORD_UNAVAILABLE=1
-            echo "sandbox-game: warning: sandbox-discord-bridge not found (run install.sh); $NAME runs without Discord detection" >&2
-            return 1
-        fi
-    fi
+    find_discord_helper || return 1
     [ -z "$DISCORD_APP_ID" ] || helper_args+=( --app-id "$DISCORD_APP_ID" )
     if [ "$mode" = full ]; then
         helper_args+=( --listen "$DISCORD_LISTEN" --ready-fd "$DISCORD_READY_FD" )
@@ -4055,34 +4067,58 @@ start_discord_helper() {              # $1 = detect | full
         4<&- 5<&- 6<&- 7<&- 8<&- 9<&- 14<&- 18>&- 19<&- 20<&- 21<&- &
     DISCORD_PID=$!
 }
+# Looked up here, in every mode that starts it, rather than when
+# start_discord_helper first runs: the detect helper starts below,
+# after the warning boundary is recorded just before the game starts,
+# and a missing helper's warning printed only then would fall past
+# that boundary, instead of among the launcher's own pre-launch
+# warnings the file-manager script turns into notifications.
+if [ "$DISCORD" != off ]; then
+    find_discord_helper || true
+fi
 if [ "$DISCORD" = full ] && [ "$SEPARATE_UID" = systemd ]; then
     echo "sandbox-game: warning: --discord full is detection only under SANDBOX_SEPARATE_UID=systemd: its socket is not staged there" >&2
     DISCORD=detect
 fi
 if [ "$DISCORD" = full ]; then
-    if [ -z "$RUNTIME_SOCKETS" ]; then
-        RUNTIME_SOCKETS="$RT/sandbox-game-sockets/$NAME.$$"
-        rm -rf -- "$RUNTIME_SOCKETS"
-        if ! { mkdir -p -- "$RT/sandbox-game-sockets" && mkdir -- "$RUNTIME_SOCKETS" \
-               && chmod 0700 -- "$RUNTIME_SOCKETS"; }; then
+    DISCORD_SOCKETS="$RT/sandbox-game-sockets/discord.$$"
+    DISCORD_LISTEN="$DISCORD_SOCKETS/discord-ipc-0"
+    if [ "${#DISCORD_LISTEN}" -gt 107 ]; then
+        echo "sandbox-game: warning: $DISCORD_LISTEN is too long for a Discord socket; detecting the game without a socket for it" >&2
+        DISCORD=detect; DISCORD_LISTEN=""; DISCORD_SOCKETS=""
+    else
+        rm -rf -- "$DISCORD_SOCKETS"
+        if ! { mkdir -p -- "$RT/sandbox-game-sockets" && mkdir -- "$DISCORD_SOCKETS" \
+               && chmod 0700 -- "$DISCORD_SOCKETS"; }; then
             echo "sandbox-game: warning: cannot make a folder for $RT/discord-ipc-0 under $RT; detecting the game without a socket for it" >&2
-            rm -rf -- "$RUNTIME_SOCKETS"; RUNTIME_SOCKETS=""
+            rm -rf -- "$DISCORD_SOCKETS"; DISCORD_SOCKETS=""; DISCORD_LISTEN=""
         fi
     fi
-    if [ -n "$RUNTIME_SOCKETS" ]; then
-        DISCORD_LISTEN="$RUNTIME_SOCKETS/discord-ipc-0"
-        DISCORD_READY_FIFO="$RUNTIME_SOCKETS/.discord-ready"
+    if [ -n "$DISCORD_SOCKETS" ]; then
+        DISCORD_READY_FIFO="$DISCORD_SOCKETS/.discord-ready"
         ready_line=""
         if mkfifo -- "$DISCORD_READY_FIFO" 2>/dev/null; then
             # Opened read-write, so it neither blocks here waiting for
             # the helper nor ends the read when the helper closes its
             # copy after writing: only the line, or the five seconds.
-            exec {DISCORD_READY_FD}<> "$DISCORD_READY_FIFO"
+            # On descriptor 17, fixed: start_discord_helper closes
+            # 4-9, 14 and 18-21 in the helper, so a descriptor taken
+            # as the lowest free one at or above 10 could be one of
+            # those -- 14, when the caller already holds 10-13, say --
+            # and never reach it. The other fixed numbers are taken
+            # too: 4-5 the hosts files, 6 the resolver, 7-8 hostname
+            # and boot id, 9 the seccomp filter, 10-11 bwrap's info
+            # and block pipes, 12-13 the network fifos, 14-16 the X
+            # authority and fuse-overlayfs, 18 the sandbox lock and
+            # 19-21 the /etc account files. 17 is the one number
+            # nothing here uses, and it is closed again below.
+            DISCORD_READY_FD=17
+            exec 17<> "$DISCORD_READY_FIFO"
             start_discord_helper full || true
             if [ -n "$DISCORD_PID" ]; then
-                IFS= read -r -t 5 ready_line <&"$DISCORD_READY_FD" || ready_line=""
+                IFS= read -r -t 5 ready_line <&17 || ready_line=""
             fi
-            exec {DISCORD_READY_FD}>&-
+            exec 17>&-
             DISCORD_READY_FD=""
             rm -f -- "$DISCORD_READY_FIFO"
         fi

@@ -36,6 +36,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -70,20 +71,74 @@ RECONNECT_INITIAL = 5
 RECONNECT_MAX = 60
 
 MAX_CLIENTS = 4                         # full mode: sandboxed IPC clients at once
-RATE_LIMIT = 5                          # forwarded SET_ACTIVITY per client ...
-RATE_WINDOW = 20                        # ... per this many seconds; the rest coalesce
+# Bridge-wide handshake limits: reconnecting must not reset either one.
+MAX_HANDSHAKES = 10                     # client handshakes ...
+HANDSHAKE_WINDOW = 60                   # ... per this many seconds
+MAX_CLIENT_IDS = 4                      # distinct client_id values per helper lifetime
+RATE_LIMIT = 5                          # forwarded SET_ACTIVITY, shared by all clients ...
+RATE_WINDOW = 20                        # ... per this many seconds; the rest coalesce per client
+DETACHED_LINK_TIMEOUT = 5               # a dropped own link flushing a clear gets this long
 # What may wait to be read by a sandboxed client. A game that sends pings or
 # refused commands and never reads the answers would otherwise grow this
 # helper's memory without end; past this it is disconnected.
 MAX_CLIENT_BACKLOG = 256 * 1024
-# The parts of an activity a game may set: what Discord shows on the profile.
-# Anything else is dropped, "secrets" above all -- join and spectate tokens
-# that Discord hands to other players' clients, which have no business coming
-# from a sandboxed game -- and whatever Discord adds later stays out until it
-# is listed here.
-ACTIVITY_KEYS = ("type", "name", "state", "state_url", "details", "details_url",
-                 "status_display_type", "timestamps", "assets", "party", "buttons",
-                 "instance")
+
+
+def _plain_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def sanitize_activity(activity):
+    """The parts of a client's activity a game may set, strictly checked.
+
+    Anything else is dropped, never an error: games are hostile, so the
+    shape and size of everything here is bounded before it is forwarded.
+    Buttons, URL fields, \"secrets\" (join and spectate tokens Discord hands
+    to other players' clients) and any field Discord adds later stay out:
+    a hostile game must not put clickable links on the user's profile."""
+    if not isinstance(activity, dict):
+        return {}
+    cleaned = {}
+    for key in ("name", "state", "details"):
+        value = activity.get(key)
+        if isinstance(value, str) and len(value) <= 128:
+            cleaned[key] = value
+    value = activity.get("type")
+    if _plain_int(value) and value in (0, 2, 3, 5):
+        cleaned["type"] = value
+    value = activity.get("status_display_type")
+    if _plain_int(value) and value in (0, 1, 2):
+        cleaned["status_display_type"] = value
+    value = activity.get("timestamps")
+    if isinstance(value, dict):
+        timestamps = {}
+        for key in ("start", "end"):
+            stamp = value.get(key)
+            if _plain_int(stamp) and 0 <= stamp < 2 ** 63:
+                timestamps[key] = stamp
+        cleaned["timestamps"] = timestamps
+    value = activity.get("assets")
+    if isinstance(value, dict):
+        assets = {}
+        for key in ("large_image", "large_text", "small_image", "small_text"):
+            asset = value.get(key)
+            if isinstance(asset, str) and len(asset) <= 256:
+                assets[key] = asset
+        cleaned["assets"] = assets
+    value = activity.get("party")
+    if isinstance(value, dict):
+        party = {}
+        party_id = value.get("id")
+        if isinstance(party_id, str) and len(party_id) <= 128:
+            party["id"] = party_id
+        size = value.get("size")
+        if isinstance(size, list) and len(size) == 2 \
+                and all(_plain_int(item) and 0 <= item <= 1_000_000 for item in size):
+            party["size"] = list(size)
+        cleaned["party"] = party
+    if isinstance(activity.get("instance"), bool):
+        cleaned["instance"] = activity["instance"]
+    return cleaned
 
 VANILLA_MINECRAFT = "net.minecraft.client.main.Main"
 
@@ -388,6 +443,7 @@ def mapped_files(proc_root, pid):
     except OSError:
         return []
     found = []
+    seen = set()
     for line in data.splitlines():
         parts = line.split(None, 5)
         if len(parts) < 6 or not parts[5].startswith(b"/"):
@@ -395,7 +451,8 @@ def mapped_files(proc_root, pid):
         path = normalize_path(os.fsdecode(parts[5]))
         if path.endswith(" (deleted)"):
             path = path[:-len(" (deleted)")]
-        if path not in found:
+        if path not in seen:
+            seen.add(path)
             found.append(path)
     return found
 
@@ -501,8 +558,13 @@ def list_processes(database, proc_root="/proc", pids=None):
         # No usable path in the command line: the program's mapped image.
         # Its arguments are then whatever the command line still holds.
         for mapped in mapped_executables(proc_root, pid):
-            if database.is_candidate(mapped, True) and not is_wine_system_path(mapped):
-                processes.append(Process(pid, mapped, join_args(argv, index), True))
+            if is_wine_system_path(mapped):
+                continue
+            # A basename in the database is not enough: a path-qualified
+            # rule for another game may leave this candidate unmatched.
+            candidate = Process(pid, mapped, join_args(argv, index), True)
+            if database.match(candidate) is not None:
+                processes.append(candidate)
                 break
     return processes
 
@@ -594,7 +656,10 @@ def default_vesktop_db_path():
 
 
 def _parse_database_bytes(data):
-    entries = json.loads(data)
+    try:
+        entries = json.loads(data)
+    except RecursionError as error:
+        raise ValueError("detectable database is nested too deeply") from error
     if not isinstance(entries, list):
         raise ValueError("detectable database is not a list")
     return build_database(entries)
@@ -635,7 +700,8 @@ def download_detectable(cache_path, if_modified_since=None):
     """Fetch the database. Returns (status, body): (200, bytes) for a new
     copy, (304, None) when the cached one is still current. Bodies over
     64 MiB are refused; other failures raise."""
-    headers = {}
+    # discord.com refuses urllib's default User-Agent with a 403.
+    headers = {"User-Agent": "sandbox-discord-bridge"}
     if if_modified_since is not None:
         headers["If-Modified-Since"] = \
             email.utils.formatdate(if_modified_since, usegmt=True)
@@ -708,14 +774,18 @@ def load_database(cache_path, vesktop_path=None, download=None, now=None):
             except Exception:
                 pass
         elif status == 200 and body is not None:
+            # Parse before writing anything: a captive portal or other junk
+            # body must not replace the last usable cache.
             try:
-                _write_cache_atomically(cache_path, body)
-            except OSError:
-                pass                       # the copy in hand is still usable
-            try:
-                return _tag(_parse_database_bytes(body), DETECTABLE_URL)
+                database = _parse_database_bytes(body)
             except Exception:
-                pass
+                pass                       # stale copies below
+            else:
+                try:
+                    _write_cache_atomically(cache_path, body)
+                except OSError:
+                    pass                   # the copy in hand is still usable
+                return _tag(database, DETECTABLE_URL)
     except Exception:
         pass                               # stale copies below
 
@@ -770,7 +840,13 @@ class FrameReader:
 
 
 def parse_frame_json(payload):
-    return json.loads(payload.decode("utf-8"))
+    # A client can nest JSON as deeply as it likes within one frame; report
+    # that as the invalid JSON it is here, instead of letting the
+    # RecursionError escape and kill the helper.
+    try:
+        return json.loads(payload.decode("utf-8"))
+    except RecursionError as error:
+        raise ValueError("JSON nested too deeply") from error
 
 
 def runtime_dir():
@@ -842,7 +918,8 @@ class OwnUpstream:
     __slots__ = ("app_id", "sock", "out", "reader", "state", "ready",
                  "target_index", "deadline", "retry_at", "backoff",
                  "desired_start_ms", "sent_start_ms", "activity_active",
-                 "error_logged", "closing_after_flush", "dead", "failure_logged")
+                 "error_logged", "closing_after_flush", "dead", "failure_logged",
+                 "detach_deadline")
 
     def __init__(self, app_id):
         self.app_id = app_id
@@ -862,6 +939,7 @@ class OwnUpstream:
         self.closing_after_flush = False
         self.dead = False
         self.failure_logged = False     # "nothing answered" said once per streak
+        self.detach_deadline = None     # closing after flush, dropped by the bridge
 
 
 class ProxyUpstream:
@@ -890,7 +968,7 @@ class Proxy:
 
     __slots__ = ("client_sock", "client_out", "client_reader", "stage",
                  "client_id", "deadline", "close_deadline", "upstream",
-                 "rate_times", "pending", "last_forwarded_has_activity",
+                 "pending", "last_forwarded_has_activity",
                  "client_closing", "dead")
 
     def __init__(self, client_sock, now):
@@ -902,7 +980,6 @@ class Proxy:
         self.deadline = now + HANDSHAKE_TIMEOUT
         self.close_deadline = None
         self.upstream = None
-        self.rate_times = collections.deque()
         self.pending = None             # (object to forward, has_activity)
         self.last_forwarded_has_activity = False
         self.client_closing = False     # a close frame is queued; shut when sent
@@ -938,8 +1015,16 @@ class Bridge:
         self.ready_written = False
 
         self.database = None
-        self.next_db_retry = 0.0
+        self.next_db_retry = 0.0        # a monotonic deadline, like every loop deadline
         self.db_failure_logged = False
+        self.db_thread = None           # the one background database load, if any
+        self.db_result = None
+
+        # Bridge-wide client limits, kept here so reconnecting resets none.
+        self.handshake_times = collections.deque()
+        self.client_ids = set()
+        self.activity_rate_times = collections.deque()
+        self.detached_own = []          # dropped own links still flushing a clear
 
         self.root_pid = None
         self.root_start = None
@@ -1050,19 +1135,43 @@ class Bridge:
             log(f"detected {description}")
         self.last_reported = game_id
 
+    def _load_database_worker(self):
+        # Runs on the background thread; the loop reads db_result only
+        # after this thread has finished. load_database is looked up here,
+        # so tests can patch it as they patch the download.
+        try:
+            self.db_result = load_database(self.db_cache_path, self.vesktop_path)
+        except Exception:
+            self.db_result = None
+
     def _load_database_if_needed(self, now):
-        if self.app_id or self.database is not None or now < self.next_db_retry:
+        # A download can take half a minute; running it in the loop would
+        # stall every client after READY was signalled. One daemon thread
+        # at a time, picked up here on a later turn (the loop wakes at
+        # least every half second); shutdown never waits for it.
+        if self.app_id or self.database is not None:
             return
-        loaded = load_database(self.db_cache_path, self.vesktop_path)
-        if loaded is None:
-            if not self.db_failure_logged:
-                log("no usable detectable-games database; retrying in 10 minutes")
-                self.db_failure_logged = True
-            self.next_db_retry = now + DB_RETRY_INTERVAL
-        else:
-            self.database = loaded
-            self.db_failure_logged = False
-            log(f"loaded {len(loaded.games)} detectable games from {loaded.source}")
+        if self.db_thread is not None:
+            if self.db_thread.is_alive():
+                return
+            self.db_thread = None
+            loaded, self.db_result = self.db_result, None
+            if loaded is None:
+                if not self.db_failure_logged:
+                    log("no usable detectable-games database; retrying in 10 minutes")
+                    self.db_failure_logged = True
+                self.next_db_retry = now + DB_RETRY_INTERVAL
+            else:
+                self.database = loaded
+                self.db_failure_logged = False
+                log(f"loaded {len(loaded.games)} detectable games from {loaded.source}")
+            return
+        if now < self.next_db_retry:
+            return
+        self.db_result = None
+        self.db_thread = threading.Thread(target=self._load_database_worker,
+                                          daemon=True)
+        self.db_thread.start()
 
     # -- selector bookkeeping ----------------------------------------------
 
@@ -1111,7 +1220,13 @@ class Bridge:
 
     def _queue(self, kind, obj, opcode, payload):
         out = self._out_buffer(kind, obj)
-        frame = encode_frame(opcode, payload)
+        try:
+            frame = encode_frame(opcode, payload)
+        except RecursionError:
+            # Client-derived data nested too deeply to encode: the usual
+            # parse error path cannot be relied on to have caught it all.
+            self._fail_socket(kind, obj)
+            return
         if kind == "client" and len(out) + len(frame) > MAX_CLIENT_BACKLOG:
             self._close_proxy(obj)
             return
@@ -1295,10 +1410,15 @@ class Bridge:
             up.dead = True
             return
         if up.ready and up.activity_active:
-            # Send the clear, then close once it is flushed.
+            # Send the clear, then close once it is flushed -- but only
+            # for five seconds: a peer that never reads must not leave
+            # this detached link flushing forever.
             up.activity_active = False
             up.sent_start_ms = None
             up.closing_after_flush = True
+            up.detach_deadline = time.monotonic() + DETACHED_LINK_TIMEOUT
+            if up not in self.detached_own:
+                self.detached_own.append(up)
             self._queue("own", up, OP_FRAME, {
                 "cmd": "SET_ACTIVITY",
                 "args": {"pid": os.getpid()},
@@ -1349,56 +1469,63 @@ class Bridge:
             self._start_own_attempts(now)
 
     def _own_readable(self, up, now):
+        # One recv per readable event: a peer streaming ignored frames
+        # must not starve the rest of the loop. What is left in the
+        # socket is still readable on the next turn.
+        if up.sock is None or up.dead:
+            return
         sock = up.sock
-        while up.sock is sock and not up.dead:
-            try:
-                data = up.sock.recv(65536)
-            except (BlockingIOError, InterruptedError):
+        try:
+            data = up.sock.recv(65536)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            self._own_disconnected(up, now)
+            return
+        if not data:
+            self._own_disconnected(up, now)
+            return
+        try:
+            frames = up.reader.feed(data)
+        except ProtocolError:
+            self._own_disconnected(up, now)
+            return
+        for opcode, payload in frames:
+            if up.dead or up.sock is not sock:
                 return
-            except OSError:
+            if opcode == OP_PING:
+                self._queue("own", up, OP_PONG, payload)
+            elif opcode == OP_CLOSE:
+                if not up.failure_logged:
+                    log(f"{self.targets[up.target_index]} closed the connection for application "
+                        f"ID {up.app_id}: {payload[:200].decode('utf-8', 'replace')}")
+                    # Discord did answer: do not follow this with the
+                    # "no Discord client answered" line for the same streak.
+                    up.failure_logged = True
                 self._own_disconnected(up, now)
                 return
-            if not data:
-                self._own_disconnected(up, now)
-                return
-            try:
-                frames = up.reader.feed(data)
-            except ProtocolError:
-                self._own_disconnected(up, now)
-                return
-            for opcode, payload in frames:
-                if up.dead or up.sock is not sock:
-                    return
-                if opcode == OP_PING:
-                    self._queue("own", up, OP_PONG, payload)
-                elif opcode == OP_CLOSE:
-                    if not up.failure_logged:
-                        log(f"{self.targets[up.target_index]} closed the connection for application "
-                            f"ID {up.app_id}: {payload[:200].decode('utf-8', 'replace')}")
+            elif opcode == OP_FRAME:
+                try:
+                    message = parse_frame_json(payload)
+                except (ValueError, UnicodeDecodeError):
                     self._own_disconnected(up, now)
                     return
-                elif opcode == OP_FRAME:
-                    try:
-                        message = parse_frame_json(payload)
-                    except (ValueError, UnicodeDecodeError):
-                        self._own_disconnected(up, now)
-                        return
-                    if not isinstance(message, dict):
-                        self._own_disconnected(up, now)
-                        return
-                    if message.get("evt") == "READY" and up.state == "await_ready":
-                        up.ready = True
-                        up.state = "ready"
-                        up.deadline = None
-                        up.backoff = RECONNECT_INITIAL
-                        up.failure_logged = False
-                        log(f"connected to Discord at {self.targets[up.target_index]}")
-                        if up.desired_start_ms is not None:
-                            self._queue_own_activity(up, up.desired_start_ms)
-                    elif message.get("evt") == "ERROR" and not up.error_logged:
-                        up.error_logged = True
-                        log(f"Discord client error: {message.get('data')!r}"[:300])
-                # Pongs and stray handshakes need no answer.
+                if not isinstance(message, dict):
+                    self._own_disconnected(up, now)
+                    return
+                if message.get("evt") == "READY" and up.state == "await_ready":
+                    up.ready = True
+                    up.state = "ready"
+                    up.deadline = None
+                    up.backoff = RECONNECT_INITIAL
+                    up.failure_logged = False
+                    log(f"connected to Discord at {self.targets[up.target_index]}")
+                    if up.desired_start_ms is not None:
+                        self._queue_own_activity(up, up.desired_start_ms)
+                elif message.get("evt") == "ERROR" and not up.error_logged:
+                    up.error_logged = True
+                    log(f"Discord client error: {message.get('data')!r}"[:300])
+            # Pongs and stray handshakes need no answer.
 
     def _own_writable(self, up, now):
         if up.state == "connecting":
@@ -1415,6 +1542,12 @@ class Bridge:
 
     def _setup_listener(self):
         path = self.listen_path
+        path_bytes = len(os.fsencode(path))
+        if path_bytes > 107:
+            # AF_UNIX paths are limited to 107 bytes (sun_path holds 108
+            # including the trailing NUL); say so instead of a bind error.
+            raise OSError(f"listen path is {path_bytes} bytes, "
+                          f"over the 107-byte AF_UNIX limit: {path}")
         try:
             info = os.lstat(path)
         except FileNotFoundError:
@@ -1431,6 +1564,9 @@ class Bridge:
         try:
             listener.bind(path)
             listener.listen(16)
+        except BaseException:
+            listener.close()
+            raise
         finally:
             os.umask(old_umask)
         self.listener = listener
@@ -1457,13 +1593,16 @@ class Bridge:
             self.proxies.append(proxy)
             self._update_events("client", proxy)
 
-    def _rate_allows(self, proxy, now):
+    def _rate_allows(self, now):
+        # One counter for the whole helper: clients share the budget, and
+        # reconnecting does not reset it. Coalescing stays per client.
         cutoff = now - RATE_WINDOW
-        while proxy.rate_times and proxy.rate_times[0] <= cutoff:
-            proxy.rate_times.popleft()
-        if len(proxy.rate_times) >= RATE_LIMIT:
+        while self.activity_rate_times \
+                and self.activity_rate_times[0] <= cutoff:
+            self.activity_rate_times.popleft()
+        if len(self.activity_rate_times) >= RATE_LIMIT:
             return False
-        proxy.rate_times.append(now)
+        self.activity_rate_times.append(now)
         return True
 
     def _forward_proxy_set(self, proxy, obj, has_activity):
@@ -1478,7 +1617,7 @@ class Bridge:
         up = proxy.upstream
         if up is None or not up.ready:
             return
-        if self._rate_allows(proxy, now):
+        if self._rate_allows(now):
             obj, has_activity = proxy.pending
             proxy.pending = None
             self._forward_proxy_set(proxy, obj, has_activity)
@@ -1491,14 +1630,13 @@ class Bridge:
         has_activity = isinstance(activity, dict)
         forwarded = {"cmd": "SET_ACTIVITY", "args": {"pid": os.getpid()}}
         if has_activity:
-            forwarded["args"]["activity"] = {key: activity[key] for key in ACTIVITY_KEYS
-                                             if key in activity}
+            forwarded["args"]["activity"] = sanitize_activity(activity)
         nonce = message.get("nonce")
         if isinstance(nonce, str) and len(nonce) <= 64:
             forwarded["nonce"] = nonce
         up = proxy.upstream
         if proxy.stage == "active" and up is not None and up.ready \
-                and self._rate_allows(proxy, now):
+                and self._rate_allows(now):
             proxy.pending = None
             self._forward_proxy_set(proxy, forwarded, has_activity)
         else:
@@ -1564,6 +1702,21 @@ class Bridge:
                     or not APP_ID_RE.fullmatch(client_id):
                 self._reject_client(proxy, "invalid client_id", now)
                 return
+            # Bridge-wide limits, kept on the bridge so reconnecting
+            # resets neither: few enough handshakes, few enough distinct
+            # client ids over the helper's whole lifetime.
+            cutoff = now - HANDSHAKE_WINDOW
+            while self.handshake_times and self.handshake_times[0] <= cutoff:
+                self.handshake_times.popleft()
+            if client_id not in self.client_ids \
+                    and len(self.client_ids) >= MAX_CLIENT_IDS:
+                self._reject_client(proxy, "too many connections", now)
+                return
+            if len(self.handshake_times) >= MAX_HANDSHAKES:
+                self._reject_client(proxy, "too many connections", now)
+                return
+            self.handshake_times.append(now)
+            self.client_ids.add(client_id)
             proxy.client_id = client_id
             proxy.stage = "connecting"
             proxy.deadline = None
@@ -1600,26 +1753,29 @@ class Bridge:
             self._proxy_set_activity(proxy, message, now)
 
     def _client_readable(self, proxy, now):
-        while proxy.client_sock is not None and not proxy.dead:
-            try:
-                data = proxy.client_sock.recv(65536)
-            except (BlockingIOError, InterruptedError):
+        # One recv per readable event: a game streaming ignored frames
+        # (pongs) waits for the next loop turn like everyone else.
+        if proxy.client_sock is None or proxy.dead:
+            return
+        try:
+            data = proxy.client_sock.recv(65536)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            self._close_proxy(proxy)
+            return
+        if not data:
+            self._close_proxy(proxy)
+            return
+        try:
+            frames = proxy.client_reader.feed(data)
+        except ProtocolError:
+            self._close_proxy(proxy)
+            return
+        for opcode, payload in frames:
+            if proxy.dead or proxy.client_sock is None:
                 return
-            except OSError:
-                self._close_proxy(proxy)
-                return
-            if not data:
-                self._close_proxy(proxy)
-                return
-            try:
-                frames = proxy.client_reader.feed(data)
-            except ProtocolError:
-                self._close_proxy(proxy)
-                return
-            for opcode, payload in frames:
-                if proxy.dead or proxy.client_sock is None:
-                    return
-                self._dispatch_client_frame(proxy, opcode, payload, now)
+            self._dispatch_client_frame(proxy, opcode, payload, now)
 
     def _client_writable(self, proxy):
         self._flush("client", proxy)
@@ -1684,56 +1840,73 @@ class Bridge:
         self._start_proxy_upstream(proxy, now)
 
     def _proxy_up_readable(self, proxy, up, now):
+        # One recv per readable event, as in _client_readable.
+        if up.sock is None or up.dead or proxy.dead:
+            return
         sock = up.sock
-        while up.sock is sock and not up.dead and not proxy.dead:
-            try:
-                data = up.sock.recv(65536)
-            except (BlockingIOError, InterruptedError):
+        try:
+            data = up.sock.recv(65536)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            self._proxy_up_disconnected(proxy, up, now)
+            return
+        if not data:
+            self._proxy_up_disconnected(proxy, up, now)
+            return
+        try:
+            frames = up.reader.feed(data)
+        except ProtocolError:
+            self._close_proxy(proxy)
+            return
+        for opcode, payload in frames:
+            if proxy.dead or up.sock is not sock:
                 return
-            except OSError:
-                self._proxy_up_disconnected(proxy, up, now)
-                return
-            if not data:
-                self._proxy_up_disconnected(proxy, up, now)
-                return
-            try:
-                frames = up.reader.feed(data)
-            except ProtocolError:
-                self._close_proxy(proxy)
-                return
-            for opcode, payload in frames:
-                if proxy.dead or up.sock is not sock:
-                    return
-                if opcode == OP_PING:
-                    self._queue("proxy_up", up, OP_PONG, payload)
-                elif opcode == OP_CLOSE:
-                    if up.state == "await_ready":
-                        self._fail_proxy_upstream_attempt(proxy, up, now)
-                    else:
-                        self._close_proxy(proxy)
-                    return
-                elif opcode == OP_PONG:
-                    pass
-                elif up.state == "await_ready":
-                    # Waiting for READY; anything else is not relayed yet.
-                    if opcode == OP_FRAME:
-                        try:
-                            message = parse_frame_json(payload)
-                        except (ValueError, UnicodeDecodeError):
-                            message = None
-                        if isinstance(message, dict) \
-                                and message.get("evt") == "READY":
-                            up.ready = True
-                            up.state = "ready"
-                            up.deadline = None
-                            proxy.stage = "active"
-                            self._queue("client", proxy, OP_FRAME, payload)
-                            self._flush_pending(proxy, now)
-                            self._reconcile_own(now)
+            if opcode == OP_PING:
+                self._queue("proxy_up", up, OP_PONG, payload)
+            elif opcode == OP_CLOSE:
+                if up.state == "await_ready":
+                    self._fail_proxy_upstream_attempt(proxy, up, now)
                 else:
-                    # Forwarded as they are (the size limit was enforced
-                    # by the reader); pings were answered above.
-                    self._queue("client", proxy, opcode, payload)
+                    self._close_proxy(proxy)
+                return
+            elif opcode == OP_PONG:
+                pass
+            elif up.state == "await_ready":
+                # Waiting for READY; anything else is not relayed yet.
+                if opcode == OP_FRAME:
+                    try:
+                        message = parse_frame_json(payload)
+                    except (ValueError, UnicodeDecodeError):
+                        message = None
+                    if isinstance(message, dict) \
+                            and message.get("evt") == "READY":
+                        up.ready = True
+                        up.state = "ready"
+                        up.deadline = None
+                        proxy.stage = "active"
+                        # READY carries the user's account record; the
+                        # sandboxed client gets a placeholder user
+                        # instead, and the rest of READY unchanged.
+                        ready_data = message.get("data")
+                        if not isinstance(ready_data, dict):
+                            ready_data = {}
+                            message["data"] = ready_data
+                        ready_data["user"] = {"id": "0",
+                                        "username": "discord-user",
+                                        "discriminator": "0",
+                                        "global_name": None,
+                                        "avatar": None,
+                                        "bot": False,
+                                        "flags": 0,
+                                        "premium_type": 0}
+                        self._queue("client", proxy, OP_FRAME, message)
+                        self._flush_pending(proxy, now)
+                        self._reconcile_own(now)
+            else:
+                # Forwarded as they are (the size limit was enforced
+                # by the reader); pings were answered above.
+                self._queue("client", proxy, opcode, payload)
 
     def _proxy_up_disconnected(self, proxy, up, now):
         if proxy.dead:
@@ -1766,6 +1939,16 @@ class Bridge:
     # -- timers, the loop, and shutdown ---------------------------------------
 
     def _check_timeouts(self, now):
+        for link in list(self.detached_own):
+            if link.dead or link.sock is None:
+                self.detached_own.remove(link)
+                continue
+            if link.detach_deadline is not None and now >= link.detach_deadline:
+                self._close_sock(link.sock)
+                link.sock = None
+                link.dead = True
+                link.closing_after_flush = False
+                self.detached_own.remove(link)
         up = self.own
         if up is not None and up.sock is not None and up.deadline is not None \
                 and now >= up.deadline and up.state in ("connecting", "await_ready"):
@@ -1790,15 +1973,25 @@ class Bridge:
             self._flush_pending(proxy, now)
 
     def _next_timeout(self, now):
-        candidates = [0.5, self.next_scan, self.next_db_retry]
-        if self.database is None and not self.app_id:
+        # Every deadline here is monotonic; 0.5 is a cap on the wait, not
+        # a deadline. Only active deadlines count: the database retry is
+        # inactive once a load is running (its result is picked up within
+        # the 0.5 s cap) or not needed at all.
+        candidates = [self.next_scan]
+        if self.database is None and not self.app_id \
+                and self.db_thread is None:
             candidates.append(self.next_db_retry)
         if self.own is not None:
             if self.own.state == "wait_retry":
                 candidates.append(self.own.retry_at)
             if self.own.deadline is not None:
                 candidates.append(self.own.deadline)
+        for link in self.detached_own:
+            if not link.dead and link.detach_deadline is not None:
+                candidates.append(link.detach_deadline)
         for proxy in self.proxies:
+            if proxy.dead:
+                continue
             if proxy.deadline is not None:
                 candidates.append(proxy.deadline)
             if proxy.close_deadline is not None:
@@ -1806,10 +1999,11 @@ class Bridge:
             up = proxy.upstream
             if up is not None and up.deadline is not None:
                 candidates.append(up.deadline)
-            if proxy.pending is not None and proxy.rate_times:
-                candidates.append(proxy.rate_times[0] + RATE_WINDOW)
-        future = [when - now for when in candidates if when > now]
-        return min([0.5] + future) if future else 0.0
+            if proxy.pending is not None and self.activity_rate_times:
+                candidates.append(self.activity_rate_times[0] + RATE_WINDOW)
+        if any(when <= now for when in candidates):
+            return 0.0
+        return min(0.5, min(when - now for when in candidates))
 
     def _signal_ready(self):
         if self.ready_fd is None or self.ready_written:
@@ -1838,15 +2032,18 @@ class Bridge:
     def run(self):
         def stop(_signum, _frame):
             self.stop = True
-        signal.signal(signal.SIGTERM, stop)
-        signal.signal(signal.SIGINT, stop)
+        try:
+            signal.signal(signal.SIGTERM, stop)
+            signal.signal(signal.SIGINT, stop)
+        except ValueError:
+            pass                         # not the main thread: no signals to take
         self._setup()
         try:
             while not self.stop:
                 if os.getppid() != self.parent_pid:
                     break                # the process that started us is gone
                 now = time.monotonic()
-                self._load_database_if_needed(time.time())
+                self._load_database_if_needed(now)
                 if now >= self.next_scan:
                     self._scan()
                     self.next_scan = time.monotonic() + SCAN_INTERVAL
@@ -2042,7 +2239,9 @@ def diagnose(bridge):
                 argv = read_argv(bridge.proc_root, pid)
                 first = argv[0] if argv else ""
                 out(f"  {pid}: {exe}" + (f"  argv[0]: {first[:160]}" if first != exe else ""))
-                if is_wine_loader(base_name(normalize_path(exe))):
+                exe_path = exe[:-len(" (deleted)")] \
+                    if isinstance(exe, str) and exe.endswith(" (deleted)") else exe
+                if is_wine_loader(base_name(normalize_path(exe_path))):
                     mapped = mapped_executables(bridge.proc_root, pid)
                     try:
                         os.close(os.open(os.path.join(bridge.proc_root, str(pid), "maps"), os.O_RDONLY))

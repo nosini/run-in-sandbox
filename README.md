@@ -1320,10 +1320,17 @@ installed, the helper can use the copy Vesktop already has instead.
 With `full`, a Discord socket is also present inside the sandbox, for native
 games that set their own Rich Presence. Only setting the activity passes
 through it: sign-in requests and every other Discord command are refused, so
-a game cannot ask for access to the account. Windows games under Proton talk
-to Discord through a Windows pipe instead, and need a bridge program inside
-the Windows prefix for this mode, such as rpc-bridge. Without such a program,
-a Windows game still gets the `detect` activity.
+a game cannot ask for access to the account. The game sees a connection with
+a fixed anonymous user in place of the account: no account ID, name or avatar
+reaches the game. Of an activity, only plain text, timestamps, image keys and
+party size pass; buttons and links are dropped, so a game cannot put clickable
+links on a profile. Activity updates are limited to five in 20 seconds,
+connections to ten in a minute, and application IDs to four in one launch.
+Windows games under Proton talk to Discord through a Windows pipe instead, and
+need a bridge program inside the Windows prefix for this mode, such as
+rpc-bridge. Without such a program, a Windows game still gets the `detect`
+activity. Under the systemd backend
+(`SANDBOX_SEPARATE_UID=systemd`), `full` behaves as `detect`, with a warning.
 
 This works with Vesktop installed from Flathub, with no `flatpak override`
 and no symlink: the helper finds Vesktop's socket in the Flatpak's runtime
