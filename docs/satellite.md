@@ -2,7 +2,9 @@
 
 The private satellite build comes from
 [nosini/xwayland-satellite](https://github.com/nosini/xwayland-satellite).
-Its popup lifetime fixes and regression tests are maintained in that fork.
+Its popup lifetime fixes, the `-app-id` option that names every window of a
+game after its sandbox, and their regression tests are maintained in that
+fork.
 
 Get the fork's prebuilt helper and install the launcher:
 

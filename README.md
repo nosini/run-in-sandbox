@@ -171,7 +171,12 @@ On a stock GNOME, for a game run with Proton,
 `StartupWMClass=steam_app_NAME` matches
 the app ID its windows get (see [Windows games — Proton](#windows-games--proton)),
 so the desktop shows a game window drawn on it directly with the game's icon
-and name; windows inside gamescope's window always show as gamescope. Visible
+and name; windows inside gamescope's window always show as gamescope. With
+`--x11-backend=satellite` and the private satellite helper from
+`get-satellite.sh`, every window of the game, native or Proton, carries the
+app ID `sandbox-game-NAME` and shows the game's icon and name on any desktop;
+the system's `xwayland-satellite` passes on each window's own X11 class
+instead. Visible
 shortcuts can be edited by hand: the manager updates only the name, the `Exec` and
 `TryExec` lines, and the icon (unless another one was chosen), adds a missing
 `StartupWMClass` without changing one that is there, and leaves every other

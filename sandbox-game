@@ -3819,6 +3819,12 @@ if [ "$X11_BACKEND" = satellite ]; then
     GS_CMD=( env WAYLAND_DISPLAY="$HOST_WL" XDG_RUNTIME_DIR=/run/sandbox-x11
              PATH="/run/sandbox-x11-bin:$SANDBOX_PATH"
              /run/sandbox-x11-bin/xwayland-satellite :0 -nolisten tcp )
+    # Satellite names each window after its X11 class. Our fork can name
+    # them all "sandbox-game-NAME" instead, the manager's entry, as a security
+    # context does: that is how a desktop without one (GNOME) finds the
+    # game's icon. Read whole, as a pipe closed early makes satellite panic.
+    SATELLITE_HELP="$("$SATELLITE_BIN" -help 2>/dev/null)" || true
+    [[ "$SATELLITE_HELP" != *$'\n-app-id '* ]] || GS_CMD+=( -app-id "sandbox-game-$NAME" )
 fi
 
 # ---- Wayland security context ---------------------------------------------

@@ -1635,7 +1635,8 @@ PY
             path = self.taskbar_path(name)
             # Every game has one: KDE names the windows of every sandbox that
             # has a security context after the entry's file name, as does
-            # GNOME where its Mutter has them.
+            # GNOME where its Mutter has them, and the private satellite
+            # names them so on any desktop.
             if (path.exists() or path.is_symlink()) and not self.hidden_entry(path):
                 return
             if not self.capture(name).is_dir():

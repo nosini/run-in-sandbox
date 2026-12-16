@@ -4905,6 +4905,46 @@ sys.exit(int(sys.argv[2]))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("SANDBOX_X11_TIMEOUT must be", result.stderr)
 
+    def test_satellite_names_windows_after_the_sandbox_where_it_can(self):
+        """A satellite with -app-id gives every window the menu entry's
+        name; one without it (upstream's) gets no option it would reject."""
+        self.recorded_args()                    # the bwrap recorder and the socket
+        scripts = self.base / "satellite-scripts"
+        scripts.mkdir()
+        for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
+                     "sandbox-landlock", "sandbox-attach"):
+            shutil.copy2(ROOT / name, scripts / name)
+        xwayland = self.base / "bin" / "Xwayland"
+        xwayland.write_text("#!/bin/sh\nexit 99\n")
+        xwayland.chmod(0o755)
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        helper = scripts / "sandbox-xwayland-satellite"
+
+        def server_args(help_lines):
+            text = self.base / "satellite-help"
+            text.write_text("use: xwayland-satellite [:<display>] [option]\n"
+                            + "".join(line + "\n" for line in help_lines))
+            helper.write_text(f"#!/bin/sh\n[ \"$1\" = -help ] || exit 99\nexec cat {text}\n")
+            helper.chmod(0o755)
+            result = subprocess.run(
+                [str(scripts / "sandbox-game"), "--wayland-x11", "--x11-backend=satellite",
+                 "--proton=" + str(proton), "--name", "Some-Game", self.game, "play.exe"],
+                env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = json.loads(result.stdout)
+            server = args.index("/run/sandbox-x11-bin/xwayland-satellite", args.index("--x11-server=30"))
+            return args[server + 1:server + 6]
+
+        self.assertEqual(server_args(["-ac                       disable access control",
+                                      "-app-id id                give every window this app ID"]),
+                         [":0", "-nolisten", "tcp", "-app-id", "sandbox-game-Some-Game"])
+        self.assertNotIn("-app-id", server_args(["-ac                       disable access control"]))
+        # Only an option of its own, not a word in another's help.
+        self.assertNotIn("-app-id", server_args(["-foo                      unlike -app-id x"]))
+
     @unittest.skipUnless(os.environ.get("TEST_SATELLITE") == "1", "set TEST_SATELLITE=1 for real satellite/Weston")
     def test_live_satellite_windows_and_internal_socket_isolation(self):
         for program in ("weston", "xwayland-satellite", "Xwayland"):
