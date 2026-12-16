@@ -4,14 +4,14 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")" && pwd)"
 BUILD_DIR="${SATELLITE_BUILD_DIR:-$ROOT/.satellite-build}"
-# The reviewed fork commit with the popup lifetime fixes, and the release
+# The reviewed fork commit with the popup lifetime fixes and -app-id, and the release
 # built from it. Moving to another one is a change to these lines, never
 # whatever the branch or the tag says today.
 REPO=https://github.com/nosini/xwayland-satellite
-COMMIT=7fac1ea497ca248c6b0032efcbd55dbd98b47925
-TAG=sandbox-0.8.3-1
+COMMIT=e22d5d28c4f22b2f5edd5f2071a4a5ef85df7d57
+TAG=sandbox-0.8.3-2
 ASSET=xwayland-satellite-x86_64-linux.tar.gz
-SHA256=ec463aead189d010fe5d8c64b6333e6f9bab1170611490dcbd057cfc318f79c4
+SHA256=b26e84322ed60f1f158b295b8dfe15e0100b94f913d591501128234ba7079b3b
 
 FROM_SOURCE=0
 case "$*" in

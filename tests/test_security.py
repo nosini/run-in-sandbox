@@ -10056,7 +10056,7 @@ class SatelliteScriptTests(unittest.TestCase):
         (checkout / "get-satellite.sh").chmod(0o755)
         bindir = base / "bin"
         bindir.mkdir()
-        commit = "7fac1ea497ca248c6b0032efcbd55dbd98b47925"
+        commit = "e22d5d28c4f22b2f5edd5f2071a4a5ef85df7d57"
         def tool(name, body):
             path = bindir / name
             path.write_text("#!/bin/sh\n" + body + "\n")

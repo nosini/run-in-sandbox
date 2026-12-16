@@ -289,7 +289,7 @@ class SatelliteTests(ScriptTestCase):
                           encoding="utf-8")
         return root, script
 
-    def satellite_stubs(self, commit='7fac1ea497ca248c6b0032efcbd55dbd98b47925'):
+    def satellite_stubs(self, commit='e22d5d28c4f22b2f5edd5f2071a4a5ef85df7d57'):
         stubbin = self.base / "bin"
         stubbin.mkdir()
         self.write_exec(stubbin / "pkg-config", "#!/bin/bash\nexit 0\n")
