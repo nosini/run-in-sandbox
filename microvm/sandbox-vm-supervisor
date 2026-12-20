@@ -940,6 +940,58 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
     os.chmod(path, 0o755)
 
 
+def _normalize_mount_target(path):
+    p = os.path.abspath(str(path))
+    parent = os.path.dirname(p)
+    base = os.path.basename(p)
+    try:
+        parent = os.path.realpath(parent)
+    except OSError:
+        pass
+    return os.path.join(parent, base) if base else parent
+
+
+def _unescape_mountinfo(field):
+    return (field.replace("\\040", " ")
+                 .replace("\\011", "\t")
+                 .replace("\\012", "\n")
+                 .replace("\\134", "\\"))
+
+
+def is_mountpoint(path, mountinfo_path="/proc/self/mountinfo"):
+    target = _normalize_mount_target(path)
+    try:
+        with open(mountinfo_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split(" ")
+                if len(parts) > 4 and _unescape_mountinfo(parts[4]) == target:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def unmount_fuse_overlay(mp, retries=10, delay=0.1):
+    mp_str = str(mp)
+    if not is_mountpoint(mp_str):
+        return
+    fusermount = shutil.which("fusermount3") or shutil.which("fusermount") or "fusermount3"
+    for _ in range(retries):
+        res = subprocess.run(
+            [fusermount, "-u", mp_str],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 0 or not is_mountpoint(mp_str):
+            return
+        time.sleep(delay)
+    subprocess.run(
+        [fusermount, "-uz", mp_str],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def mount_fuse_overlay(lower, upper, work, merged):
     fd_l = os.open(str(lower), os.O_RDONLY | os.O_DIRECTORY)
     fd_u = os.open(str(upper), os.O_RDONLY | os.O_DIRECTORY)
@@ -1171,6 +1223,7 @@ def main():
             ov_rw = cap / "overlay" / "rw"
             ov_work = cap / "overlay" / "work"
             ov_merged = cap / "merged"
+            unmount_fuse_overlay(ov_merged)
             for d in (ov_rw, ov_merged):
                 d.mkdir(parents=True, exist_ok=True)
             reset_overlay_work(ov_work)
@@ -1545,9 +1598,7 @@ def main():
         if attach_dir is not None:
             shutil.rmtree(attach_dir, ignore_errors=True)
         for mp in reversed(fuse_mounts):
-            subprocess.run(["fusermount3", "-u", str(mp)],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
+            unmount_fuse_overlay(mp)
         try:
             os.chmod(run_tmp / "vmm-xdg", 0o700)
         except OSError:

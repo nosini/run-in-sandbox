@@ -2694,7 +2694,8 @@ cleanup() {
         wait "$w" 2>/dev/null || true
     fi
     for m in "${CLEANUP[@]}"; do
-        fusermount3 -u "$m" 2>/dev/null || fusermount -u "$m" 2>/dev/null || true
+        fusermount3 -u "$m" 2>/dev/null || fusermount -u "$m" 2>/dev/null \
+            || fusermount3 -uz "$m" 2>/dev/null || fusermount -uz "$m" 2>/dev/null || true
     done
     CLEANUP=()
     unwork
@@ -4514,7 +4515,9 @@ fuse_overlay() {                     # lower, upper, work, mountpoint
 # the same options, whatever this bwrap supports.
 if [ "$MICROVM" = 1 ]; then
     # sandbox-vm-supervisor mounts host fuse-overlayfs for /game (and /proton)
-    # and writes $CAP/.overlay-fuse before mounting.
+    # and writes $CAP/.overlay-fuse before mounting. Register $CAP/merged here
+    # too so cleanup() unmounts it if the supervisor is SIGKILLed.
+    CLEANUP+=( "$CAP/merged" )
     OVERLAY_ARGS=()
 elif [ "$SEPARATE_UID" != 0 ] || [[ "$(bwrap --help 2>&1)" == *--overlay* ]]; then     # no grep -q: see probe_limits
     # A prior launch (e.g. --microvm or bwrap without --overlay) may have

@@ -499,6 +499,37 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
                                  capture_output=True, text=True, timeout=15)
             self.assertRegex(chk.stdout, r"(?m)^\s*(ok|--)\s+microvm\s+--microvm ")
 
+    def test_fuse_mountpoint_detection_and_unmount_fallback(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            mp = base / "my game" / "merged"
+            mp.parent.mkdir(parents=True)
+            mp.mkdir()
+            mi = base / "mountinfo"
+            escaped = str(mp).replace(" ", "\\040")
+            mi.write_text(
+                f"123 100 0:99 / {escaped} rw,nosuid,nodev - fuse.fuse-overlayfs fuse-overlayfs rw\n"
+            )
+            self.assertTrue(SUPERVISOR.is_mountpoint(mp, mountinfo_path=str(mi)))
+            self.assertFalse(SUPERVISOR.is_mountpoint(base / "other", mountinfo_path=str(mi)))
+
+            # Verify retries + lazy -uz fallback when -u keeps failing.
+            calls = []
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                return mock.Mock(returncode=1 if "-u" in cmd else 0)
+
+            with mock.patch.object(SUPERVISOR, "is_mountpoint", return_value=True), \
+                 mock.patch.object(SUPERVISOR.shutil, "which", return_value="/usr/bin/fusermount3"), \
+                 mock.patch.object(SUPERVISOR.subprocess, "run", side_effect=fake_run):
+                SUPERVISOR.unmount_fuse_overlay(mp, retries=2, delay=0.0)
+            self.assertEqual(calls, [
+                ["/usr/bin/fusermount3", "-u", str(mp)],
+                ["/usr/bin/fusermount3", "-u", str(mp)],
+                ["/usr/bin/fusermount3", "-uz", str(mp)],
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()
