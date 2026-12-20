@@ -44,8 +44,10 @@ git -C "$WORK/src" checkout -q FETCH_HEAD
 #    set_maximized requests on --expose-wayland clients and never replies with a
 #    resized xdg_toplevel.configure(W, H), leaving X11 fullscreen games stuck at
 #    their initial windowed size (e.g. 1272x686 cropping a 1920x1080 frame).
-#    Resize the X11 window immediately to the output dimensions on non-Aura
-#    compositors (any subsequent compositor xdg_toplevel.configure still wins).
+#    Schedule a wl_display_sync round-trip barrier after fullscreen/maximize
+#    requests on non-Aura compositors: if the host compositor sent a sized
+#    xdg_toplevel.configure(W, H) (e.g. GNOME Mutter, KWin), do nothing; if it
+#    did not (e.g. gamescope 3.16.x), apply output-sized X11 geometry locally.
 python3 - "$WORK/src/vm_tools/sommelier" <<'PY'
 import sys
 from pathlib import Path
@@ -75,7 +77,18 @@ patch_once(
     "  int saved_y = 0;\n"
     "  int saved_width = 0;\n"
     "  int saved_height = 0;\n"
+    "  uint32_t sized_configure_count = 0;\n"
+    "  uint32_t fullscreen_sync_configure_count = 0;\n"
+    "  struct wl_callback* fullscreen_sync_cb = nullptr;\n"
     "  struct xdg_surface* xdg_surface = nullptr;\n",
+)
+
+patch_once(
+    "sommelier-window.h",
+    "void sl_configure_window(struct sl_window* window);\n",
+    "void sl_configure_window(struct sl_window* window);\n"
+    "void sl_schedule_local_fullscreen_fallback(struct sl_context* ctx,\n"
+    "                                           struct sl_window* window);\n",
 )
 
 patch_once(
@@ -139,11 +152,22 @@ patch_once(
 
 patch_once(
     "sommelier-window.cc",
+    "  if (width && height) {\n",
+    "  if (width && height) {\n"
+    "    window->sized_configure_count++;\n",
+)
+
+patch_once(
+    "sommelier-window.cc",
     "    if (window->xdg_surface) {\n"
     "      xdg_surface_destroy(window->xdg_surface);\n"
     "      window->xdg_surface = nullptr;\n"
     "    }\n"
     "    window->realized = 0;\n",
+    "    if (window->fullscreen_sync_cb) {\n"
+    "      wl_callback_destroy(window->fullscreen_sync_cb);\n"
+    "      window->fullscreen_sync_cb = nullptr;\n"
+    "    }\n"
     "    if (window->xdg_surface) {\n"
     "      xdg_surface_destroy(window->xdg_surface);\n"
     "      window->xdg_surface = nullptr;\n"
@@ -183,6 +207,9 @@ patch_once(
     "      window->deferred_commit = true;\n"
     "    }\n"
     "    wl_surface_commit(host_surface->proxy);\n"
+    "    if (window->fullscreen || window->maximized) {\n"
+    "      sl_schedule_local_fullscreen_fallback(ctx, window);\n"
+    "    }\n"
     "    return;\n"
     "  }\n"
     "  if (!window->xdg_configured) {\n"
@@ -193,26 +220,12 @@ patch_once(
 
 patch_once(
     "sommelier.cc",
-    "  window->border_width = 0;\n"
-    "  sl_adjust_window_size_for_screen_size(window);\n",
-    "  window->border_width = 0;\n"
-    "  if (!ctx->aura_shell && (window->fullscreen || window->maximized)) {\n"
-    "    const sl_host_output* output =\n"
-    "        ctx->host_outputs.empty() ? nullptr : ctx->host_outputs[0];\n"
-    "    if (output && output->virt_rotated_width > 0 &&\n"
-    "        output->virt_rotated_height > 0) {\n"
-    "      window->x = output->virt_x;\n"
-    "      window->y = output->virt_y;\n"
-    "      window->width = output->virt_rotated_width;\n"
-    "      window->height = output->virt_rotated_height;\n"
-    "    } else {\n"
-    "      window->x = 0;\n"
-    "      window->y = 0;\n"
-    "      window->width = ctx->screen->width_in_pixels;\n"
-    "      window->height = ctx->screen->height_in_pixels;\n"
-    "    }\n"
+    "  if (window->xdg_popup) {\n",
+    "  if (window->fullscreen_sync_cb) {\n"
+    "    wl_callback_destroy(window->fullscreen_sync_cb);\n"
+    "    window->fullscreen_sync_cb = nullptr;\n"
     "  }\n"
-    "  sl_adjust_window_size_for_screen_size(window);\n",
+    "  if (window->xdg_popup) {\n",
 )
 
 patch_once(
@@ -324,6 +337,38 @@ patch_once(
     "  xcb()->change_property(ctx->connection, XCB_PROP_MODE_REPLACE, window->id,\n"
     "                         ctx->atoms[ATOM_NET_WM_STATE].value, XCB_ATOM_ATOM, 32,\n"
     "                         state_idx, states);\n"
+    "  xcb_flush(ctx->connection);\n"
+    "}\n\n"
+    "static void sl_fullscreen_sync_done(void* data,\n"
+    "                                    struct wl_callback* callback,\n"
+    "                                    uint32_t callback_data) {\n"
+    "  UNUSED(callback_data);\n"
+    "  struct sl_window* window = static_cast<sl_window*>(data);\n"
+    "  if (window->fullscreen_sync_cb == callback) {\n"
+    "    window->fullscreen_sync_cb = nullptr;\n"
+    "  }\n"
+    "  wl_callback_destroy(callback);\n"
+    "  if (window->sized_configure_count == window->fullscreen_sync_configure_count) {\n"
+    "    sl_apply_local_fullscreen_geometry(\n"
+    "        window->ctx, window, window->fullscreen || window->maximized);\n"
+    "  }\n"
+    "}\n\n"
+    "static const struct wl_callback_listener sl_fullscreen_sync_listener = {\n"
+    "    sl_fullscreen_sync_done};\n\n"
+    "void sl_schedule_local_fullscreen_fallback(struct sl_context* ctx,\n"
+    "                                           struct sl_window* window) {\n"
+    "  if (ctx->aura_shell || !window->managed || !window->xdg_toplevel ||\n"
+    "      !ctx->display) {\n"
+    "    return;\n"
+    "  }\n"
+    "  if (window->fullscreen_sync_cb) {\n"
+    "    wl_callback_destroy(window->fullscreen_sync_cb);\n"
+    "    window->fullscreen_sync_cb = nullptr;\n"
+    "  }\n"
+    "  window->fullscreen_sync_configure_count = window->sized_configure_count;\n"
+    "  window->fullscreen_sync_cb = wl_display_sync(ctx->display);\n"
+    "  wl_callback_add_listener(window->fullscreen_sync_cb,\n"
+    "                           &sl_fullscreen_sync_listener, window);\n"
     "}\n\n"
     "void sl_handle_client_message(struct sl_context* ctx,\n",
 )
@@ -337,10 +382,10 @@ patch_once(
     "            }\n",
     "            if (window->xdg_toplevel && !window->iconified) {\n"
     "              xdg_toplevel_set_fullscreen(window->xdg_toplevel, nullptr);\n"
+    "              sl_schedule_local_fullscreen_fallback(ctx, window);\n"
     "            } else {\n"
     "              window->pending_fullscreen_change = true;\n"
-    "            }\n"
-    "            sl_apply_local_fullscreen_geometry(ctx, window, true);\n",
+    "            }\n",
 )
 
 patch_once(
@@ -352,10 +397,10 @@ patch_once(
     "            }\n",
     "            if (window->xdg_toplevel && !window->iconified) {\n"
     "              xdg_toplevel_unset_fullscreen(window->xdg_toplevel);\n"
+    "              sl_schedule_local_fullscreen_fallback(ctx, window);\n"
     "            } else {\n"
     "              window->pending_fullscreen_change = true;\n"
-    "            }\n"
-    "            sl_apply_local_fullscreen_geometry(ctx, window, window->maximized);\n",
+    "            }\n",
 )
 
 patch_once(
@@ -367,10 +412,10 @@ patch_once(
     "          }\n",
     "          if (window->xdg_toplevel && !window->iconified) {\n"
     "            xdg_toplevel_set_maximized(window->xdg_toplevel);\n"
+    "            sl_schedule_local_fullscreen_fallback(ctx, window);\n"
     "          } else {\n"
     "            window->pending_maximized_change = true;\n"
-    "          }\n"
-    "          sl_apply_local_fullscreen_geometry(ctx, window, true);\n",
+    "          }\n",
 )
 
 patch_once(
@@ -382,10 +427,10 @@ patch_once(
     "          }\n",
     "          if (window->xdg_toplevel && !window->iconified) {\n"
     "            xdg_toplevel_unset_maximized(window->xdg_toplevel);\n"
+    "            sl_schedule_local_fullscreen_fallback(ctx, window);\n"
     "          } else {\n"
     "            window->pending_maximized_change = true;\n"
-    "          }\n"
-    "          sl_apply_local_fullscreen_geometry(ctx, window, window->fullscreen);\n",
+    "          }\n",
 )
 
 patch_once(
