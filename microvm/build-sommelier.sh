@@ -102,10 +102,33 @@ patch_once(
 
 patch_once(
     "sommelier.h",
+    "struct sl_host_output;\n",
+    "struct sl_host_output;\n"
+    "struct sl_host_buffer;\n",
+)
+
+patch_once(
+    "sommelier.h",
     "  struct wl_buffer* proxy_buffer;\n",
     "  struct wl_buffer* proxy_buffer;\n"
     "  struct wl_buffer* last_attached_buffer;\n"
+    "  WeakResourcePtr<sl_host_buffer> last_attached_host_buffer;\n"
     "  bool detached_before_configure;\n",
+)
+
+patch_once(
+    "sommelier.h",
+    "struct sl_data_source_send_request {\n",
+    "static inline struct wl_buffer* sl_host_surface_last_buffer(\n"
+    "    struct sl_host_surface* host) {\n"
+    "  if (host->last_attached_buffer) {\n"
+    "    return host->last_attached_buffer;\n"
+    "  }\n"
+    "  return host->last_attached_host_buffer\n"
+    "             ? host->last_attached_host_buffer->proxy\n"
+    "             : nullptr;\n"
+    "}\n\n"
+    "struct sl_data_source_send_request {\n",
 )
 
 patch_once(
@@ -423,9 +446,10 @@ patch_once(
     "    if (host_surface && window->xdg_configured &&\n"
     "        (acked || window->deferred_commit)) {\n"
     "      if (host_surface->detached_before_configure) {\n"
-    "        if (host_surface->last_attached_buffer) {\n"
+    "        struct wl_buffer* last_buf = sl_host_surface_last_buffer(host_surface);\n"
+    "        if (last_buf) {\n"
     "          wl_surface_attach(host_surface->proxy,\n"
-    "                            host_surface->last_attached_buffer,\n"
+    "                            last_buf,\n"
     "                            host_surface->contents_x_offset,\n"
     "                            host_surface->contents_y_offset);\n"
     "        }\n"
@@ -490,7 +514,7 @@ patch_once(
     "sommelier-window.cc",
     "  // Drain all satisfiable pending configures before committing so the host\n",
     "  if (created_xdg_surface) {\n"
-    "    if (host_surface->last_attached_buffer) {\n"
+    "    if (sl_host_surface_last_buffer(host_surface)) {\n"
     "      wl_surface_attach(host_surface->proxy, nullptr, 0, 0);\n"
     "      host_surface->detached_before_configure = true;\n"
     "      window->deferred_commit = true;\n"
@@ -743,10 +767,12 @@ patch_once(
     "  }\n",
     "  if (host->current_buffer) {\n"
     "    assert(host->current_buffer->internal);\n"
+    "    host->last_attached_host_buffer.Reset();\n"
     "    host->last_attached_buffer = host->current_buffer->internal;\n"
     "    wl_surface_attach(host->proxy, host->current_buffer->internal, x, y);\n"
     "  } else {\n"
-    "    host->last_attached_buffer = buffer_proxy;\n"
+    "    host->last_attached_buffer = nullptr;\n"
+    "    host->last_attached_host_buffer = host_buffer;\n"
     "    wl_surface_attach(host->proxy, buffer_proxy, x, y);\n"
     "  }\n"
     "  host->detached_before_configure = false;\n",
@@ -763,8 +789,9 @@ patch_once(
     "        if (window->xdg_surface) {\n"
     "          if (window->xdg_configured) {\n"
     "            if (host->detached_before_configure) {\n"
-    "              if (host->last_attached_buffer) {\n"
-    "                wl_surface_attach(host->proxy, host->last_attached_buffer,\n"
+    "              struct wl_buffer* last_buf = sl_host_surface_last_buffer(host);\n"
+    "              if (last_buf) {\n"
+    "                wl_surface_attach(host->proxy, last_buf,\n"
     "                                  host->contents_x_offset,\n"
     "                                  host->contents_y_offset);\n"
     "              }\n"
@@ -785,6 +812,7 @@ patch_once(
     "  host_surface->proxy_buffer = nullptr;\n",
     "  host_surface->proxy_buffer = nullptr;\n"
     "  host_surface->last_attached_buffer = nullptr;\n"
+    "  host_surface->last_attached_host_buffer.Reset();\n"
     "  host_surface->detached_before_configure = false;\n",
 )
 PY
