@@ -984,9 +984,14 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
             "    exit 1",
             "fi",
         ]
-    lines += [
-        '"$@"',
-    ]
+    if use_agent:
+        lines += [
+            'python3 -I /helpers/sandbox-vm-guest-agent --scope-exec -- "$@"',
+        ]
+    else:
+        lines += [
+            '"$@"',
+        ]
     path.write_text("\n".join(lines) + "\n")
     os.chmod(path, 0o755)
 

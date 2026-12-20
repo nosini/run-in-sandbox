@@ -833,14 +833,43 @@ if terminal:
 
     threading.Thread(target=pump_tty_in, daemon=True).start()
 else:
+    sig_r, sig_w = os.pipe()
+    os.set_blocking(sig_r, False)
+    os.set_blocking(sig_w, False)
+
     def forward_sig(sig, _frame):
         try:
-            send_safe(MSG_SIGNAL, json.dumps({"signal": sig}).encode("utf-8"))
+            os.write(sig_w, bytes([sig & 0xFF]))
         except OSError:
             pass
 
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
         signal.signal(sig, forward_sig)
+
+    def pump_signals():
+        sel = selectors.DefaultSelector()
+        sel.register(sig_r, selectors.EVENT_READ)
+        try:
+            while not stop_ev.is_set():
+                for _key, _ in sel.select(timeout=0.2):
+                    try:
+                        raw = os.read(sig_r, 64)
+                    except OSError:
+                        return
+                    for sig_num in raw:
+                        try:
+                            send_safe(MSG_SIGNAL, json.dumps({"signal": sig_num}).encode("utf-8"))
+                        except OSError:
+                            return
+        finally:
+            sel.close()
+            for fd in (sig_r, sig_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    threading.Thread(target=pump_signals, daemon=True).start()
 
     def pump_pipe_in():
         if os.isatty(0):
@@ -869,7 +898,10 @@ else:
 exit_code = 1
 try:
     while True:
-        mtype, payload = recv_frame(conn)
+        try:
+            mtype, payload = recv_frame(conn)
+        except (OSError, ValueError) as e:
+            sys.exit(f"sandbox-attach: protocol error from microVM: {e}")
         if mtype is None:
             sys.exit("sandbox-attach: the sandbox ended")
         if mtype == MSG_STDOUT:
@@ -879,8 +911,16 @@ try:
         elif mtype == MSG_ERROR:
             sys.exit(f"sandbox-attach: {payload.decode('utf-8', errors='replace')}")
         elif mtype == MSG_EXIT:
-            code = json.loads(payload.decode("utf-8"))["status"]
-            exit_code = code if code >= 0 else 128 - code
+            try:
+                obj = json.loads(payload.decode("utf-8"))
+                if not isinstance(obj, dict):
+                    raise ValueError("exit payload must be object")
+                code = obj["status"]
+                if type(code) is not int:
+                    raise ValueError("status must be int")
+            except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                sys.exit("sandbox-attach: malformed exit message from microVM")
+            exit_code = min(code, 255) if code >= 0 else min(128 - code, 255)
             break
 finally:
     stop_ev.set()

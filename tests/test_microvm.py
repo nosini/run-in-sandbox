@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import signal
 import socket
 import struct
 import subprocess
@@ -388,6 +389,7 @@ class SupervisorHelperTests(unittest.TestCase):
             self.assertIn("--discord-socket /tmp/xdg-runtime/discord-ipc-0", txt)
             self.assertIn("--attach-port 5004", txt)
             self.assertIn('kill "$AGENT_PID"', txt)
+            self.assertIn('python3 -I /helpers/sandbox-vm-guest-agent --scope-exec -- "$@"', txt)
 
 
 class GuestAgentAndAttachTests(unittest.TestCase):
@@ -553,6 +555,192 @@ class GuestAgentAndAttachTests(unittest.TestCase):
         self.assertIn("stopped stopme", stp.stdout)
         self.assertIsNotNone(dummy.wait(timeout=5.0))
         self.assertTrue((self.home / "game-sandboxes" / "stopme" / ".stopped").exists())
+
+    def test_scope_exec_blocks_signaling_and_ptracing_agent(self):
+        probe = (
+            "import ctypes, errno, os; "
+            f"target = {self.agent.pid}; "
+            "libc = ctypes.CDLL(None, use_errno=True); "
+            "blocked_kill = False\n"
+            "try:\n"
+            "    os.kill(target, 0)\n"
+            "except PermissionError:\n"
+            "    blocked_kill = True\n"
+            "assert blocked_kill, 'kill(agent, 0) was not blocked'\n"
+            "rc = libc.ptrace(16, target, 0, 0)\n"
+            "assert rc == -1 and ctypes.get_errno() == errno.EPERM, (rc, ctypes.get_errno())\n"
+        )
+        r = subprocess.run(
+            [sys.executable, "-I", str(AGENT_BIN), "--scope-exec", "--",
+             sys.executable, "-c", probe],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_attach_pipe_disconnect_kills_orphan_and_pty_bad_size(self):
+        pidfile = self.base / "orphan.pid"
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)
+        s.connect(str(self.sock))
+        req = {
+            "argv": ["/bin/sh", "-c", f"echo $$ > {pidfile}; exec sleep 30"],
+            "terminal": False,
+        }
+        payload = json.dumps(req).encode("utf-8")
+        s.sendall(struct.pack("!BI", 0x01, len(payload)) + payload)
+        deadline = time.monotonic() + 5.0
+        while not pidfile.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(pidfile.is_file(), "attached pipe command did not start")
+        child_pid = int(pidfile.read_text().strip())
+        # Disconnect abruptly without waiting for exit.
+        s.close()
+        deadline = time.monotonic() + 5.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, "non-TTY attached process should receive SIGHUP on disconnect")
+
+        # Malformed non-numeric size in PTY request must not crash the agent.
+        s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(s2.close)
+        s2.settimeout(5.0)
+        s2.connect(str(self.sock))
+        req2 = {"argv": ["/bin/sh", "-c", "echo BAD_SIZE_OK"], "terminal": True, "size": ["bad", None]}
+        p2 = json.dumps(req2).encode("utf-8")
+        s2.sendall(struct.pack("!BI", 0x01, len(p2)) + p2)
+        seen_exit = False
+        while True:
+            hdr = s2.recv(5)
+            if not hdr:
+                break
+            mtype, length = struct.unpack("!BI", hdr)
+            body = b""
+            while len(body) < length:
+                body += s2.recv(length - len(body))
+            if mtype == 0x13:
+                seen_exit = True
+                break
+        self.assertTrue(seen_exit)
+
+    def test_attach_non_tty_signal_self_pipe_and_malformed_exit(self):
+        # 1. Non-TTY SIGINT forwarding via self-pipe (no lock deadlock).
+        self._write_record("testvm")
+        ready_f = self.base / "sig.ready"
+        proc = subprocess.Popen(
+            [str(SANDBOX_ATTACH), "--name", "testvm", "--exec", "--",
+             "/bin/sh", "-c", f"trap 'echo GOT_INT; exit 42' INT; touch {ready_f}; sleep 10"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=self._env(), text=True,
+        )
+        def _cleanup_proc():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            for st in (proc.stdin, proc.stdout, proc.stderr):
+                if st is not None:
+                    st.close()
+        self.addCleanup(_cleanup_proc)
+        deadline = time.monotonic() + 5.0
+        while not ready_f.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready_f.is_file())
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=5.0)
+        self.assertEqual(proc.returncode, 42, f"stdout={out!r} stderr={err!r}")
+        self.assertIn("GOT_INT", out)
+
+        # 2. Malformed MSG_EXIT frames from an untrusted guest must not crash VM_CLIENT.
+        for bad_payload in (b"not-json", b'{"status":"oops"}', b'{"status":true}'):
+            bad_sock = self.rt / "sandbox-vm" / "a-bad" / "s"
+            bad_sock.parent.mkdir(parents=True, exist_ok=True)
+            if bad_sock.exists():
+                bad_sock.unlink()
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(bad_sock))
+            srv.listen(1)
+
+            def serve_once(sock_obj=srv, payload_bytes=bad_payload):
+                try:
+                    c, _ = sock_obj.accept()
+                    with c:
+                        c.recv(4096)
+                        c.sendall(struct.pack("!BI", 0x13, len(payload_bytes)) + payload_bytes)
+                finally:
+                    sock_obj.close()
+
+            import threading as _th
+            t = _th.Thread(target=serve_once, daemon=True)
+            t.start()
+
+            rec = {
+                "name": "badvm",
+                "supervisor_pid": self.agent.pid,
+                "supervisor_start": SUPERVISOR.proc_start_time(self.agent.pid),
+                "vmm_pid": self.agent.pid,
+                "vmm_start": SUPERVISOR.proc_start_time(self.agent.pid),
+                "capture_dir": str(self.home / "game-sandboxes" / "badvm"),
+                "proton": False,
+                "has_tools": False,
+                "attach_sock": str(bad_sock),
+                "guest_home": str(self.home),
+            }
+            (self.rt / "sandbox-vm" / "badvm.json").write_text(json.dumps(rec))
+            r = subprocess.run(
+                [str(SANDBOX_ATTACH), "--name", "badvm", "--exec", "--", "/bin/true"],
+                stdin=subprocess.DEVNULL, env=self._env(),
+                capture_output=True, text=True, timeout=10,
+            )
+            t.join(timeout=2.0)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("malformed exit message", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_proc_alive_match_rejects_none_start_and_zombies_and_prunes_orphans(self):
+        self._write_record("testvm")
+        # Record missing vmm_start (None) must be rejected and pruned.
+        none_rec = self.rt / "sandbox-vm" / "nonestart.json"
+        none_rec.write_text(json.dumps({
+            "name": "nonestart", "supervisor_pid": self.agent.pid, "supervisor_start": None,
+            "vmm_pid": self.agent.pid, "vmm_start": None,
+            "attach_sock": str(self.sock), "proton": False, "has_tools": False,
+        }))
+        # Unreaped zombie child must be rejected and pruned.
+        zombie = subprocess.Popen(["/bin/true"], stdin=subprocess.DEVNULL)
+        self.addCleanup(zombie.wait)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            st = Path(f"/proc/{zombie.pid}/stat").read_text()
+            if st[st.rfind(")") + 2:].split()[0] == "Z":
+                break
+            time.sleep(0.02)
+        z_start = SUPERVISOR.proc_start_time(zombie.pid)
+        z_rec = self.rt / "sandbox-vm" / "zombievm.json"
+        z_rec.write_text(json.dumps({
+            "name": "zombievm", "supervisor_pid": zombie.pid, "supervisor_start": z_start,
+            "vmm_pid": zombie.pid, "vmm_start": z_start,
+            "attach_sock": str(self.sock), "proton": False, "has_tools": False,
+        }))
+        # Orphaned a-<deadpid> dir must be pruned.
+        orphan_dir = self.rt / "sandbox-vm" / "a-99999999"
+        orphan_dir.mkdir(parents=True, exist_ok=True)
+        (orphan_dir / "s").touch()
+
+        listed = subprocess.run([str(SANDBOX_ATTACH), "--list"], env=self._env(),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("testvm", listed.stdout)
+        self.assertNotIn("nonestart", listed.stdout)
+        self.assertNotIn("zombievm", listed.stdout)
+        self.assertFalse(none_rec.exists())
+        self.assertFalse(z_rec.exists())
+        self.assertFalse(orphan_dir.exists())
+        self.assertTrue(self.sock.parent.exists())
 
 
 class IsolationPreferencesAndCliTests(unittest.TestCase):

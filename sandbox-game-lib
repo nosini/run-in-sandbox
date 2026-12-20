@@ -1780,39 +1780,50 @@ running_microvms() {                  # $1 = NAME, empty for all
     local rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     [ -d "$rt/sandbox-vm" ] || return 0
     python3 -I - "$rt/sandbox-vm" "${1:-}" <<'PY'
-import json, os, re, stat, sys
+import json, os, re, shutil, stat, sys
 from pathlib import Path
 
 rec_dir = Path(sys.argv[1])
 want = sys.argv[2]
 uid = os.getuid()
 name_re = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*$")
+adir_re = re.compile(r"^a-([0-9]+)$")
 
 
-def proc_alive_match(pid, expected_start):
-    if not isinstance(pid, int) or pid <= 1:
-        return False
+def _proc_stat(pid):
+    if type(pid) is not int or pid <= 1:
+        return None
     pdir = Path(f"/proc/{pid}")
     try:
         st = os.stat(pdir)
         if st.st_uid != uid:
-            return False
+            return None
         data = (pdir / "stat").read_text(errors="replace")
     except OSError:
-        return False
+        return None
     rparen = data.rfind(")")
     if rparen < 0:
-        return False
+        return None
     fields = data[rparen + 2:].split()
     if len(fields) <= 19:
-        return False
+        return None
     try:
-        start = int(fields[19])
+        return fields[0], int(fields[19])
     except ValueError:
+        return None
+
+
+def proc_alive_match(pid, expected_start):
+    if type(expected_start) is not int:
         return False
-    return expected_start is None or start == expected_start
+    info = _proc_stat(pid)
+    if info is None:
+        return False
+    state, start = info
+    return state != "Z" and start == expected_start
 
 
+live_attach_dirs = set()
 for p in sorted(rec_dir.glob("*.json")):
     try:
         st = os.lstat(p)
@@ -1830,8 +1841,6 @@ for p in sorted(rec_dir.glob("*.json")):
     if (not isinstance(name, str) or name != p.stem
             or not name_re.match(name) or name in (".", "..", ".locks")):
         continue
-    if want and name != want:
-        continue
     vmm_pid = rec.get("vmm_pid")
     vmm_start = rec.get("vmm_start")
     sup_pid = rec.get("supervisor_pid")
@@ -1847,8 +1856,32 @@ for p in sorted(rec_dir.glob("*.json")):
     attach_sock = rec.get("attach_sock", "")
     if not isinstance(attach_sock, str) or "\t" in attach_sock or "\n" in attach_sock:
         attach_sock = ""
+    if attach_sock:
+        try:
+            ap = Path(attach_sock).parent
+            if ap.parent == rec_dir:
+                live_attach_dirs.add(ap.name)
+        except OSError:
+            pass
+    if want and name != want:
+        continue
     proton = 1 if rec.get("proton") else 0
     has_tools = 1 if rec.get("has_tools") else 0
     print(f"{sup_pid}\t{vmm_pid}\t{name}\t{proton}\t{has_tools}\t{attach_sock}")
+
+for entry in rec_dir.iterdir():
+    m = adir_re.match(entry.name)
+    if not m or entry.name in live_attach_dirs:
+        continue
+    try:
+        st = os.lstat(entry)
+    except OSError:
+        continue
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+        continue
+    apid = int(m.group(1))
+    info = _proc_stat(apid)
+    if info is None or info[0] == "Z":
+        shutil.rmtree(entry, ignore_errors=True)
 PY
 }

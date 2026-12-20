@@ -10,6 +10,7 @@ Provides three optional host-mediated channels for the running guest session:
 All framing sizes are bounded and every worker thread cleans up on disconnect.
 """
 import argparse
+import ctypes
 import errno
 import fcntl
 import json
@@ -17,6 +18,7 @@ import os
 from pathlib import Path
 import pty
 import selectors
+import shutil
 import signal
 import socket
 import struct
@@ -25,6 +27,55 @@ import sys
 import termios
 import threading
 import time
+
+PR_SET_DUMPABLE = 4
+PR_SET_NO_NEW_PRIVS = 38
+SYS_landlock_create_ruleset = 444
+SYS_landlock_restrict_self = 446
+LANDLOCK_SCOPE_SIGNAL = 1 << 1
+
+
+class _LandlockRulesetAttr(ctypes.Structure):
+    _fields_ = [
+        ("handled_access_fs", ctypes.c_uint64),
+        ("handled_access_net", ctypes.c_uint64),
+        ("scoped", ctypes.c_uint64),
+    ]
+
+
+def _set_non_dumpable():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+
+
+def enter_child_landlock_scope():
+    """Place the current process in a child Landlock domain with scoped signals.
+
+    A process in a child domain cannot signal or ptrace processes in ancestor
+    domains (guest-run.sh, sommelier, sandbox-vm-guest-agent, and native tools
+    started by sandbox-attach), while ancestor domains can still inspect and
+    signal the game.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    attr = _LandlockRulesetAttr(0, 0, LANDLOCK_SCOPE_SIGNAL)
+    rfd = libc.syscall(
+        SYS_landlock_create_ruleset,
+        ctypes.byref(attr),
+        ctypes.sizeof(attr),
+        0,
+    )
+    if rfd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"landlock_create_ruleset(SCOPE_SIGNAL) failed: {os.strerror(err)}")
+    try:
+        if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(err)}")
+        if libc.syscall(SYS_landlock_restrict_self, rfd, 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"landlock_restrict_self failed: {os.strerror(err)}")
+    finally:
+        os.close(rfd)
 
 VMADDR_CID_HOST = 2
 VMADDR_CID_ANY = 0xFFFFFFFF
@@ -269,6 +320,8 @@ def _wait_status_code(rc):
 
 
 def _run_attached_pty(conn, argv, env, size):
+    master_fd = -1
+    slave_fd = -1
     try:
         master_fd, slave_fd = pty.openpty()
     except OSError as exc:
@@ -277,30 +330,44 @@ def _run_attached_pty(conn, argv, env, size):
         except OSError:
             pass
         return
-    if isinstance(size, list) and len(size) == 2:
-        _set_winsize(slave_fd, size[0], size[1])
-
-    def preexec():
-        os.setsid()
-        try:
-            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
-        except OSError:
-            pass
 
     proc = None
     try:
+        if isinstance(size, list) and len(size) == 2:
+            try:
+                rows = int(size[0])
+                cols = int(size[1])
+            except (ValueError, TypeError):
+                rows = cols = None
+            if rows is not None and cols is not None:
+                _set_winsize(slave_fd, rows, cols)
+
+        # Prefer setsid(1) -c so we never run Python preexec_fn inside a
+        # multithreaded daemon (where fork + Python locks can deadlock).
+        setsid_bin = shutil.which("setsid")
+        if setsid_bin:
+            launch_argv = [setsid_bin, "-c", "--", *argv]
+            start_new_session = False
+        else:
+            launch_argv = argv
+            start_new_session = True
+
         proc = subprocess.Popen(
-            argv,
+            launch_argv,
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
             env=env,
-            preexec_fn=preexec,
+            start_new_session=start_new_session,
             close_fds=True,
         )
     except OSError as exc:
-        os.close(slave_fd)
-        os.close(master_fd)
+        for fd in (slave_fd, master_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         try:
             send_frame(conn, MSG_ERROR, f"exec failed: {exc.strerror or exc}")
         except OSError:
@@ -309,6 +376,8 @@ def _run_attached_pty(conn, argv, env, size):
     os.close(slave_fd)
 
     send_lock = threading.Lock()
+    fd_lock = threading.Lock()
+    master_open = [True]
     done = threading.Event()
 
     def send_safe(mtype, data):
@@ -323,13 +392,21 @@ def _run_attached_pty(conn, argv, env, size):
                     break
                 if mtype == MSG_STDIN:
                     if payload:
-                        _write_all(master_fd, payload)
+                        with fd_lock:
+                            if not master_open[0]:
+                                break
+                            _write_all(master_fd, payload)
                 elif mtype == MSG_WINCH:
                     try:
                         w = json.loads(payload.decode("utf-8"))
-                        _set_winsize(master_fd, w.get("rows", 24), w.get("cols", 80))
-                    except (ValueError, TypeError, UnicodeDecodeError):
-                        pass
+                        rows = int(w.get("rows", 24))
+                        cols = int(w.get("cols", 80))
+                    except (ValueError, TypeError, UnicodeDecodeError, AttributeError):
+                        continue
+                    with fd_lock:
+                        if not master_open[0]:
+                            break
+                        _set_winsize(master_fd, rows, cols)
                 elif mtype == MSG_SIGNAL:
                     try:
                         sig = int(json.loads(payload.decode("utf-8")).get("signal", 0))
@@ -338,12 +415,12 @@ def _run_attached_pty(conn, argv, env, size):
                                 os.killpg(proc.pid, sig)
                             except OSError:
                                 proc.send_signal(sig)
-                    except (ValueError, TypeError, UnicodeDecodeError, OSError):
+                    except (ValueError, TypeError, UnicodeDecodeError, AttributeError, OSError):
                         pass
         except (OSError, ValueError):
             pass
         finally:
-            if proc.poll() is None:
+            if not done.is_set() and proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGHUP)
                 except OSError:
@@ -370,10 +447,12 @@ def _run_attached_pty(conn, argv, env, size):
                 break
     finally:
         done.set()
-        try:
-            os.close(master_fd)
-        except OSError:
-            pass
+        with fd_lock:
+            master_open[0] = False
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
         rc = proc.wait()
         try:
             send_safe(MSG_EXIT, json.dumps({"status": _wait_status_code(rc)}).encode("utf-8"))
@@ -468,6 +547,11 @@ def _run_attached_pipes(conn, argv, env):
                     proc.stdin.close()
                 except OSError:
                     pass
+            if not done.is_set() and proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGHUP)
+                except OSError:
+                    pass
 
     t_out = threading.Thread(target=pump_output, args=(proc.stdout, MSG_STDOUT), daemon=True)
     t_err = threading.Thread(target=pump_output, args=(proc.stderr, MSG_STDERR), daemon=True)
@@ -541,6 +625,17 @@ class AttachServer:
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "--scope-exec":
+        rest = sys.argv[2:]
+        if rest[:1] == ["--"]:
+            rest = rest[1:]
+        if not rest:
+            sys.exit("sandbox-vm-guest-agent: --scope-exec requires a command")
+        enter_child_landlock_scope()
+        for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+            signal.signal(sig, signal.SIG_DFL)
+        os.execvp(rest[0], rest)
+
     p = argparse.ArgumentParser(description="Guest vsock bridge and attach agent.")
     p.add_argument("--pulse-socket", default="")
     p.add_argument("--pulse-port", type=int, default=0)
@@ -551,6 +646,8 @@ def main():
     p.add_argument("--ready-file", default="")
     args = p.parse_args()
 
+    _set_non_dumpable()
+
     stop_event = threading.Event()
 
     def _on_sig(_signum, _frame):
@@ -558,6 +655,10 @@ def main():
 
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
+    # Restore SIGHUP and SIGQUIT to default so attached children do not inherit
+    # SIG_IGN when the agent is started in the background by a non-interactive shell.
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 
     services = []
     try:
