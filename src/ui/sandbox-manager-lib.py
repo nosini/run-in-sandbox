@@ -1825,8 +1825,17 @@ done
         except OSError:
             return False
 
+    def manager_command(self):
+        """Path to sandbox-manager for desktop shortcuts: beside sandbox-game
+        when installed, or under src/ui/ when running from a checkout."""
+        for candidate in (self.backend.with_name("sandbox-manager"),
+                          self.backend.parent / "ui" / "sandbox-manager"):
+            if candidate.exists():
+                return candidate
+        return self.backend.with_name("sandbox-manager")
+
     def shortcut_text(self, entry, icon=None):
-        manager = self.backend.with_name("sandbox-manager")
+        manager = self.manager_command()
         return "".join(line + "\n" for line in (
             "[Desktop Entry]", "Type=Application",
             "Name=" + desktop_string(entry["title"]),

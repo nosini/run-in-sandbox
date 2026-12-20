@@ -494,11 +494,11 @@ if [ -n "$APPDIR" ] && [ "$(cfg_get casefold 1)" = 1 ] && [ -f "$CASEFOLD" ]; th
 fi
 if [ -n "$APPDIR" ]; then
     for plugin in "${NW_PLUGINS[@]}"; do
-        IFS=: read -r key file name <<<"$plugin"
+        IFS=: read -r key plugin_file name <<<"$plugin"
         [ "$(cfg_get "$key" 0)" = 1 ] || continue
-        file="$(sandbox_helper "$file" || printf '%s' "$file")"
-        [ -f "$file" ] \
-            || die "$key=1 in the preferences, but ${file##*/} is not installed beside sandbox-game-lib. Run install.sh again."
+        file="$(sandbox_helper "$plugin_file" || true)"
+        [ -n "$file" ] && [ -f "$file" ] \
+            || die "$key=1 in the preferences, but $plugin_file is not installed beside sandbox-game-lib. Run install.sh again."
         RO+=( --ro "$file" "/nwjs-plugins/$name.js" )
     done
 fi

@@ -2355,6 +2355,17 @@ has_windows_exe() {
         with patch.object(library, "describe", side_effect=AssertionError("missing selection")):
             library.set_shortcut(entry["name"], "menu", True)
 
+    def test_checkout_shortcuts_point_to_existing_manager(self):
+        library = core.Library(repo_path("sandbox-game"), ROOT, repo_path("Sandbox game"),
+                               home=self.home, config=self.home / "config", data=self.home / "data")
+        entry = library.create("game")
+        library.set_shortcut(entry["name"], "menu", True)
+        text = library.shortcut_path(entry["name"], "menu").read_text()
+        expected = repo_path("sandbox-manager")
+        self.assertTrue(expected.is_file())
+        self.assertIn(f"Exec={core.desktop_exec_argument(str(expected))} --launch {entry['name']}\n", text)
+        self.assertIn(f"TryExec={core.desktop_string(str(expected))}\n", text)
+
     def test_shortcuts_quote_the_manager_only_when_they_must(self):
         # Menu editors take a quoted program for a missing one.
         library = core.Library(self.home / ".local/bin/sandbox-game", ROOT, repo_path("Sandbox game"),

@@ -1997,6 +1997,65 @@ class SharedLibTests(ScriptTestCase):
         self.assertNotIn("memory", result.stderr.lower())
         self.assertLess(elapsed, 4)
 
+    def test_uid_helper_resolves_in_checkout_layout(self):
+        home = self.base / "empty-home"
+        home.mkdir()
+        result = subprocess.run(
+            ["bash", "-c", '. "$1"; printf "%s\\n" "$SANDBOX_UID_HELPER"', "lib",
+             str(repo_path("sandbox-game-lib"))],
+            env={**os.environ, "HOME": str(home), "PATH": SAFE_PATH},
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(repo_path("sandbox-uid")))
+
+    def test_stale_root_satellite_does_not_shadow_installed_helper(self):
+        fake_repo = self.base / "repo"
+        (fake_repo / "src").mkdir(parents=True)
+        (fake_repo / "virtual-gpu").mkdir()
+        shutil.copy2(repo_path("sandbox-game-lib"), fake_repo / "src/sandbox-game-lib")
+        stale = self.write_exec(fake_repo / "sandbox-xwayland-satellite", "#!/bin/sh\nexit 1\n")
+        vg = self.write_exec(fake_repo / "virtual-gpu/xwayland-no-glamor", "#!/bin/sh\nexit 0\n")
+        home = self.base / "home"
+        installed = self.write_exec(home / ".local/lib/sandbox-game/sandbox-xwayland-satellite",
+                                    "#!/bin/sh\nexit 0\n")
+        result = subprocess.run(
+            ["bash", "-c",
+             '. "$1"; printf "%s\\n%s\\n" "$(sandbox_helper sandbox-xwayland-satellite)" '
+             '"$(sandbox_helper virtual-gpu/xwayland-no-glamor)"',
+             "lib", str(fake_repo / "src/sandbox-game-lib")],
+            env={**os.environ, "HOME": str(home), "PATH": SAFE_PATH},
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines, [str(installed), str(vg)])
+        self.assertNotEqual(lines[0], str(stale))
+
+    def test_missing_nwjs_plugin_does_not_pick_up_cwd_file(self):
+        home, game = self.game_home()
+        (game / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+        nwjs = self.base / "nwjs"
+        nwjs.mkdir()
+        self.write_exec(nwjs / "nw", "#!/bin/sh\nexit 0\n")
+        prefs_dir = home / ".config/sandbox-game/games"
+        prefs_dir.mkdir(parents=True)
+        (prefs_dir / "derived").write_text("save_slots=1\n", encoding="utf-8")
+        decoy_dir = self.base / "cwd"
+        decoy_dir.mkdir()
+        (decoy_dir / "nwjs-save-slots.js").write_text("// decoy\n", encoding="utf-8")
+        backend, record = self.backend()
+        result = subprocess.run(
+            [str(repo_path("Sandbox game"))],
+            cwd=decoy_dir,
+            env=self.script_env(home, SANDBOX_BACKEND=backend, NWJS_DIR=nwjs,
+                                SANDBOX_DIALOG=self.dialog(0),
+                                NAUTILUS_SCRIPT_SELECTED_FILE_PATHS=str(game) + "\n"),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("nwjs-save-slots.js is not installed beside sandbox-game-lib", result.stderr)
+        lines = record.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines, [f"--print-name {game}"],
+                         "backend launched instead of aborting on missing plugin")
+
     def test_uid_helper_is_resolved_when_the_lib_is_sourced_by_file_name(self):
         # ${BASH_SOURCE%/*} on a slashless name is the file itself; the helper
         # is beside the real file, not inside a folder named after it.

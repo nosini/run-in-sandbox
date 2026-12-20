@@ -148,7 +148,10 @@ remove_one() {
 }
 install_one() {
     local dest="${4:-$2}"
-    install -Dm"$1" "$SRC/$2" "$3/$dest"; say "installed $3/$dest"
+    local src="$SRC/$2"
+    # Fall back to the flat pre-restructure layout when piped with an older REF.
+    [ -e "$src" ] || [ ! -e "$SRC/$dest" ] || src="$SRC/$dest"
+    install -Dm"$1" "$src" "$3/$dest"; say "installed $3/$dest"
     if [ "$dest" = eu.nosini.SandboxManager.desktop ]; then
         # Desktop launchers must also work when ~/.local/bin is not on PATH.
         python3 -I - "$3/$dest" "$BIN/sandbox-manager" <<'PY'
@@ -274,11 +277,17 @@ fi
 # source; an administrator mode run from a pipe downloads nothing, so an
 # empty source is never read.
 if [ "$AUDIO" = 1 ] && [ -n "$SRC" ]; then
-    pw_version="$(. "$SRC/src/sandbox-game-lib"; pipewire_version)"
+    _lib="$SRC/src/sandbox-game-lib"
+    [ -f "$_lib" ] || _lib="$SRC/sandbox-game-lib"
+    # shellcheck source=src/sandbox-game-lib
+    pw_version="$(. "$_lib"; pipewire_version)"
     if [ -z "$pw_version" ]; then
         warn "cannot determine the running PipeWire version; restricted sound needs PipeWire 1.6.6 or later, or a game can bypass it (CVE-2026-5674)"
-    elif ! (. "$SRC/src/sandbox-game-lib"; pipewire_at_least "$pw_version" 1.6.6); then
-        warn "PipeWire $pw_version is older than 1.6.6; until PipeWire is updated, a game can bypass the restricted sound (CVE-2026-5674)"
+    else
+        # shellcheck source=src/sandbox-game-lib
+        if ! (. "$_lib"; pipewire_at_least "$pw_version" 1.6.6); then
+            warn "PipeWire $pw_version is older than 1.6.6; until PipeWire is updated, a game can bypass the restricted sound (CVE-2026-5674)"
+        fi
     fi
 fi
 

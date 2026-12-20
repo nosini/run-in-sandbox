@@ -4904,9 +4904,8 @@ sys.exit(int(sys.argv[2]))
         # absolute path, with satellite looking up Xwayland beside itself.
         self.assertIn("PATH=/run/sandbox-x11-bin:/usr/bin:/bin", args)
         mounts = list(zip(args, args[1:], args[2:]))
-        if not (ROOT / "sandbox-xwayland-satellite").exists():
-            self.assertIn(("--ro-bind", str(self.base / "bin" / "xwayland-satellite"),
-                           "/run/sandbox-x11-bin/xwayland-satellite"), mounts)
+        self.assertIn(("--ro-bind", str(self.base / "bin" / "xwayland-satellite"),
+                       "/run/sandbox-x11-bin/xwayland-satellite"), mounts)
         self.assertIn(("--ro-bind", str(self.base / "bin" / "Xwayland"),
                        "/run/sandbox-x11-bin/Xwayland"), mounts)
         starts = [i for i, a in enumerate(args)
@@ -4927,19 +4926,16 @@ sys.exit(int(sys.argv[2]))
         self.assertEqual(self.env_values(args, "DXVK_HDR")[-1], "1")
         self.assertNotIn("--hdr-enabled", args)
 
-        # A locally built helper is mounted read-only, ahead of the system
-        # package. The checkout's helper takes precedence over an installed one.
+        # A locally built helper installed under ~/.local/lib/sandbox-game is
+        # mounted read-only, ahead of the system package.
         helper = self.home / ".local/lib/sandbox-game/sandbox-xwayland-satellite"
         helper.parent.mkdir(parents=True, exist_ok=True)
         helper.write_text("#!/bin/sh\nexit 99\n")
         helper.chmod(0o755)
-        expected = ROOT / "sandbox-xwayland-satellite"
-        if not expected.exists():
-            expected = helper
         args = self.recorded_args("--wayland-x11", "--x11-backend=satellite", "--proton=" + str(proton))
-        mounted = args.index(str(expected))
+        mounted = args.index(str(helper))
         self.assertEqual(args[mounted - 1:mounted + 2],
-                         ["--ro-bind", str(expected), "/run/sandbox-x11-bin/xwayland-satellite"])
+                         ["--ro-bind", str(helper), "/run/sandbox-x11-bin/xwayland-satellite"])
         server = args.index("--x11-server=30")
         self.assertIn("/run/sandbox-x11-bin/xwayland-satellite", args[server:])
 
@@ -11504,6 +11500,58 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual(un.returncode, 0, un.stderr)
         self.assertFalse(installed.exists())
         self.assertFalse(installed.parent.exists())
+
+    def test_piped_install_supports_pre_restructure_flat_archive(self):
+        if os.geteuid() == 0:
+            self.skipTest("the per-user install refuses root")
+        import tarfile
+        archive = self.base / "legacy.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for name, src in (
+                ("sandbox-game", repo_path("sandbox-game")),
+                ("sandbox-attach", repo_path("sandbox-attach")),
+                ("sandbox-manager", repo_path("sandbox-manager")),
+                ("sandbox-get-runtime", repo_path("sandbox-get-runtime")),
+                ("sandbox-seccomp", repo_path("sandbox-seccomp")),
+                ("sandbox-landlock", repo_path("sandbox-landlock")),
+                ("sandbox-uid", repo_path("sandbox-uid")),
+                ("sandbox-game-lib", repo_path("sandbox-game-lib")),
+                ("sandbox-game-dialog", repo_path("sandbox-game-dialog")),
+                ("sandbox-manager-lib.py", repo_path("sandbox-manager-lib.py")),
+                ("sandbox-game-icon", repo_path("sandbox-game-icon")),
+                ("sandbox-discord-bridge", repo_path("sandbox-discord-bridge")),
+                ("nwjs-casefold.js", repo_path("nwjs-casefold.js")),
+                ("nwjs-save-slots.js", repo_path("nwjs-save-slots.js")),
+                ("nwjs-text-hook.js", repo_path("nwjs-text-hook.js")),
+                ("sandbox-evb-unpack", repo_path("sandbox-evb-unpack")),
+                ("sandbox-kirikiri-prep", repo_path("sandbox-kirikiri-prep")),
+                ("sandbox-godot-pack", repo_path("sandbox-godot-pack")),
+                ("renpy-release-key.asc", repo_path("renpy-release-key.asc")),
+                ("kirikiri-release-mldsa87.pub", repo_path("kirikiri-release-mldsa87.pub")),
+                ("kirikiri-release-ed448.pub", repo_path("kirikiri-release-ed448.pub")),
+                ("virtual-gpu/xwayland-no-glamor", ROOT / "virtual-gpu/xwayland-no-glamor"),
+                ("microvm/sandbox-vm-supervisor", ROOT / "microvm/sandbox-vm-supervisor"),
+                ("microvm/sandbox-vm-initramfs", ROOT / "microvm/sandbox-vm-initramfs"),
+                ("microvm/sandbox-vm-guest-agent", ROOT / "microvm/sandbox-vm-guest-agent"),
+                ("microvm/build-sommelier.sh", ROOT / "microvm/build-sommelier.sh"),
+                ("Sandbox game", repo_path("Sandbox game")),
+                ("Sandbox game preferences", repo_path("Sandbox game preferences")),
+                ("Stop sandboxed game", repo_path("Stop sandboxed game")),
+                ("eu.nosini.SandboxManager.desktop", repo_path("eu.nosini.SandboxManager.desktop")),
+                ("completions/sandbox-game", ROOT / "completions/sandbox-game"),
+                ("completions/sandbox-attach", ROOT / "completions/sandbox-attach"),
+            ):
+                tar.add(src, arcname=f"run-in-sandbox-old/{name}")
+        self.command("curl", f'cat "{archive}"')
+        result = self.run_script((), {"REF": "0" * 40})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.home / ".local/bin/sandbox-game").is_file())
+        self.assertTrue((self.home / ".local/bin/sandbox-manager").is_file())
+        self.assertTrue((self.home / ".local/lib/sandbox-game/sandbox-seccomp").is_file())
+        self.assertTrue((self.home / ".local/lib/sandbox-game/sandbox-game-lib").is_file())
+        self.assertTrue((self.home / ".local/lib/sandbox-game/nwjs-casefold.js").is_file())
+        self.assertTrue((self.home / ".local/share/nautilus/scripts/Sandbox game").is_file())
+        self.assertTrue((self.home / ".local/share/applications/eu.nosini.SandboxManager.desktop").is_file())
 
 
 class SatelliteScriptTests(unittest.TestCase):

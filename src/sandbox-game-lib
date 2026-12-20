@@ -13,7 +13,8 @@ CFGDIR="${XDG_CONFIG_HOME:-$HOME/.config}/sandbox-game"
 # Resolve a private helper by name: first beside this library (without
 # dereferencing a symlinked sandbox-game-lib, so tests and installed helper
 # dirs stay isolated), then in this checkout's src/ subdirectories and repo
-# root, then in ~/.local/lib/sandbox-game.
+# root (subpaths such as virtual-gpu/* and microvm/*, plus keys/*), then in
+# ~/.local/lib/sandbox-game.
 sandbox_helper() {
     local name="$1" lib_dir repo_root sub
     lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,11 +28,12 @@ sandbox_helper() {
             fi
         done
         repo_root="$(dirname -- "$lib_dir")"
-        for sub in "" keys; do
-            if [ -e "$repo_root/${sub:+$sub/}$name" ]; then
-                printf '%s\n' "$repo_root/${sub:+$sub/}$name"; return 0
-            fi
-        done
+        if [[ "$name" == */* ]] && [ -e "$repo_root/$name" ]; then
+            printf '%s\n' "$repo_root/$name"; return 0
+        fi
+        if [ -e "$repo_root/keys/$name" ]; then
+            printf '%s\n' "$repo_root/keys/$name"; return 0
+        fi
     fi
     if [ -e "$HOME/.local/lib/sandbox-game/$name" ]; then
         printf '%s\n' "$HOME/.local/lib/sandbox-game/$name"; return 0
@@ -1731,11 +1733,10 @@ started_by_us() {                     # $1 = PID
 # ours, and the outer bwrap runs as a transient uid of systemd-nsresourced's,
 # in a user namespace whose parent is the one sandbox-uid had allocated for
 # that launch, and recorded in the capture (see managed_owns there).
-# dirname, not ${BASH_SOURCE%/*}: a slashless source path (sourced through
-# PATH, or by file name) leaves the file itself as its own "directory", and
-# would look for the helper inside a folder named after the library. As
-# dialog() takes its helper: beside the real file, "." when sourced by name.
-SANDBOX_UID_HELPER="${SANDBOX_UID_HELPER:-$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/sandbox-uid}"   # installed beside this
+# Resolved through sandbox_helper (beside this library, in src/security/ in a
+# checkout, or in ~/.local/lib/sandbox-game); dirname handles a slashless source
+# path (sourced by file name) instead of ${BASH_SOURCE%/*}.
+SANDBOX_UID_HELPER="${SANDBOX_UID_HELPER:-$(sandbox_helper sandbox-uid || true)}"
 if [ ! -x "$SANDBOX_UID_HELPER" ]; then
     if [ -x "$HOME/.local/lib/sandbox-game/sandbox-uid" ]; then
         SANDBOX_UID_HELPER="$HOME/.local/lib/sandbox-game/sandbox-uid"

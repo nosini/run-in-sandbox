@@ -16,9 +16,13 @@ if MODE != "preferences":
         Path(os.environ["DIALOG_RECORD"]).write_text(json.dumps(shown))
     sys.exit(int(os.environ.get("DIALOG_EXIT", "0")))
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
+
 request = json.load(sys.stdin)
 Path(os.environ["DIALOG_RECORD"]).write_text(json.dumps(request))
-module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "sandbox-game-dialog"))
+module = runpy.run_path(str(repo_path("sandbox-game-dialog")))
 state = module["Preferences"](request)
 if os.environ.get("TEST_LAUNCH_WITH"):
     state.choose("launch_with", "proton" if os.environ["TEST_LAUNCH_WITH"] == "Proton (Windows .exe)" else "auto")

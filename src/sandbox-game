@@ -194,34 +194,27 @@ fi
 # virtualized GPU mode; there is no 32-bit one, hence no i686 path here.
 VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"
 
-# Helpers -- sandbox-seccomp, sandbox-landlock, sandbox-game-lib -- are looked
-# for in this checkout (beside this script, in src/{security,ui,engines}, or at
-# the repo root for microvm/virtual-gpu/keys), then where install.sh puts them,
-# then on PATH.
+# Shared with the Nautilus scripts, which have to agree with this on what a
+# game can do: the Ren'Py check, for one.
+SHARED_LIB="$(dirname -- "$(realpath -- "$0")")/sandbox-game-lib"
+[ -f "$SHARED_LIB" ] || SHARED_LIB="$HOME/.local/lib/sandbox-game/sandbox-game-lib"
+[ -f "$SHARED_LIB" ] || { echo "sandbox-game-lib not found; run install.sh" >&2; exit 1; }
+# shellcheck source=sandbox-game-lib
+. "$SHARED_LIB"
+
+# Helpers -- sandbox-seccomp, sandbox-landlock, sandbox-uid, etc. -- are looked
+# for beside this script (e.g. sibling commands in ~/.local/bin or flat test
+# dirs), then via sandbox_helper() in sandbox-game-lib (checkout layout and
+# ~/.local/lib/sandbox-game), then on PATH.
 helper() {
-    local d here repo sub
-    here="$(dirname "$(realpath -- "$0")")"
-    for d in "$here" "$here/security" "$here/ui" "$here/engines" "$here/engines/nwjs"; do
-        [ -e "$d/$1" ] && { printf '%s\n' "$d/$1"; return 0; }
-    done
-    if [ "$(basename -- "$here")" = src ]; then
-        repo="$(dirname -- "$here")"
-        for sub in "" keys; do
-            [ -e "$repo/${sub:+$sub/}$1" ] && { printf '%s\n' "$repo/${sub:+$sub/}$1"; return 0; }
-        done
-    fi
-    [ -e "$HOME/.local/lib/sandbox-game/$1" ] && { printf '%s\n' "$HOME/.local/lib/sandbox-game/$1"; return 0; }
+    local here
+    here="$(dirname -- "$(realpath -- "$0")")"
+    [ -e "$here/$1" ] && { printf '%s\n' "$here/$1"; return 0; }
+    sandbox_helper "$1" && return 0
     # Names containing / must not fall through to command -v, which resolves
     # them relative to the current working directory instead of PATH.
     [[ "$1" == */* ]] || command -v "$1" || true
 }
-
-# Shared with the Nautilus scripts, which have to agree with this on what a
-# game can do: the Ren'Py check, for one.
-SHARED_LIB="$(helper sandbox-game-lib)"
-[ -n "$SHARED_LIB" ] || { echo "sandbox-game-lib not found; run install.sh" >&2; exit 1; }
-# shellcheck source=sandbox-game-lib
-. "$SHARED_LIB"
 
 # ---- proton discovery ------------------------------------------------------
 # Where Steam keeps compatibility tools, native install and flatpak alike. Kept
