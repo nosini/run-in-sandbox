@@ -8507,6 +8507,22 @@ time.sleep(600)
         info_w, go_r = high_w, high_r
         self.addCleanup(self.close_quietly, info_w)
         self.addCleanup(self.close_quietly, go_r)
+        # Also duplicate an extra inheritable pipe fd above 65536 (when
+        # RLIMIT_NOFILE permits) to verify closerange(3, 0x7fffffff) closes
+        # high descriptors in both server.py and the render server.
+        import resource
+        soft_nofile, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        high_pipe_r = high_pipe_w = None
+        if soft_nofile > 70000:
+            high_pipe_r, high_pipe_w = os.pipe()
+            self.addCleanup(self.close_quietly, high_pipe_r)
+            self.addCleanup(self.close_quietly, high_pipe_w)
+            os.dup2(high_pipe_w, 70000, inheritable=True)
+            os.close(high_pipe_w)
+            high_pipe_w = 70000
+            self.addCleanup(self.close_quietly, high_pipe_w)
+
+        pass_fds = (info_w, go_r, high_pipe_w) if high_pipe_w is not None else (info_w, go_r)
         proc = subprocess.Popen(
             ["/bin/bash", "-c",
              'exec 10>&"$1" 11<&"$2"\n'
@@ -8515,11 +8531,13 @@ time.sleep(600)
              'exec "$@"\n',
              "bash", str(info_w), str(go_r),
              sys.executable, "-I", str(wrapper), str(game_bwrap)],
-            pass_fds=(info_w, go_r), env=self.env,
+            pass_fds=pass_fds, env=self.env,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.addCleanup(self.end_quietly, proc)
         os.close(info_w)
         os.close(go_r)
+        if high_pipe_w is not None:
+            os.close(high_pipe_w)
         data, deadline = b"", time.monotonic() + 10
         while True:
             left = deadline - time.monotonic()
@@ -8533,6 +8551,12 @@ time.sleep(600)
         self.assertIn(b'"child-pid"', data)
         os.write(go_w, b"x")
         os.close(go_w)
+        if high_pipe_r is not None:
+            # Close game_bwrap's inherited copy by letting it exit; server.py
+            # and virgl_test_server must not hold fd 70000 open.
+            self.assertTrue(select.select([high_pipe_r], [], [], 5)[0],
+                            "fd 70000 was not closed by server.py or the render server")
+            self.assertEqual(os.read(high_pipe_r, 1), b"")
         code = proc.wait(timeout=10)
         err = proc.stderr.read().decode()
         proc.stderr.close()
@@ -8545,6 +8569,338 @@ time.sleep(600)
             time.sleep(0.05)
         self.assertFalse(Path(f"/proc/{pid}").exists(),
                          "the render server outlived the wrapper")
+
+    def _venus_wrapper_harness(self, name, server_code, game_code, log_path=None):
+        """Set up a self-contained directory with server.py, server-bwrap,
+        stub server, stub game-bwrap, and server.json."""
+        work = self.base / name
+        wrapper = self.venus_wrapper(work)
+        server_bwrap = work / "server-bwrap"
+        server_bwrap.write_text(
+            '#!/usr/bin/python3\n'
+            'import os, sys\n'
+            'at = len(sys.argv) - 1 - sys.argv[::-1].index("--")\n'
+            'command = sys.argv[at + 1:]\n'
+            'os.execv(command[0], command)\n')
+        server_bwrap.chmod(0o755)
+        server = work / "virgl_test_server"
+        server.write_text(server_code)
+        server.chmod(0o755)
+        game = work / "game-bwrap"
+        game.write_text(game_code)
+        game.chmod(0o755)
+        (work / "cache").mkdir()
+        (work / "server.json").write_text(json.dumps({
+            "socket": str(work / "venus.sock"),
+            "server_socket": str(work / "venus.sock"),
+            "server_cache": str(work / "cache"),
+            "log": str(log_path or (work / "venus-server.log")),
+            "bwrap": str(server_bwrap),
+            "bwrap_args": [],
+            "server_exec": str(server),
+            "acl": "", "policy": "", "rules": []}))
+        return work, wrapper, game
+
+    def test_virtualized_gpu_readiness_does_not_connect_to_socket(self):
+        # Readiness polling must inspect the socket with lstat(S_ISSOCK)
+        # instead of calling connect(), which would trigger a throwaway
+        # virgl_test_server fork + virgl_render_server spawn on every launch.
+        work, wrapper, game = self._venus_wrapper_harness(
+            "no-connect",
+            '#!/usr/bin/python3\n'
+            'import select, socket, sys, time\n'
+            'path = sys.argv[sys.argv.index("--socket-path") + 1]\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(path)\n'
+            'sock.listen(8)\n'
+            'if select.select([sock], [], [], 60)[0]:\n'
+            '    open(sys.argv[0] + ".connected", "w").write("yes")\n'
+            'time.sleep(60)\n',
+            '#!/usr/bin/python3\n'
+            'import time\n'
+            'time.sleep(0.15)\n')
+        res = subprocess.run([sys.executable, "-I", str(wrapper), str(game)],
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((work / "virgl_test_server.connected").exists(),
+                         "server.py connected to venus.sock during readiness polling")
+
+    def test_virtualized_gpu_wrapper_child_pdeathsig_signals_and_rlimit_core(self):
+        # Both forked children must restore SIGPIPE/SIGXFSZ to SIG_DFL and
+        # arm PR_SET_PDEATHSIG=SIGKILL; the render server must set RLIMIT_CORE=0
+        # and refuse symlinks at venus-server.log (O_NOFOLLOW).
+        work, wrapper, game = self._venus_wrapper_harness(
+            "child-hygiene",
+            '#!/bin/sh\n'
+            'grep "^SigIgn:" /proc/self/status > "$0.sigign"\n'
+            'exec /usr/bin/python3 -c \'\n'
+            'import ctypes, json, resource, socket, sys, time\n'
+            'path = sys.argv[sys.argv.index("--socket-path") + 1]\n'
+            'sig = ctypes.c_int(0)\n'
+            'ctypes.CDLL(None).prctl(2, ctypes.byref(sig), 0, 0, 0)\n'
+            'open(sys.argv[1] + ".info", "w").write(json.dumps({\n'
+            '    "pdeathsig": sig.value,\n'
+            '    "core": list(resource.getrlimit(resource.RLIMIT_CORE)),\n'
+            '}))\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(path)\n'
+            'sock.listen(8)\n'
+            'time.sleep(60)\n'
+            '\' "$0" "$@"\n',
+            '#!/bin/sh\n'
+            'grep "^SigIgn:" /proc/self/status > "$0.sigign"\n'
+            'exec /usr/bin/python3 -c \'\n'
+            'import ctypes, json, sys\n'
+            'sig = ctypes.c_int(0)\n'
+            'ctypes.CDLL(None).prctl(2, ctypes.byref(sig), 0, 0, 0)\n'
+            'open(sys.argv[1] + ".info", "w").write(json.dumps({"pdeathsig": sig.value}))\n'
+            '\' "$0"\n')
+        # server-bwrap in this harness is also a Python script, which would
+        # re-ignore SIGPIPE/SIGXFSZ before execing server; make it a shell stub.
+        (work / "server-bwrap").write_text(
+            '#!/bin/sh\n'
+            'while [ "$1" != -- ]; do shift; done; shift\n'
+            'while [ "$1" != -- ]; do shift; done; shift\n'
+            'exec "$@"\n')
+        (work / "server-bwrap").chmod(0o755)
+        res = subprocess.run([sys.executable, "-I", str(wrapper), str(game)],
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        srv_info = json.loads((work / "virgl_test_server.info").read_text())
+        game_info = json.loads((work / "game-bwrap.info").read_text())
+        srv_sigign = int((work / "virgl_test_server.sigign").read_text().split()[1], 16)
+        game_sigign = int((work / "game-bwrap.sigign").read_text().split()[1], 16)
+        for info, sigign in ((srv_info, srv_sigign), (game_info, game_sigign)):
+            self.assertEqual(info["pdeathsig"], signal.SIGKILL)
+            self.assertEqual(sigign & (1 << (signal.SIGPIPE - 1)), 0)
+            self.assertEqual(sigign & (1 << (signal.SIGXFSZ - 1)), 0)
+        self.assertEqual(srv_info["core"], [0, 0])
+
+        # Symlink at log path must be refused via O_NOFOLLOW without modifying target.
+        target = self.base / "log-target"
+        target.write_text("untouched")
+        sym_log = self.base / "symlink-log"
+        sym_log.symlink_to(target)
+        _, wrapper2, game2 = self._venus_wrapper_harness(
+            "symlink-log-test",
+            '#!/usr/bin/python3\n'
+            'import socket, sys, time\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(sys.argv[sys.argv.index("--socket-path") + 1])\n'
+            'sock.listen(8)\n'
+            'time.sleep(60)\n',
+            '#!/bin/sh\nexit 0\n',
+            log_path=sym_log)
+        res2 = subprocess.run([sys.executable, "-I", str(wrapper2), str(game2)],
+                              capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertEqual(target.read_text(), "untouched")
+
+    def test_virtualized_gpu_wrapper_reaps_children_before_signal_exit(self):
+        # On SIGTERM, server.py must SIGKILL and waitpid() both children before
+        # exiting so cleanup() never races terminating processes.
+        work, wrapper, game = self._venus_wrapper_harness(
+            "reap-on-sig",
+            '#!/usr/bin/python3\n'
+            'import os, signal, socket, sys, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'open(sys.argv[0] + ".pid", "w").write(str(os.getpid()))\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(sys.argv[sys.argv.index("--socket-path") + 1])\n'
+            'sock.listen(8)\n'
+            'time.sleep(60)\n',
+            '#!/usr/bin/python3\n'
+            'import os, signal, sys, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'open(sys.argv[0] + ".pid", "w").write(str(os.getpid()))\n'
+            'time.sleep(60)\n')
+        proc = subprocess.Popen([sys.executable, "-I", str(wrapper), str(game)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(self.end_quietly, proc)
+        deadline = time.monotonic() + 5
+        while not ((work / "virgl_test_server.pid").exists()
+                   and (work / "game-bwrap.pid").exists()):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        srv_pid = int((work / "virgl_test_server.pid").read_text())
+        game_pid = int((work / "game-bwrap.pid").read_text())
+        proc.send_signal(signal.SIGTERM)
+        code = proc.wait(timeout=5)
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertFalse(Path(f"/proc/{srv_pid}").exists(),
+                         "server child was not reaped before server.py exited")
+        self.assertFalse(Path(f"/proc/{game_pid}").exists(),
+                         "bwrap child was not reaped before server.py exited")
+
+    def test_virtualized_gpu_wrapper_escalates_on_server_death_and_exits_nonzero(self):
+        # When the render server dies mid-run: (1) a bwrap ignoring SIGTERM is
+        # killed after the grace timeout; (2) a bwrap exiting 0 on SIGTERM still
+        # produces a non-zero wrapper exit code; (3) no kill/killpg is sent to
+        # the already-reaped server PID.
+        work, wrapper, game = self._venus_wrapper_harness(
+            "server-dies-ignore-term",
+            '#!/usr/bin/python3\n'
+            'import socket, sys, time\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(sys.argv[sys.argv.index("--socket-path") + 1])\n'
+            'sock.listen(8)\n'
+            'time.sleep(0.2)\n'
+            'sys.exit(1)\n',
+            '#!/usr/bin/python3\n'
+            'import signal, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'time.sleep(60)\n')
+        t0 = time.monotonic()
+        res = subprocess.run([sys.executable, "-I", str(wrapper), str(game)],
+                             capture_output=True, text=True, timeout=10)
+        elapsed = time.monotonic() - t0
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("the render server stopped", res.stderr)
+        self.assertLess(elapsed, 6.0, "wrapper hung instead of escalating to SIGKILL")
+
+        # Case 2: game exits 0 upon SIGTERM, and trace kill/killpg against reaped PIDs.
+        work2, wrapper2, game2 = self._venus_wrapper_harness(
+            "server-dies-exit-zero",
+            '#!/usr/bin/python3\n'
+            'import socket, sys, time\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(sys.argv[sys.argv.index("--socket-path") + 1])\n'
+            'sock.listen(8)\n'
+            'time.sleep(0.2)\n'
+            'sys.exit(1)\n',
+            '#!/usr/bin/python3\n'
+            'import signal, sys, time\n'
+            'signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n'
+            'time.sleep(60)\n')
+        trace = work2 / "trace.py"
+        trace.write_text(
+            'import json, os, runpy, sys\n'
+            'reaped = set()\n'
+            'bad = []\n'
+            'real_waitpid, real_kill, real_killpg = os.waitpid, os.kill, os.killpg\n'
+            'def wrapped_waitpid(pid, opt):\n'
+            '    done, st = real_waitpid(pid, opt)\n'
+            '    if done > 0:\n'
+            '        reaped.add(done)\n'
+            '    return done, st\n'
+            'def wrapped_kill(pid, sig):\n'
+            '    if pid in reaped:\n'
+            '        bad.append(["kill", pid, int(sig)])\n'
+            '    return real_kill(pid, sig)\n'
+            'def wrapped_killpg(pgid, sig):\n'
+            '    if pgid in reaped:\n'
+            '        bad.append(["killpg", pgid, int(sig)])\n'
+            '    return real_killpg(pgid, sig)\n'
+            'os.waitpid, os.kill, os.killpg = wrapped_waitpid, wrapped_kill, wrapped_killpg\n'
+            'sys.argv = sys.argv[1:]\n'
+            'try:\n'
+            '    runpy.run_path(sys.argv[0], run_name="__main__")\n'
+            'except SystemExit as e:\n'
+            '    open(sys.argv[0] + ".bad", "w").write(json.dumps(bad))\n'
+            '    raise\n')
+        res2 = subprocess.run([sys.executable, "-I", str(trace), str(wrapper2), str(game2)],
+                              capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(res2.returncode, 0, "server death must not exit 0")
+        self.assertEqual(json.loads((work2 / "server.py.bad").read_text()), [],
+                         "signaled an already-reaped PID")
+
+    def test_virtualized_gpu_net_startup_kills_blocked_child_if_wrapper_exits(self):
+        # If server.py exits while NET_HELPER is setting up --net (after
+        # child-pid was written and a child is blocked on fd 11), sandbox-game
+        # must kill $CHILD rather than write 'x' to fd 13 and orphan the game.
+        bindir = self.venus_stub()
+        if self.sandbox_game == ROOT / "sandbox-game":
+            scripts = self.base / "venus-net-scripts"
+            scripts.mkdir(exist_ok=True)
+            for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
+                         "sandbox-landlock", "sandbox-attach", "sandbox-uid"):
+                shutil.copy2(ROOT / name, scripts / name)
+            (scripts / "virtual-gpu").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                         scripts / "virtual-gpu/xwayland-no-glamor")
+            self.sandbox_game = scripts / "sandbox-game"
+        # Patch NET_HELPER in the temp sandbox-game copy to sleep briefly
+        # (long enough for the render server to die) and return 0.
+        sg_text = self.sandbox_game.read_text()
+        marker = "read -r -d '' NET_HELPER <<'EOF' || true\n"
+        start = sg_text.index(marker) + len(marker)
+        end = sg_text.index("\nEOF\n", start)
+        self.sandbox_game.write_text(
+            sg_text[:start] + "import time; time.sleep(0.5)\n" + sg_text[end:])
+        # Stub pasta and ip so --net passes its prerequisite checks.
+        for tool in ("pasta", "ip"):
+            p = bindir / tool
+            p.write_text("#!/bin/sh\nexit 0\n")
+            p.chmod(0o755)
+        # Render server exits shortly after binding its socket (during NET_HELPER).
+        server = bindir / "virgl_test_server"
+        server.write_text(
+            '#!/usr/bin/python3\n'
+            'import socket, sys, time\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(sys.argv[sys.argv.index("--socket-path") + 1])\n'
+            'sock.listen(8)\n'
+            'time.sleep(0.15)\n'
+            'sys.exit(1)\n')
+        server.chmod(0o755)
+        # Fake bwrap: records server bwrap, and for game bwrap forks a child
+        # that stays blocked on fd 11 (recording if it ever got unblocked!) and
+        # writes that child's PID to fd 10.
+        child_pid_file = self.base / "net-child.pid"
+        unblocked_file = self.base / "net-child.unblocked"
+        bwrap = bindir / "bwrap"
+        bwrap.write_text(
+            '#!/usr/bin/python3\n'
+            'import json, os, sys, time\n'
+            'if sys.argv[1:] == ["--help"]:\n'
+            '    print("--overlay"); sys.exit(0)\n'
+            'if "--socket-path" in sys.argv:\n'
+            '    opts = sys.argv[1:sys.argv.index("--")]\n'
+            '    binds = {}\n'
+            '    i = 0\n'
+            '    while i < len(opts):\n'
+            '        if opts[i] in ("--bind", "--ro-bind", "--dev-bind",\n'
+            '                       "--bind-try", "--ro-bind-try", "--dev-bind-try") and i + 2 < len(opts):\n'
+            '            binds[opts[i + 2]] = opts[i + 1]; i += 3\n'
+            '        else: i += 1\n'
+            '    def remap(a):\n'
+            '        if a in binds: return binds[a]\n'
+            '        for d, s in binds.items():\n'
+            '            if a.startswith(d + "/"): return s + a[len(d):]\n'
+            '        return a\n'
+            '    cmd = [remap(a) for a in sys.argv[sys.argv.index("--") + 1:]]\n'
+            '    os.execv(cmd[0], cmd)\n'
+            'pid = os.fork()\n'
+            'if pid == 0:\n'
+            '    os.close(10)\n'
+            '    data = os.read(11, 1)\n'
+            '    if data:\n'
+            f'        open({str(unblocked_file)!r}, "w").write("ORPHANED")\n'
+            '    time.sleep(30)\n'
+            '    os._exit(0)\n'
+            f'open({str(child_pid_file)!r}, "w").write(str(pid))\n'
+            'os.write(10, json.dumps({"child-pid": pid}).encode() + b"\\n")\n'
+            'os.close(10)\n'
+            'os.close(11)\n'
+            'time.sleep(30)\n')
+        bwrap.chmod(0o755)
+        res = self.cli("--virtual-gpu", "--net", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(unblocked_file.exists(),
+                         "blocked --net child was unblocked after server.py exited")
+        if child_pid_file.exists():
+            cpid = int(child_pid_file.read_text())
+            def still_live(p):
+                try:
+                    st = Path(f"/proc/{p}/status").read_text()
+                except OSError:
+                    return False
+                return "State:\tZ" not in st
+            deadline = time.monotonic() + 3
+            while still_live(cpid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(still_live(cpid),
+                             "blocked --net child was left alive orphaned")
 
     def venus_wrapper(self, directory):
         # The server.py the launch writes, lifted from the heredoc: the fd

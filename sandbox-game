@@ -5062,9 +5062,10 @@ PY
 import ctypes
 import json
 import os
+import resource
+import select
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
@@ -5072,22 +5073,27 @@ import time
 from pathlib import Path
 
 PR_SET_PDEATHSIG = 1
-CHILDREN = []
+HANDLED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+STOP_SIGNAL = None
+WAKE_W = None
 
 
 def on_signal(signum, _frame):
-    # The server has a process group of its own, so a signal to this group
-    # misses it: end it here, and bwrap with it.
-    for pid in CHILDREN:
+    global STOP_SIGNAL
+    if STOP_SIGNAL is None:
+        STOP_SIGNAL = signum
+    if WAKE_W is not None:
         try:
-            os.killpg(pid, signal.SIGKILL)
+            os.write(WAKE_W, b"x")
         except OSError:
             pass
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    os._exit(128 + signum)
+
+
+def restore_signals():
+    # Python ignores SIGPIPE/SIGXFSZ and this wrapper traps termination
+    # signals; reset all of them before exec so children keep default behaviour.
+    for sig in (*HANDLED_SIGNALS, signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(sig, signal.SIG_DFL)
 
 
 def prctl(option, value=0):
@@ -5103,11 +5109,94 @@ def die_with(parent):
         os._exit(0)
 
 
-def start(config):
-    die_with(os.getppid())          # the wrapper, which stays above bwrap
+def open_pidfd(pid):
+    try:
+        return os.pidfd_open(pid, 0)
+    except (AttributeError, OSError):
+        return None
+
+
+def kill_child(child, sig):
+    # Never signal a child after waitpid has reaped it: the PID could be reused.
+    if not child["alive"]:
+        return
+    if child["group"]:
+        try:
+            os.killpg(child["pid"], sig)
+        except OSError:
+            pass
+    if child["pidfd"] is not None:
+        try:
+            signal.pidfd_send_signal(child["pidfd"], sig)
+            return
+        except (AttributeError, OSError):
+            pass
+    try:
+        os.kill(child["pid"], sig)
+    except OSError:
+        pass
+
+
+def reap_child(child, block=True):
+    if not child["alive"]:
+        return None
+    try:
+        done, status = os.waitpid(child["pid"], 0 if block else os.WNOHANG)
+    except ChildProcessError:
+        done, status = child["pid"], 1 << 8
+    if done == child["pid"]:
+        child["alive"] = False
+        if child["pidfd"] is not None:
+            try:
+                os.close(child["pidfd"])
+            except OSError:
+                pass
+            child["pidfd"] = None
+        return status
+    return None
+
+
+def terminate_and_reap(child, grace=0.0):
+    # The server's bwrap is in the group set in start(); its workers are in a
+    # pid namespace of their own, which ends with it. Reap before returning so
+    # cleanup() never races exiting children.
+    if not child["alive"]:
+        return None
+    if grace > 0:
+        kill_child(child, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while child["alive"] and STOP_SIGNAL is None:
+            status = reap_child(child, block=False)
+            if status is not None:
+                return status
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            if child["pidfd"] is not None:
+                poller = select.poll()
+                poller.register(child["pidfd"], select.POLLIN)
+                try:
+                    poller.poll(int(left * 1000) + 1)
+                except InterruptedError:
+                    pass
+            else:
+                time.sleep(min(0.02, left))
+    kill_child(child, signal.SIGKILL)
+    return reap_child(child, block=True)
+
+
+def start(config, parent):
+    restore_signals()
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, HANDLED_SIGNALS)
+    die_with(parent)                # the wrapper, which stays above bwrap
     os.umask(0o077)
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except OSError:
+        pass
     os.chdir("/")
-    log = os.open(config["log"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    log = os.open(config["log"],
+                  os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     os.dup2(log, 1)
     os.dup2(log, 2)
     if log > 2:
@@ -5120,7 +5209,7 @@ def start(config):
         os.setpgid(0, 0)            # a group of its own: children too go at once
     except OSError:
         os._exit(1)
-    os.closerange(3, 65536)         # bwrap's seccomp fd, the X authority, pipes
+    os.closerange(3, 0x7fffffff)    # bwrap's seccomp fd, the X authority, pipes
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TMPDIR": "/dev/shm",
            "VK_LOADER_DRIVERS_DISABLE": "*lvp*",
            "MESA_SHADER_CACHE_DIR": config["server_cache"],
@@ -5136,24 +5225,6 @@ def start(config):
     os.execve(config["bwrap"], argv, env)
 
 
-def ended(pid):
-    # The server's bwrap is in the group set in start(); its workers are in a
-    # pid namespace of their own, which ends with it. The plain kill covers a
-    # server that could not make the group.
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
-
-
 def exit_code(status):
     if os.WIFEXITED(status):
         return os.WEXITSTATUS(status)
@@ -5166,62 +5237,112 @@ def supervise(bwrap, server, launcher, log):
     # bwrap outlives neither this wrapper nor the game, and the server
     # outlives neither bwrap nor the game: a dead server ends the game rather
     # than leave it running without the GPU it was started with.
-    while True:
-        done, status = os.waitpid(bwrap, os.WNOHANG)
-        if done == bwrap:
-            break
-        done, _ = os.waitpid(server, os.WNOHANG)
-        if done == server:
-            sys.stderr.write("--virtual-gpu: the render server stopped; "
-                             f"see {log}\n")
+    global WAKE_W
+    wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    WAKE_W = wake_w
+    bwrap["pidfd"] = open_pidfd(bwrap["pid"])
+    server["pidfd"] = open_pidfd(server["pid"])
+    launcher_fd = open_pidfd(launcher)
+    if launcher_fd is not None and os.getppid() != launcher:
+        os.close(launcher_fd)
+        launcher_fd = None
+    poller = select.poll()
+    poller.register(wake_r, select.POLLIN)
+    for fd in (bwrap["pidfd"], server["pidfd"], launcher_fd):
+        if fd is not None:
+            poller.register(fd, select.POLLIN)
+    timeout = None if (bwrap["pidfd"] is not None
+                       and server["pidfd"] is not None
+                       and launcher_fd is not None) else 200
+    server_died = False
+    status = 1 << 8
+    try:
+        while True:
+            if STOP_SIGNAL is not None:
+                terminate_and_reap(bwrap)
+                terminate_and_reap(server)
+                return 128 + STOP_SIGNAL
+            got = reap_child(bwrap, block=False)
+            if got is not None:
+                status = got
+                break
+            if reap_child(server, block=False) is not None:
+                server_died = True
+                sys.stderr.write("--virtual-gpu: the render server stopped; "
+                                 f"see {log}\n")
+                got = terminate_and_reap(bwrap, grace=2.5)
+                if got is not None:
+                    status = got
+                break
+            if os.getppid() != launcher:  # best effort: PDEATHSIG may be unavailable
+                got = terminate_and_reap(bwrap)
+                if got is not None:
+                    status = got
+                break
             try:
-                os.kill(bwrap, signal.SIGTERM)
-            except ProcessLookupError:
+                poller.poll(timeout)
+            except InterruptedError:
                 pass
-            _, status = os.waitpid(bwrap, 0)
-            break
-        if os.getppid() != launcher:  # best effort: PDEATHSIG may be unavailable
             try:
-                os.kill(bwrap, signal.SIGKILL)
-            except ProcessLookupError:
+                os.read(wake_r, 64)
+            except OSError:
                 pass
-            _, status = os.waitpid(bwrap, 0)
-            break
-        time.sleep(0.2)
-    ended(server)
-    return exit_code(status)
+    finally:
+        WAKE_W = None
+        for fd in (wake_r, wake_w, launcher_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        terminate_and_reap(server)
+    code = exit_code(status)
+    if server_died and code == 0:
+        return 1
+    return code
 
 
 def main():
     config = json.loads((Path(__file__).resolve().parent / "server.json").read_text())
     launcher = os.getppid()
     die_with(launcher)
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+    for sig in HANDLED_SIGNALS:
         signal.signal(sig, on_signal)
+    parent = os.getpid()
+    signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
     pid = os.fork()
     if pid == 0:
-        start(config)
+        start(config, parent)
         os._exit(127)
-    CHILDREN.append(pid)
+    server = {"pid": pid, "group": True, "pidfd": None, "alive": True}
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, HANDLED_SIGNALS)
+    if STOP_SIGNAL is not None:
+        terminate_and_reap(server)
+        return 128 + STOP_SIGNAL
+    # Poll lstat() for S_ISSOCK rather than calling connect(): virgl_test_server
+    # forks a child and execs virgl_render_server on every accepted connection,
+    # and calls listen() immediately after bind().
     ready = False
+    delay = 0.005
     deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+    while time.monotonic() < deadline and STOP_SIGNAL is None:
+        if reap_child(server, block=False) is not None:
             break
         try:
-            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            probe.settimeout(0.2)
-            probe.connect(config["socket"])
-            probe.close()
-            ready = True
-            break
+            if stat.S_ISSOCK(os.lstat(config["socket"]).st_mode):
+                ready = True
+                break
         except OSError:
             pass
-        time.sleep(0.05)
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+        delay = min(delay * 1.5, 0.02)
+    if STOP_SIGNAL is not None:
+        terminate_and_reap(server)
+        return 128 + STOP_SIGNAL
     if not ready:
         sys.stderr.write("--virtual-gpu: the render server did not start; "
                          f"see {config['log']}\n")
-        ended(pid)
+        terminate_and_reap(server)
         return 1
     try:
         if not stat.S_ISSOCK(os.lstat(config["socket"]).st_mode):
@@ -5229,7 +5350,7 @@ def main():
         os.chmod(config["socket"], 0o600)   # the ACL, if any, is all that opens it
     except OSError:
         sys.stderr.write("could not secure the render server's socket\n")
-        ended(pid)
+        terminate_and_reap(server)
         return 1
     if config["acl"]:
         # Connecting takes write permission on the socket, which is yours; this
@@ -5240,24 +5361,37 @@ def main():
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
             sys.stderr.write("could not let the sandbox's uid connect to the"
                              " render server's socket\n")
-            ended(pid)
+            terminate_and_reap(server)
             return 1
-    bwrap = os.fork()
-    if bwrap == 0:
+    if STOP_SIGNAL is not None:
+        terminate_and_reap(server)
+        return 128 + STOP_SIGNAL
+    parent = os.getpid()
+    signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
+    bwrap_pid = os.fork()
+    if bwrap_pid == 0:
+        restore_signals()
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, HANDLED_SIGNALS)
+        die_with(parent)
         try:
             os.execvp(sys.argv[1], sys.argv[1:])
         except OSError as e:
             sys.stderr.write(f"sandbox-game: cannot start the sandbox: {e}\n")
         os._exit(127)
-    CHILDREN.append(bwrap)
+    bwrap = {"pid": bwrap_pid, "group": False, "pidfd": None, "alive": True}
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, HANDLED_SIGNALS)
     # The launcher hands this wrapper the descriptors bwrap works through: its
     # seccomp policy, the resolver's data, and the --info-fd/--block-fd pipes.
     # Only the sandbox may keep them -- the bwrap fork above has its own
     # copies now. An extra writer on the info pipe would keep the launcher's
     # reader from ever seeing end-of-file, and it waits for that before it
     # sets up the network and lets the game go.
-    os.closerange(3, 65536)
-    return supervise(bwrap, pid, launcher, config["log"])
+    os.closerange(3, 0x7fffffff)
+    if STOP_SIGNAL is not None:
+        terminate_and_reap(bwrap)
+        terminate_and_reap(server)
+        return 128 + STOP_SIGNAL
+    return supervise(bwrap, server, launcher, config["log"])
 
 
 if __name__ == "__main__":
@@ -5571,9 +5705,14 @@ else
     exec 12<&-
     if [ -n "$CHILD" ] && python3 -I -c "$NET_HELPER" "$CHILD" "$DNS_ADDR" "$PASTA_PID" "$PASTA_BIN" \
                                     "$MAC" "$LAN_ALL" "$LAN_RULES" 18>&-; then
-        # A subshell, so a bwrap that has already gone lets SIGPIPE end only
-        # that write: the launcher goes on to its cleanup and exit status.
-        if ! ( printf x >&13 ) 2>/dev/null; then
+        # Verify $BW (bwrap or server.py) is still alive and not a zombie
+        # before unblocking $CHILD: if the render server died during network
+        # setup, server.py may have exited while $CHILD still holds fd 11.
+        # A subshell lets SIGPIPE end only the write if $CHILD already went.
+        if ! kill -0 "$BW" 2>/dev/null \
+           || ! [ -r "/proc/$BW/status" ] \
+           || grep -q '^State:[[:space:]]*[ZX]' "/proc/$BW/status" 2>/dev/null \
+           || ! ( printf x >&13 ) 2>/dev/null; then
             echo "could not set up the sandbox's network; not starting the game" >&2
             kill -KILL "$CHILD" 2>/dev/null || true
             pkill -KILL -P "$BW" 2>/dev/null || true
