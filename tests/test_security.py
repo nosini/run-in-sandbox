@@ -10184,7 +10184,11 @@ bogus"; then exit 9; fi
             return result.stdout.strip()
 
         sibling = libdir / "sandbox-uid"
+        self.assertEqual(resolved(), "")
+        sibling.write_text("#!/bin/sh\n")
+        sibling.chmod(0o755)
         self.assertEqual(resolved(), str(sibling))
+        sibling.unlink()
         override = self.base / "override-uid"
         override.write_text("#!/bin/sh\n")
         override.chmod(0o755)
