@@ -4376,12 +4376,21 @@ fuse_overlay() {                     # lower, upper, work, mountpoint
 # Under a uid of its own, sandbox-uid mounts these itself (see there), from
 # the same options, whatever this bwrap supports.
 if [ "$SEPARATE_UID" != 0 ] || [[ "$(bwrap --help 2>&1)" == *--overlay* ]]; then     # no grep -q: see probe_limits
+    # A prior launch (e.g. --microvm or bwrap without --overlay) may have
+    # mounted overlay/rw through fuse-overlayfs, whose .wh..wh..opq markers
+    # kernel overlayfs ignores. Convert under the capture lock before mounting.
+    if [ "$SEPARATE_UID" = 0 ] && [ -e "$CAP/.overlay-fuse" ]; then
+        "$(helper sandbox-uid)" adopt-overlay "$CAP" 18>&- || exit 1
+    fi
     OVERLAY_ARGS=( --overlay-src "$GAMEDIR" --overlay "$CAP/overlay/rw" "$CAP/overlay/work" /game )
     [ -z "$PROTON" ] || OVERLAY_ARGS+=( --overlay-src "$PROTON" --tmp-overlay /proton )
 else
     command -v fuse-overlayfs >/dev/null || {
         echo "bwrap lacks --overlay and fuse-overlayfs is not installed" >&2
         echo "install fuse-overlayfs (openSUSE: zypper in fuse-overlayfs)" >&2; exit 1; }
+    # Mark before mounting so even a SIGKILL-interrupted launch triggers
+    # conversion before returning to kernel overlayfs.
+    : > "$CAP/.overlay-fuse"
     fuse_overlay "$GAMEDIR" "$CAP/overlay/rw" "$CAP/overlay/work" "$CAP/merged"
     CLEANUP+=( "$CAP/merged" )
     OVERLAY_ARGS=( --bind "$CAP/merged" /game )

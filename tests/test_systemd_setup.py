@@ -1152,6 +1152,74 @@ class CaptureTests(unittest.TestCase):
                 uid.managed_adopt(str(cap))
         self.assertIn("chmod -R u+rwX", fail.call_args.args[0])
 
+    def test_adopt_fuse_overlay_converts_and_clears_sticky_marker(self):
+        cap = self.base / "cap"
+        (cap / "overlay" / "rw/sub").mkdir(parents=True)
+        (cap / "overlay" / "rw/kept").mkdir(parents=True)
+        (cap / "overlay" / "rw/sub/.wh..wh..opq").write_text("")
+        (cap / "overlay" / "rw/.wh.gone").write_text("")
+        marker = cap / ".overlay-fuse"
+        marker.write_text("")
+        try:
+            os.setxattr(cap / "overlay" / "rw/kept", "user.fuseoverlayfs.opaque", b"y")
+            os.mknod(cap / "probe", stat.S_IFCHR, 0)
+            os.unlink(cap / "probe")
+        except OSError as e:
+            self.skipTest(f"no user xattrs or whiteouts here: {e}")
+        uid.adopt_fuse_overlay(str(cap))
+        self.assertFalse(marker.exists())
+        for d in ("overlay/rw/sub", "overlay/rw/kept"):
+            self.assertEqual(os.getxattr(cap / d, "user.overlay.opaque"), b"y")
+        self.assertFalse((cap / "overlay" / "rw/sub/.wh..wh..opq").exists())
+        self.assertFalse((cap / "overlay" / "rw/.wh.gone").exists())
+        st = os.lstat(cap / "overlay" / "rw/gone")
+        self.assertTrue(stat.S_ISCHR(st.st_mode))
+        self.assertEqual(st.st_rdev, 0)
+
+    def test_adopt_fuse_overlay_is_idempotent_after_interruption(self):
+        cap = self.base / "cap"
+        sub = cap / "overlay" / "rw/sub"
+        rw = cap / "overlay" / "rw"
+        sub.mkdir(parents=True)
+        (sub / ".wh..wh..opq").write_text("")
+        (rw / ".wh.gone").write_text("")
+        marker = cap / ".overlay-fuse"
+        marker.write_text("")
+        try:
+            os.mknod(rw / "probe", stat.S_IFCHR, 0)
+            os.unlink(rw / "probe")
+            os.setxattr(sub, "user.overlay.opaque", b"y")
+        except OSError as e:
+            self.skipTest(f"no user xattrs or whiteouts here: {e}")
+        # Simulate crash between rename(tmp -> gone) and unlink(.wh.gone),
+        # plus a leftover stale temporary 0/0 char device.
+        os.mknod(rw / "gone", stat.S_IFCHR | 0o000, 0)
+        os.mknod(rw / ".sandbox-uid-adopt-999999", stat.S_IFCHR | 0o000, 0)
+
+        # First attempt fails mid-way on unlink; sticky marker must remain!
+        with mock.patch.object(uid.os, "unlink", side_effect=OSError("boom")), \
+             mock.patch.object(uid, "fail", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                uid.adopt_fuse_overlay(str(cap))
+        self.assertTrue(marker.exists())
+
+        # Retry completes cleanly with no spurious warnings and clears marker.
+        with mock.patch.object(uid.sys, "stderr") as stderr:
+            uid.adopt_fuse_overlay(str(cap))
+        self.assertFalse(marker.exists())
+        self.assertEqual(os.getxattr(sub, "user.overlay.opaque"), b"y")
+        self.assertFalse((sub / ".wh..wh..opq").exists())
+        self.assertFalse((rw / ".wh.gone").exists())
+        self.assertFalse((rw / ".sandbox-uid-adopt-999999").exists())
+        st = os.lstat(rw / "gone")
+        self.assertTrue(stat.S_ISCHR(st.st_mode))
+        self.assertEqual(st.st_rdev, 0)
+        self.assertEqual(stderr.write.call_count, 0)
+
+        # Running a second time after completion is a clean no-op.
+        uid.adopt_fuse_overlay(str(cap))
+        self.assertEqual(os.getxattr(sub, "user.overlay.opaque"), b"y")
+
     def test_forget_reads_each_entry_once(self):
         cap = self.base / "cap"
         for d in ("overlay/rw/a/b", "home"):
