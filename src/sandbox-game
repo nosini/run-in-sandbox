@@ -4241,6 +4241,17 @@ elif [ "$WAYLAND" = 1 ]; then
         VIDEO_ENV+=( --setenv SDL_VIDEODRIVER wayland )
     fi
 fi
+# Direct SDL windows can match the manager's desktop entry even without
+# a security context. SDL 3 uses one app ID, SDL 2 a hint per driver.
+# Leave nested windows and Proton's steam_app_NAME alone. --env wins.
+if [ "$OUTER_DISPLAY" = 0 ] && [ "$HEADLESS" = 0 ] && [ -z "$PROTON" ]; then
+    VIDEO_ENV+=( --setenv SDL_APP_ID "sandbox-game-$NAME" )
+    if [ "$HOST_X11" = 1 ]; then
+        VIDEO_ENV+=( --setenv SDL_VIDEO_X11_WMCLASS "sandbox-game-$NAME" )
+    else
+        VIDEO_ENV+=( --setenv SDL_VIDEO_WAYLAND_WMCLASS "sandbox-game-$NAME" )
+    fi
+fi
 # DXVK reports a screen without HDR to the game unless told otherwise, whatever
 # the screen can do; vkd3d-proton goes by DXVK's report. Other programs ignore
 # it. --env still wins.

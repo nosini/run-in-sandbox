@@ -3826,6 +3826,8 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertNotIn("DISPLAY", args)
         self.assertNotIn("/tmp/.Xauthority", args)
         self.assertIn("STEAM_COMPAT_CONFIG", args)
+        self.assertNotIn("SDL_APP_ID", args)
+        self.assertNotIn("SDL_VIDEO_WAYLAND_WMCLASS", args)
 
     def test_proton_is_an_overlay_the_game_can_write_to(self):
         # Valve's Proton locks dist.lock in its own folder before it starts
@@ -4581,9 +4583,10 @@ main().catch((error) => { console.error(error); process.exit(1); });
         contexts = []
         self.fake_compositor([(1920, 1080, 0, 0, 0, 1920, 1080)], contexts)
         host = str(self.runtime / "wayland-0")
+        name = "Some-Game"
         for options, inside in ((("--wayland",), str(self.runtime / "wayland-0")),
                                 ((), "/run/host-wayland/wayland-0")):
-            args = self.recorded_args(*options)
+            args = self.recorded_args("--name", name, *options)
             binds = [args[i + 1] for i in range(len(args) - 2)
                      if args[i] == "--ro-bind" and args[i + 2] == inside]
             self.assertEqual(len(binds), 1)
@@ -4594,7 +4597,6 @@ main().catch((error) => { console.error(error); process.exit(1); });
             self.assertFalse(own.parent.exists(), "the socket's folder outlived the launch")
             context = contexts.pop()
             self.assertEqual(contexts, [])
-            name = next((self.home / "game-sandboxes").iterdir()).name
             self.assertEqual(context["engine"], "eu.nosini.SandboxGame")
             self.assertEqual(context["app_id"], "sandbox-game-" + name)
             self.assertTrue(context["instance"].startswith(name + "."))
@@ -9416,6 +9418,22 @@ time.sleep(60)
         self.assertNotIn("gamescope", args)
         self.assertNotIn("DISPLAY", args)
         self.assertIn("SDL_VIDEODRIVER", args)
+
+    def test_direct_sdl_windows_match_the_taskbar_entry(self):
+        for display, driver in (("--wayland", "WAYLAND"), ("--host-x11", "X11")):
+            with self.subTest(display=display):
+                hint = f"SDL_VIDEO_{driver}_WMCLASS"
+                args = self.recorded_args(display, "--name", "Some-Game",
+                                          "--env", "SDL_APP_ID=custom", "--env", hint + "=custom")
+                for key in ("SDL_APP_ID", hint):
+                    self.assertEqual(self.env_values(args, key), ["sandbox-game-Some-Game", "custom"])
+
+    def test_nested_and_headless_games_keep_their_own_sdl_identity(self):
+        for options in ((), ("--gamescope", "--wayland"), ("--headless",)):
+            with self.subTest(options=options):
+                args = self.recorded_args(*options)
+                for key in ("SDL_APP_ID", "SDL_VIDEO_WAYLAND_WMCLASS", "SDL_VIDEO_X11_WMCLASS"):
+                    self.assertNotIn(key, args)
 
     def test_renpy_without_wayland_driver_gets_xwayland(self):
         # Ren'Py builds its SDL into lib/*linux-ARCH/; one without the Wayland

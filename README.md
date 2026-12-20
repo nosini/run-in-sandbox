@@ -175,21 +175,26 @@ taskbar matches all of a game's windows, gamescope's included, to its
 icon and name. GNOME does the same with a Mutter patched for security contexts
 that takes the app ID of `sandbox-game`'s contexts: it looks the app ID up as a
 desktop file ID, which is why the entries sit directly in `applications/`.
-On a stock GNOME, for a game run with Proton,
-`StartupWMClass=steam_app_NAME` matches
-the app ID its windows get (see [Windows games — Proton](#windows-games--proton)),
-so the desktop shows a game window drawn on it directly with the game's icon
-and name. With
-`--x11-backend=satellite` and the private satellite helper from
-`scripts/get-satellite.sh`, every window of the game, native or Proton, carries the
-app ID `sandbox-game-NAME` and shows the game's icon and name on any desktop;
-the system's `xwayland-satellite` passes on each window's own X11 class
-instead. Games in gamescope, the default display, are the exception on a
-stock GNOME: gamescope gives its window the fixed app ID `gamescope`, which
-no option changes, so every such game shows as gamescope there. KDE Plasma
-and a Mutter patched for security contexts name gamescope's window after the
-sandbox, so they show the game's icon and name for these games too. Visible
-shortcuts can be edited by hand: the manager updates only the name, the `Exec` and
+
+On stock GNOME, window matching depends on how the game draws its windows.
+
+- Native SDL games running directly on the desktop with `--wayland` or
+  `--host-x11` get the app ID or window class `sandbox-game-NAME`. The
+  launcher sets `SDL_APP_ID` for SDL 3 and `SDL_VIDEO_WAYLAND_WMCLASS` or
+  `SDL_VIDEO_X11_WMCLASS` for SDL 2. A game can ignore these hints, and
+  explicit `--env` values take precedence. Other native toolkits keep their
+  own window identities.
+- For Proton windows drawn directly on the desktop,
+  `StartupWMClass=steam_app_NAME` matches the ID set by compatible Wine
+  builds (see [Windows games — Proton](#windows-games--proton)).
+- In Proton split display mode (`--wayland-x11 --x11-backend=satellite`),
+  the [private satellite helper](docs/satellite.md) gives X11 windows the
+  app ID `sandbox-game-NAME`. Upstream satellite forwards each window's
+  X11 class instead.
+- Gamescope, the default display, gives its desktop window the fixed app ID
+  `gamescope`, so games running inside it show up together as gamescope.
+
+Visible shortcuts can be edited by hand: the manager updates only the name, the `Exec` and
 `TryExec` lines, and the icon (unless another one was chosen), adds a missing
 `StartupWMClass` without changing one that is there, and leaves every other
 line as written.

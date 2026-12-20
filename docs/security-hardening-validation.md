@@ -157,8 +157,11 @@ Automated (`tests/test_security.py`, against a faked compositor):
 - `tests/test_manager.py`:
   `test_hidden_taskbar_entry_matches_by_window_class_only_under_proton`:
   every game gets a hidden taskbar entry, but only a Proton game's carries
-  `StartupWMClass=steam_app_NAME`; native games rely on KDE naming their
-  windows after the entry, so their entries never claim a window class.
+  `StartupWMClass=steam_app_NAME`. Native entries match by desktop file ID.
+- `test_direct_sdl_windows_match_the_taskbar_entry` checks the SDL 2 and
+  SDL 3 hints for direct Wayland and host X11 windows and the precedence
+  of explicit overrides. `test_nested_and_headless_games_keep_their_own_sdl_identity`
+  checks that gamescope and headless launches receive neither hint.
 
 By hand on the test machine:
 
