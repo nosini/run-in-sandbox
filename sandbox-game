@@ -485,7 +485,9 @@ list_sandboxes() {
 # before touching or deleting its directory tree. Fails if still mounted.
 unmount_if_mounted() {                # $1 = mountpoint
     local mp="$1" i
-    [ -e "$mp" ] || return 0
+    # Check only the parent directory: stat() on a crashed FUSE mountpoint
+    # fails with ENOTCONN, so [ -e "$mp" ] would skip broken mounts.
+    [ -d "$(dirname -- "$mp")" ] || return 0
     _is_mountpoint() {
         python3 -I - "$1" <<'PY'
 import os, sys
@@ -5302,6 +5304,9 @@ if [ "$MICROVM" = 1 ]; then
         exec 4<&- 5<&- 6<&- 7<&- 8<&- 9<&- 14<&- 18>&- 19<&- 20<&- 21<&-
         if [[ "${WL_CONTEXT_FD:-}" =~ ^[0-9]+$ ]]; then
             eval "exec ${WL_CONTEXT_FD}<&-"
+        fi
+        if [[ "${WL_CONTEXT[0]:-}" =~ ^[0-9]+$ ]]; then
+            eval "exec ${WL_CONTEXT[0]}<&-"
         fi
     }
     PLAY_START="$(date +%s)"

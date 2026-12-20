@@ -1233,7 +1233,9 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             self.assertIn(f"-u -- {mp}", log_file.read_text())
             self.assertFalse((cap / ".overlay-fuse").exists())
 
-            # 3. --delete unmounts stale $CAP/merged and deletes $CAP cleanly.
+            # 3. Broken (ENOTCONN-like) mountpoint where stat($CAP/merged) fails
+            #    must still be detected from mountinfo and unmounted by --delete.
+            (cap / "merged").rmdir()
             log_file.write_text("")
             mi_file.write_text(mi_line)
             r_del = subprocess.run(
@@ -1267,6 +1269,7 @@ int main(int argc, char **argv) {{
     assert(ensure_target_nofollow(root, "/game/ok/file.ini", 1) == 0);
     assert(ensure_target_nofollow(root, "/game/ok/sub", 1) == -EISDIR);
     assert(ensure_target_nofollow(root, "/game/linkfile", 1) < 0);
+    assert(ensure_target_nofollow(root, "/game/fifo", 1) == 0);
     assert(ensure_target_nofollow(root, "/game/../escape", 0) == -EINVAL);
 
     char small[8];
@@ -1279,6 +1282,7 @@ int main(int argc, char **argv) {{
             (root / "game").mkdir(parents=True)
             (root / "game" / "link").symlink_to("/tmp")
             (root / "game" / "linkfile").symlink_to("/etc/hosts")
+            os.mkfifo(root / "game" / "fifo")
             big_f = base / "big"
             big_f.write_bytes(b"0123456789")
             small_f = base / "small"

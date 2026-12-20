@@ -62,6 +62,7 @@ static inline long sc6(long n, long a1, long a2, long a3, long a4, long a5, long
 #define O_RDONLY    0
 #define O_CREAT     0x40
 #define O_EXCL      0x80
+#define O_NONBLOCK  0x800
 #define O_DIRECTORY 0x10000
 #define O_NOFOLLOW  0x20000
 #define O_CLOEXEC   0x80000
@@ -541,10 +542,10 @@ static long ensure_target_nofollow(const char *root, const char *target, int wan
                 return -EISDIR;
             }
             long ffd = sc6(SYS_openat, dirfd, (long)comp,
-                           O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0);
+                           O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0);
             if (ffd == -ENOENT) {
                 ffd = sc6(SYS_openat, dirfd, (long)comp,
-                          O_RDONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644, 0, 0);
+                          O_RDONLY | O_CREAT | O_EXCL | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0644, 0, 0);
             }
             sc6(SYS_close, dirfd, 0, 0, 0, 0, 0);
             if (ffd < 0) return ffd;
