@@ -8604,6 +8604,65 @@ time.sleep(600)
         res = self.cli("--virtual-gpu", self.game, "/bin/true", check=False, cwd=evil_cwd)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("xwayland-no-glamor", res.stderr)
+        # D-06: refused launch must not leave an empty venus-cache behind.
+        self.assertFalse((self.home / "game-sandboxes/game/venus-cache").exists())
+
+    def test_check_reports_venus_ok_and_specific_missing_prerequisites(self):
+        # sandbox-game --check marks venus 'ok' when all prerequisites are
+        # present, and '--' listing only the missing ones otherwise.
+        bindir = self.venus_stub()
+        if self.sandbox_game == ROOT / "sandbox-game":
+            scripts = self.base / "venus-check-scripts"
+            scripts.mkdir(exist_ok=True)
+            for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock"):
+                shutil.copy2(ROOT / name, scripts / name)
+            (scripts / "virtual-gpu").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                         scripts / "virtual-gpu/xwayland-no-glamor")
+            icd = scripts / "virtio_icd.json"
+            icd.write_text("{}\n")
+            src = (ROOT / "sandbox-game").read_text()
+            old = 'VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"'
+            sg = scripts / "sandbox-game"
+            sg.write_text(src.replace(old, f'VIRTIO_ICD="{icd}"', 1))
+            sg.chmod(0o755)
+            self.sandbox_game = sg
+            self.virtio_icd = str(icd)
+
+        def venus_line():
+            res = self.cli("--check", check=False)
+            return next(l for l in res.stdout.splitlines() if " venus " in l)
+
+        ok_line = venus_line()
+        self.assertTrue(ok_line.lstrip().startswith("ok "), ok_line)
+        self.assertIn("--virtual-gpu possible", ok_line)
+
+        # Remove only the ICD: only libvulkan_virtio should be named.
+        Path(self.virtio_icd).unlink()
+        no_icd = venus_line()
+        self.assertTrue(no_icd.lstrip().startswith("-- "), no_icd)
+        self.assertIn("libvulkan_virtio", no_icd)
+        self.assertNotIn("virglrenderer-test-server", no_icd)
+        self.assertNotIn("Landlock ABI 6", no_icd)
+        self.assertNotIn("Xwayland wrapper", no_icd)
+
+        # Restore ICD, remove virgl_test_server: only virglrenderer-test-server named.
+        Path(self.virtio_icd).write_text("{}\n")
+        (bindir / "virgl_test_server").unlink()
+        no_srv = venus_line()
+        self.assertIn("virglrenderer-test-server", no_srv)
+        self.assertNotIn("libvulkan_virtio", no_srv)
+
+    def test_virtualized_gpu_launch_emits_no_unconditional_note_line(self):
+        # The 32-bit info line must not carry 'sandbox-game: note:' so Nautilus
+        # does not pop a notification on every clean --virtual-gpu launch.
+        bindir = self.venus_stub()
+        recorder = bindir / "bwrap"
+        recorder.write_text(RECORDING_BWRAP)
+        recorder.chmod(0o755)
+        res = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true")
+        self.assertNotIn("sandbox-game: note: 32-bit programs", res.stderr)
+        self.assertIn("sandbox-game: 32-bit programs get no GPU this way", res.stderr)
 
     def test_virtualized_gpu_single_domain_keeps_the_nodes_out(self):
         # Without a private display server there is no domain to keep the

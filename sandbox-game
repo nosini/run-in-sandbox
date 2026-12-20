@@ -1290,12 +1290,16 @@ check_host() {
     # its server runs under its own path rules, and a private display's
     # Xwayland has to be wrapped against DRI3.
     _vg="$(helper virtual-gpu/xwayland-no-glamor)"
-    if command -v virgl_test_server >/dev/null && [ -e "$VIRTIO_ICD" ] \
-        && [ "$abi" -ge 6 ] 2>/dev/null \
-        && [ -n "$_vg" ] && [ -x "$_vg" ]; then
-        _check_line -- venus "--virtual-gpu possible (virgl_test_server, libvulkan_virtio)"
+    _venus_missing=()
+    command -v virgl_test_server >/dev/null || _venus_missing+=( "virglrenderer-test-server" )
+    [ -e "$VIRTIO_ICD" ] || _venus_missing+=( "libvulkan_virtio" )
+    [ "$abi" -ge 6 ] 2>/dev/null || _venus_missing+=( "Landlock ABI 6" )
+    { [ -n "$_vg" ] && [ -x "$_vg" ]; } || _venus_missing+=( "./install.sh for the Xwayland wrapper" )
+    if [ "${#_venus_missing[@]}" = 0 ]; then
+        _check_line ok venus "--virtual-gpu possible (virgl_test_server, libvulkan_virtio)"
     else
-        _check_line -- venus "--virtual-gpu unavailable: needs virglrenderer-test-server, libvulkan_virtio, Landlock ABI 6 and ./install.sh for the Xwayland wrapper"
+        out="$(printf '%s, ' "${_venus_missing[@]}")"
+        _check_line -- venus "--virtual-gpu unavailable: needs ${out%, }"
     fi
 
     if ! command -v gamescope >/dev/null; then
@@ -1539,7 +1543,8 @@ Other
   --virtual-gpu         reach the GPU only through a render server of the
                         launch's own, never its device nodes: Vulkan only
                         (OpenGL draws on the CPU, 32-bit programs too); not
-                        with --host-x11 or SANDBOX_SEPARATE_UID=systemd
+                        with --host-x11, SANDBOX_SEPARATE_UID=systemd or
+                        SANDBOX_GPU_CARD=1
 
 Managing sandboxes
   --list                every sandbox: size, time played, last played, running
@@ -4266,9 +4271,8 @@ if [ "$VENUS" = 1 ]; then
     # The host driver compiles every pipeline the game asks for; its cache
     # keeps that from being redone each launch. One per game, in the
     # sandbox's folder but not in anything bound into it, so a game cannot
-    # plant entries for the server to load.
+    # plant entries for the server to load. Created below after all refusals.
     VENUS_CACHE="$CAP/venus-cache"
-    mkdir -p -m 0700 -- "$VENUS_CACHE"
     if [ "$OUTER_DISPLAY" = 1 ]; then
         # The variables must reach the game only: gamescope, which draws on
         # the GPU itself, would read them as its own -- so they are set for
@@ -4327,7 +4331,7 @@ if [ "$VENUS" = 1 ]; then
         done
         if [ "${#_dev[@]}" -gt 0 ]; then DEVICE_ARGS=( "${_dev[@]}" ); else DEVICE_ARGS=(); fi
     fi
-    echo "sandbox-game: note: 32-bit programs get no GPU this way; there is no 32-bit Venus driver" >&2
+    echo "sandbox-game: 32-bit programs get no GPU this way; there is no 32-bit Venus driver" >&2
 fi
 
 # ---- desktop settings ------------------------------------------------------
@@ -4351,6 +4355,7 @@ fi
 # ---- overlay for the game's own install dir --------------------------------
 # The render server's folder; a killed earlier launch may have left one.
 if [ -n "$VENUS_DIR" ]; then
+    [ -d "$VENUS_CACHE" ] || mkdir -m 0700 -- "$VENUS_CACHE"
     [ -d "$VENUS_BASE" ] || mkdir -m 0700 -- "$VENUS_BASE"
     rm -rf -- "$VENUS_DIR"
     mkdir -m 0700 -- "$VENUS_DIR" "$VENUS_SOCK_DIR"
