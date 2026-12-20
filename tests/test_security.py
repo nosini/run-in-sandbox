@@ -8147,8 +8147,9 @@ time.sleep(600)
                     "VTEST_SOCKET_NAME=" + sock):
             self.assertIn(env, game)
         self.assertFalse([a for a in outer
-                          if a.startswith(("VK_DRIVER_FILES=", "VN_DEBUG=",
-                                           "VTEST_SOCKET_NAME="))],
+                          if any(a == k or a.startswith(k + "=")
+                                 for k in ("VK_DRIVER_FILES", "VN_DEBUG",
+                                           "VTEST_SOCKET_NAME"))],
                          f"the render server's variables reached gamescope's domain: {outer}")
 
         # Render nodes are gamescope's rules, never the game's; the game gets
@@ -8678,8 +8679,128 @@ time.sleep(600)
         self.assertIn(("--setenv", "VK_DRIVER_FILES", self.virtio_icd), triples)
         self.assertIn(("--setenv", "VTEST_SOCKET_NAME", "/run/sandbox-venus/venus.sock"), triples)
         # A Wayland game keeps its dma-buf path.
-        self.assertFalse([a for a in args if a.startswith("MESA_VK_WSI_DEBUG=")],
+        self.assertFalse([a for a in args if "MESA_VK_WSI_DEBUG" in a],
                          "the sandbox chose a WSI for the game")
+
+    def test_virtualized_gpu_render_node_separation_with_synthetic_devices(self):
+        # Even on containers/VMs without real /dev/dri/renderD* nodes, verify
+        # that gamescope keeps render nodes in the outer Landlock domain only,
+        # while --wayland and --x11-backend=satellite strip them from bwrap.
+        bindir = self.venus_stub()
+        scripts = self.base / "venus-synth-dev"
+        scripts.mkdir(exist_ok=True)
+        for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock",
+                     "sandbox-attach", "sandbox-uid"):
+            shutil.copy2(ROOT / name, scripts / name)
+        (scripts / "virtual-gpu").mkdir(exist_ok=True)
+        shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                     scripts / "virtual-gpu/xwayland-no-glamor")
+        icd = scripts / "virtio_icd.json"
+        icd.write_text("{}\n")
+        src = (ROOT / "sandbox-game").read_text()
+        old_icd = 'VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"'
+        old_dev = 'for device in /dev/dri/renderD*; do\n            [ ! -c "$device" ] || DEVICE_ARGS+=( --dev-bind "$device" "$device" )\n        done'
+        self.assertIn(old_icd, src)
+        self.assertIn(old_dev, src)
+        src = src.replace(old_icd, f'VIRTIO_ICD="{icd}"', 1)
+        src = src.replace(old_dev, 'DEVICE_ARGS+=( --dev-bind /dev/dri/renderD128 /dev/dri/renderD128 )', 1)
+        sg = scripts / "sandbox-game"
+        sg.write_text(src)
+        sg.chmod(0o755)
+        self.sandbox_game = sg
+
+        def parse_rules(args, start):
+            tokens = args[start + 1:args.index("--", start)]
+            out, i = [], 0
+            while i < len(tokens):
+                if tokens[i] in ("--unix-connect-where-writable", "--no-abstract-scope",
+                                 "--gamescope-on-demand"):
+                    out.append((tokens[i], ""))
+                    i += 1
+                else:
+                    out.append((tokens[i], tokens[i + 1]))
+                    i += 2
+            return out
+
+        gs_args = self.recorded_args("--virtual-gpu")
+        layers = [i for i, a in enumerate(gs_args)
+                  if a == "/run/sandbox-landlock" and gs_args[i + 1:i + 2] == ["--ls"]]
+        self.assertEqual(len(layers), 2)
+        self.assertIn(("--rw", "/dev/dri/renderD128"), parse_rules(gs_args, layers[0]))
+        self.assertNotIn(("--rw", "/dev/dri/renderD128"), parse_rules(gs_args, layers[1]))
+
+        wl_args = self.recorded_args("--virtual-gpu", "--wayland")
+        self.assertNotIn("/dev/dri/renderD128", wl_args)
+
+        sat = bindir / "xwayland-satellite"
+        sat.write_text("#!/bin/sh\nexit 99\n")
+        sat.chmod(0o755)
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        sat_args = self.recorded_args("--virtual-gpu", "--wayland-x11",
+                                      "--x11-backend=satellite", "--proton=" + str(proton))
+        self.assertNotIn("/dev/dri/renderD128", sat_args)
+
+    def test_virtualized_gpu_refuses_managed_uid_capture_and_saved_systemd_pref(self):
+        # --virtual-gpu must refuse both an existing $CAP/managed-uid capture
+        # (with SANDBOX_SEPARATE_UID unset) and a saved separate_uid=systemd
+        # preference before starting anything.
+        self.env.pop("SANDBOX_SEPARATE_UID", None)
+        cap = self.home / "game-sandboxes/game"
+        cap.mkdir(parents=True)
+        (cap / "managed-uid").write_text("1\n")
+        res = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("does not work under SANDBOX_SEPARATE_UID=systemd", res.stderr)
+        (cap / "managed-uid").unlink()
+
+        prefs = self.home / ".config/sandbox-game/games/game"
+        prefs.parent.mkdir(parents=True, exist_ok=True)
+        prefs.write_text("separate_uid=systemd\n")
+        res2 = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("does not work under SANDBOX_SEPARATE_UID=systemd", res2.stderr)
+
+    def test_virtualized_gpu_with_discord_full(self):
+        # Combining --virtual-gpu with --discord full grants inner-domain
+        # --unix-connect for both /run/sandbox-venus/venus.sock and
+        # $RT/discord-ipc-0 without interfering with each other.
+        self.venus_stub()
+        if self.sandbox_game == ROOT / "sandbox-game":
+            scripts = self.base / "venus-discord-scripts"
+            scripts.mkdir(exist_ok=True)
+            for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
+                         "sandbox-landlock", "sandbox-attach", "sandbox-uid"):
+                shutil.copy2(ROOT / name, scripts / name)
+            (scripts / "virtual-gpu").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                         scripts / "virtual-gpu/xwayland-no-glamor")
+            self.sandbox_game = scripts / "sandbox-game"
+        bridge = self.sandbox_game.parent / "sandbox-discord-bridge"
+        bridge.write_text(
+            '#!/usr/bin/python3\n'
+            'import os, socket, sys, time\n'
+            'args = sys.argv[1:]\n'
+            'if "--listen" in args:\n'
+            '    sock = socket.socket(socket.AF_UNIX)\n'
+            '    sock.bind(args[args.index("--listen") + 1])\n'
+            '    sock.listen(1)\n'
+            'if "--ready-fd" in args:\n'
+            '    fd = int(args[args.index("--ready-fd") + 1])\n'
+            '    os.write(fd, b"ready\\n")\n'
+            '    os.close(fd)\n'
+            'time.sleep(60)\n')
+        bridge.chmod(0o755)
+        args = self.recorded_args("--virtual-gpu", "--discord", "full")
+        layers = [i for i, a in enumerate(args)
+                  if a == "/run/sandbox-landlock" and args[i + 1:i + 2] == ["--ls"]]
+        self.assertEqual(len(layers), 2)
+        inner_tokens = args[layers[1] + 1:args.index("--", layers[1])]
+        inner_pairs = list(zip(inner_tokens, inner_tokens[1:]))
+        self.assertIn(("--unix-connect", "/run/sandbox-venus/venus.sock"), inner_pairs)
+        self.assertIn(("--unix-connect", f"{self.runtime}/discord-ipc-0"), inner_pairs)
 
     def test_virtualized_gpu_socket_path_fits_sun_path(self):
         # sun_path holds 108 bytes including its NUL; a long sandbox name
@@ -11362,6 +11483,23 @@ class InstallScriptTests(unittest.TestCase):
         calls = systemctl_log.read_text().splitlines()
         self.assertEqual(calls.count("--user restart wireplumber"), 2)
         self.assertEqual(calls.count("--user restart sandbox-pulse.service"), 1)
+
+    def test_install_and_uninstall_xwayland_no_glamor(self):
+        if os.geteuid() == 0:
+            self.skipTest("the per-user install refuses root")
+        installed = self.home / ".local/lib/sandbox-game/virtual-gpu/xwayland-no-glamor"
+        res = subprocess.run(["bash", str(ROOT / "install.sh")],
+                             text=True, env=self.env, cwd=self.base,
+                             capture_output=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(installed.is_file())
+        self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
+        un = subprocess.run(["bash", str(ROOT / "install.sh"), "--uninstall"],
+                            text=True, env=self.env, cwd=self.base,
+                            capture_output=True, timeout=30)
+        self.assertEqual(un.returncode, 0, un.stderr)
+        self.assertFalse(installed.exists())
+        self.assertFalse(installed.parent.exists())
 
 
 class SatelliteScriptTests(unittest.TestCase):

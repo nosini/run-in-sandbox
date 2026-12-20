@@ -666,6 +666,35 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertIsNone(state.error())
         self.assertEqual(state.result()["virtual_gpu"], "0")
         self.assertEqual(Preferences({"engine": "native", "values": {}}).result()["virtual_gpu"], "0")
+        # Scope switching (game <-> all <-> clear) and defaults refusal checks.
+        game_vals = {"virtual_gpu": "1", "wayland": "1", "host_x11": "0"}
+        all_vals = {"virtual_gpu": "0", "host_x11": "1"}
+        scoped = Preferences({
+            "engine": "proton",
+            "values": {**all_vals, **game_vals},
+            "security": {"game": game_vals, "all": all_vals},
+        })
+        self.assertIsNone(scoped.error())
+        self.assertEqual(scoped.result()["virtual_gpu"], "1")
+        scoped.set_scope("all")
+        self.assertEqual(scoped.result()["virtual_gpu"], "0")
+        scoped.values["virtual_gpu"] = "1"
+        scoped.display = "host-x11"
+        self.assertIn("host X11", scoped.error())
+        scoped.display = "x11"
+        self.assertIsNone(scoped.error())
+        self.assertEqual(scoped.result()["virtual_gpu"], "1")
+        scoped.set_scope("game")
+        self.assertEqual(scoped.result()["virtual_gpu"], "1")
+        scoped.set_scope("clear")
+        self.assertIsNone(scoped.error())
+        # Defaults editor refuses virtual_gpu=1 with host-x11 or systemd backend.
+        editor = Preferences({"defaults": True, "values": {"virtual_gpu": "1", "host_x11": "1"}})
+        self.assertIn("host X11", editor.error())
+        editor.display = "x11"
+        self.assertIsNone(editor.error())
+        editor.values["separate_uid"] = "systemd"
+        self.assertIn("systemd", editor.error())
 
     def test_switching_runtime_preserves_edits_and_omits_hidden_settings(self):
         state = Preferences({"engine": "nwjs", "can_proton": True, "values": {
