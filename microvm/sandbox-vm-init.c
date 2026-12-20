@@ -69,7 +69,8 @@ static inline long sc6(long n, long a1, long a2, long a3, long a4, long a5, long
 #define SOCK_DGRAM  2
 #define VMADDR_CID_HOST 2
 
-#define RLIMIT_CORE 4
+#define RLIMIT_CORE   4
+#define RLIMIT_NOFILE 7
 
 #define SIOCSIFFLAGS   0x8914
 #define SIOCSIFADDR    0x8916
@@ -503,14 +504,22 @@ void _start(void) {
         poweroff();
     }
 
-    /* Disable core dumps for all guest processes. */
+    /* Disable core dumps and raise NOFILE for Proton/Wine/Xwayland. */
     struct rlimit_u64 core_zero = { 0, 0 };
     sc6(SYS_setrlimit, RLIMIT_CORE, (long)&core_zero, 0, 0, 0, 0);
+    struct rlimit_u64 nofile_hi = { 524288, 524288 };
+    if (sc6(SYS_setrlimit, RLIMIT_NOFILE, (long)&nofile_hi, 0, 0, 0, 0) < 0) {
+        struct rlimit_u64 nofile_med = { 65536, 65536 };
+        sc6(SYS_setrlimit, RLIMIT_NOFILE, (long)&nofile_med, 0, 0, 0, 0);
+    }
 
-    /* Grant unprivileged guest user access to /dev/dri/renderD128 and /dev/ntsync. */
+    /* Grant unprivileged guest user access to /dev/dri/renderD128 and /dev/ntsync,
+     * and pre-create /tmp/.X11-unix (1777) so unprivileged Xwayland can bind :0. */
     sc6(SYS_chmod, (long)"/dev/dri/renderD128", 0666, 0, 0, 0, 0);
     sc6(SYS_chmod, (long)"/dev/ntsync", 0666, 0, 0, 0, 0);
     sc6(SYS_chmod, (long)"/tmp", 01777, 0, 0, 0, 0);
+    sc6(SYS_mkdir, (long)"/tmp/.X11-unix", 01777, 0, 0, 0, 0);
+    sc6(SYS_chmod, (long)"/tmp/.X11-unix", 01777, 0, 0, 0, 0);
     sc6(SYS_chmod, (long)"/dev/shm", 01777, 0, 0, 0, 0);
 
     setup_loopback();

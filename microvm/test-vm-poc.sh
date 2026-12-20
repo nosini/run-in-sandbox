@@ -12,11 +12,13 @@ SUP="$DIR/sandbox-vm-supervisor"
 UID_HELPER="$ROOT/sandbox-uid"
 
 GPU_ARGS=()
+SOMMELIER=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --allow-lavapipe) GPU_ARGS+=( --allow-lavapipe ); shift ;;
         --render-node)    GPU_ARGS+=( --render-node "$2" ); shift 2 ;;
-        *) echo "usage: $0 [--allow-lavapipe] [--render-node /dev/dri/renderD128]" >&2; exit 2 ;;
+        --sommelier)      SOMMELIER="$2"; shift 2 ;;
+        *) echo "usage: $0 [--allow-lavapipe] [--render-node /dev/dri/renderD128] [--sommelier PATH]" >&2; exit 2 ;;
     esac
 done
 
@@ -156,5 +158,49 @@ pass "4c: reopened in bwrap kernel OverlayFS with zero resurrected files and no 
 test "$(cat "$LOWER/orig.txt")" = "lower-orig" || fail "lower dir was mutated!"
 test "$(cat "$LOWER/sub/old_a.txt")" = "lower-old-a" || fail "lower dir sub/old_a.txt was mutated!"
 pass "4d: round-tripped back to microVM cleanly with lower dir untouched"
+
+if [ -n "$SOMMELIER" ] && command -v weston >/dev/null; then
+    echo "=== 5. Sommelier Wayland + Xwayland forwarding over CROSS_DOMAIN ==="
+    WTMP="$TMP/weston"
+    mkdir -m 0700 "$WTMP"
+    XDG_RUNTIME_DIR="$WTMP" weston --backend=headless --socket=wayland-vm-test --width=1280 --height=720 >"$WTMP/weston.log" 2>&1 &
+    WPID=$!
+    trap 'kill "$WPID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
+    for _ in $(seq 1 50); do [ -S "$WTMP/wayland-vm-test" ] && break; sleep 0.1; done
+    [ -S "$WTMP/wayland-vm-test" ] || { cat "$WTMP/weston.log" >&2; fail "weston did not create socket"; }
+
+    out="$("$SUP" "${GPU_ARGS[@]}" \
+        --wayland-socket "$WTMP/wayland-vm-test" \
+        --sommelier "$SOMMELIER" \
+        --xwayland \
+        -- /bin/sh -c '
+            set -eu
+            test -n "$WAYLAND_DISPLAY"
+            test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+            test "$DISPLAY" = ":0"
+            test -S /tmp/.X11-unix/X0
+            # Verify RLIMIT_NOFILE was raised well above default 1024
+            nof=$(ulimit -n)
+            test "$nof" -ge 65536
+            python3 -c "
+import socket, struct
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(\"/tmp/.X11-unix/X0\")
+s.sendall(struct.pack(\"<BBHHHHH\", ord(\"l\"), 0, 11, 0, 0, 0, 0))
+hdr = s.recv(8)
+assert len(hdr) == 8 and hdr[0] == 1, f\"X11 setup failed: {hdr!r}\"
+s.close()
+print(\"X11_SETUP_OK\")
+"
+            echo "WAYLAND_AND_XWAYLAND_OK nofile=$nof"
+            exit 7
+        ')" && rc=0 || rc=$?
+    printf '%s\n' "$out"
+    [ "$rc" -eq 7 ] || fail "expected exit code 7 from Sommelier session, got $rc"
+    [[ "$out" == *"X11_SETUP_OK"* ]] || fail "X11 setup did not succeed"
+    [[ "$out" == *"WAYLAND_AND_XWAYLAND_OK"* ]] || fail "Wayland+Xwayland check failed"
+    kill "$WPID" 2>/dev/null || true
+    pass "Sommelier Wayland + Xwayland forwarding + RLIMIT_NOFILE + exit code propagation"
+fi
 
 echo "ALL MICROVM POC TESTS PASSED!"

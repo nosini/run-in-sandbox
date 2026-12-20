@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -218,6 +219,21 @@ int main(int argc, char **argv) {
         fprintf(stderr, "sandbox-vm: initramfs not readable: %s (%s)\n",
                 initramfs_path, strerror(errno));
         return 1;
+    }
+
+    /*
+     * libkrun's embedded virtiofs server holds an O_PATH fd per cached guest
+     * inode; the default 1024 soft limit runs out immediately under Xwayland,
+     * Python, or Proton. Raise our soft limit up to the host hard limit.
+     */
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+        rlim_t target = rl.rlim_max;
+        if (target == RLIM_INFINITY || target > 524288) target = 524288;
+        if (target > rl.rlim_cur) {
+            rl.rlim_cur = target;
+            (void)setrlimit(RLIMIT_NOFILE, &rl);
+        }
     }
 
     int32_t rc = krun_set_log_level(log_level);

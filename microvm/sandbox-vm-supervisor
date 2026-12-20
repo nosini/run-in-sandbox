@@ -162,10 +162,15 @@ def write_synthetic_etc(etc_dir, uid, gid):
         shutil.copy2(host_localtime, etc_dir / "localtime")
 
 
-def prepare_guest_root(stage_dir, uid, gid, manifest_lines):
+def prepare_guest_root(stage_dir, uid, gid, manifest_lines, mount_targets=()):
     for d in ("dev", "proc", "sys", "tmp", "run", "usr", "etc", "game",
               "home", "home/sandbox", "helpers", "var"):
         (stage_dir / d).mkdir(parents=True, exist_ok=True)
+    for target in mount_targets:
+        rel = target.lstrip("/")
+        if not rel or ".." in Path(rel).parts:
+            fail(f"invalid guest mount target: {target!r}", 2)
+        (stage_dir / rel).mkdir(parents=True, exist_ok=True)
     # Standard merged-usr symlinks for Tumbleweed dynamic binaries.
     for link, target in (("bin", "usr/bin"), ("sbin", "usr/sbin"),
                          ("lib", "usr/lib"), ("lib64", "usr/lib64")):
@@ -419,6 +424,113 @@ def reset_overlay_work(work_dir):
     work_dir.mkdir(parents=True, exist_ok=True)
 
 
+def find_sommelier(explicit_path):
+    if explicit_path:
+        if os.path.isfile(explicit_path) and os.access(explicit_path, os.X_OK):
+            return os.path.realpath(explicit_path)
+        fail(f"sommelier not found or not executable: {explicit_path}")
+    candidates = [
+        os.path.expanduser("~/.local/lib/sandbox-game/sommelier"),
+        "/usr/bin/sommelier",
+    ]
+    for c in candidates:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return os.path.realpath(c)
+    fail("sommelier not found (run microvm/build-sommelier.sh or pass --sommelier PATH)")
+
+
+def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proton):
+    """Write a minimal read-only guest session wrapper for Sommelier and/or Proton."""
+    glamor_flag = " --glamor" if use_glamor else ""
+    lines = [
+        "#!/bin/sh",
+        "set -eu",
+        "SOM_WL_PID=''",
+        "SOM_X11_PID=''",
+        "cleanup() {",
+        "    rc=$?",
+    ]
+    if use_proton:
+        lines += [
+            '    WS=""',
+            '    for c in /proton/files/bin/wineserver /proton/dist/bin/wineserver; do',
+            '        if [ -x "$c" ]; then WS="$c"; break; fi',
+            '    done',
+            '    if [ -n "$WS" ] && [ -d /prefix/pfx ]; then',
+            '        WINEPREFIX=/prefix/pfx "$WS" -w 2>/dev/null || true',
+            '    fi',
+        ]
+    lines += [
+        '    [ -n "$SOM_X11_PID" ] && kill "$SOM_X11_PID" 2>/dev/null || true',
+        '    [ -n "$SOM_WL_PID" ] && kill "$SOM_WL_PID" 2>/dev/null || true',
+        "    wait 2>/dev/null || true",
+        '    exit "$rc"',
+        "}",
+        "trap cleanup EXIT INT TERM",
+    ]
+    if use_sommelier:
+        lines += [
+            "/helpers/sommelier --parent --virtgpu-channel --enable-linux-dmabuf "
+            "--force-drm-device=/dev/dri/renderD128 --socket=wayland-0 &",
+            "SOM_WL_PID=$!",
+            "i=0",
+            'while [ ! -S "${XDG_RUNTIME_DIR:-/run}/wayland-0" ] && [ "$i" -lt 100 ]; do',
+            "    i=$((i + 1))",
+            "    sleep 0.05",
+            "done",
+            'if [ ! -S "${XDG_RUNTIME_DIR:-/run}/wayland-0" ]; then',
+            '    echo "sandbox-vm: sommelier Wayland socket did not appear" >&2',
+            "    exit 1",
+            "fi",
+            "export WAYLAND_DISPLAY=wayland-0",
+        ]
+    if use_xwayland:
+        lines += [
+            f"/helpers/sommelier -X --virtgpu-channel --enable-linux-dmabuf "
+            f"--force-drm-device=/dev/dri/renderD128 --x-display=0 --no-clipboard-manager "
+            f"--xwayland-path=/usr/bin/Xwayland{glamor_flag} -- /usr/bin/sleep infinity &",
+            "SOM_X11_PID=$!",
+            "i=0",
+            'while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 100 ]; do',
+            "    i=$((i + 1))",
+            "    sleep 0.05",
+            "done",
+            'if [ ! -S /tmp/.X11-unix/X0 ]; then',
+            '    echo "sandbox-vm: sommelier Xwayland :0 socket did not appear" >&2',
+            "    exit 1",
+            "fi",
+            "export DISPLAY=:0",
+        ]
+    lines += [
+        '"$@"',
+    ]
+    path.write_text("\n".join(lines) + "\n")
+    os.chmod(path, 0o755)
+
+
+def mount_fuse_overlay(lower, upper, work, merged):
+    fd_l = os.open(str(lower), os.O_RDONLY | os.O_DIRECTORY)
+    fd_u = os.open(str(upper), os.O_RDONLY | os.O_DIRECTORY)
+    fd_w = os.open(str(work), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.set_inheritable(fd_l, True)
+        os.set_inheritable(fd_u, True)
+        os.set_inheritable(fd_w, True)
+        fres = subprocess.run(
+            ["fuse-overlayfs",
+             "-o", f"lowerdir=/proc/self/fd/{fd_l},upperdir=/proc/self/fd/{fd_u},workdir=/proc/self/fd/{fd_w}",
+             str(merged)],
+            pass_fds=(fd_l, fd_u, fd_w),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    finally:
+        os.close(fd_l)
+        os.close(fd_u)
+        os.close(fd_w)
+    if fres.returncode != 0:
+        fail(f"fuse-overlayfs failed: {fres.stderr.decode(errors='replace').strip()}")
+
+
 def main():
     p = argparse.ArgumentParser(description="Confined KVM microVM PoC supervisor.")
     p.add_argument("--vcpus", type=int, default=2)
@@ -435,6 +547,16 @@ def main():
     p.add_argument("--home-dir", default="", help="Writable guest /home/sandbox host directory")
     p.add_argument("--wayland-socket", default="",
                    help="Single permitted host Wayland socket (gamescope or security-context)")
+    p.add_argument("--sommelier", default="",
+                   help="Path to sommelier binary (auto-detected when --wayland-socket is set)")
+    p.add_argument("--xwayland", action="store_true",
+                   help="Also launch guest Xwayland (:0) via sommelier -X (requires --wayland-socket)")
+    p.add_argument("--glamor", action="store_true",
+                   help="Enable --glamor for guest Xwayland (for testing Zink/glamor under Venus)")
+    p.add_argument("--proton-dir", default="",
+                   help="Host Proton directory (mounted via disposable fuse-overlayfs at /proton)")
+    p.add_argument("--prefix-dir", default="",
+                   help="Writable Proton/Wine compatdata directory mounted at /prefix")
     p.add_argument("--uid", type=int, default=1000)
     p.add_argument("--gid", type=int, default=1000)
     p.add_argument("--workdir", default="/")
@@ -454,6 +576,10 @@ def main():
         fail("no guest command specified (pass -- CMD [ARGS...])", 2)
     if args.gpu_shm_mib > 0 and args.skip_gpu_probe:
         fail("--skip-gpu-probe is not permitted when GPU is enabled", 2)
+    if args.xwayland and not args.wayland_socket:
+        fail("--xwayland requires --wayland-socket", 2)
+
+    sommelier_bin = find_sommelier(args.sommelier) if args.wayland_socket else None
 
     microvm_dir = Path(__file__).resolve().parent
     repo_root = microvm_dir.parent
@@ -481,7 +607,7 @@ def main():
     run_tmp = Path(tempfile.mkdtemp(prefix="sandbox-vm-run-"))
     os.chmod(run_tmp, 0o700)
 
-    fuse_merged = None
+    fuse_mounts = []
     rs_proc = None
     vmm_proc = None
     bridge = None
@@ -498,6 +624,9 @@ def main():
         vmm_xdg_dir.mkdir(mode=0o755)
         shutil.copy2(probe_bin, helpers_dir / "sandbox-vm-gpu-probe")
         os.chmod(helpers_dir / "sandbox-vm-gpu-probe", 0o755)
+        if sommelier_bin:
+            shutil.copy2(sommelier_bin, helpers_dir / "sommelier")
+            os.chmod(helpers_dir / "sommelier", 0o755)
 
         # If Wayland forwarding is enabled, create a placeholder file inside
         # vmm_xdg_dir so bwrap --ro-bind can mount the single socket over it
@@ -541,27 +670,8 @@ def main():
             # Record sticky marker BEFORE mounting fuse-overlayfs so even a
             # SIGKILL-interrupted launch triggers conversion before kernel overlayfs.
             (cap / ".overlay-fuse").write_text("")
-            fd_l = os.open(str(game_lower), os.O_RDONLY | os.O_DIRECTORY)
-            fd_u = os.open(str(ov_rw), os.O_RDONLY | os.O_DIRECTORY)
-            fd_w = os.open(str(ov_work), os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.set_inheritable(fd_l, True)
-                os.set_inheritable(fd_u, True)
-                os.set_inheritable(fd_w, True)
-                fres = subprocess.run(
-                    ["fuse-overlayfs",
-                     "-o", f"lowerdir=/proc/self/fd/{fd_l},upperdir=/proc/self/fd/{fd_u},workdir=/proc/self/fd/{fd_w}",
-                     str(ov_merged)],
-                    pass_fds=(fd_l, fd_u, fd_w),
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                )
-            finally:
-                os.close(fd_l)
-                os.close(fd_u)
-                os.close(fd_w)
-            if fres.returncode != 0:
-                fail(f"fuse-overlayfs failed: {fres.stderr.decode(errors='replace').strip()}")
-            fuse_merged = ov_merged
+            mount_fuse_overlay(game_lower, ov_rw, ov_work, ov_merged)
+            fuse_mounts.append(ov_merged)
             shares_rw.append(("game", str(ov_merged)))
             manifest.append("mount_rw=game:/game")
             if not args.home_dir:
@@ -569,6 +679,34 @@ def main():
                 cap_home.mkdir(parents=True, exist_ok=True)
                 shares_rw.append(("home", str(cap_home)))
                 manifest.append("mount_rw=home:/home/sandbox")
+
+        # Optional disposable Proton overlay (/proton) and prefix (/prefix).
+        extra_mount_targets = []
+        if args.proton_dir:
+            proton_lower = Path(args.proton_dir).resolve()
+            if not proton_lower.is_dir():
+                fail(f"Proton directory not found: {proton_lower}")
+            p_rw = run_tmp / "proton-rw"
+            p_work = run_tmp / "proton-work"
+            p_merged = run_tmp / "proton-merged"
+            for d in (p_rw, p_work, p_merged):
+                d.mkdir(parents=True, exist_ok=True)
+            mount_fuse_overlay(proton_lower, p_rw, p_work, p_merged)
+            fuse_mounts.append(p_merged)
+            shares_rw.append(("proton", str(p_merged)))
+            manifest.append("mount_rw=proton:/proton")
+            extra_mount_targets.append("/proton")
+
+            if args.prefix_dir:
+                pfx = Path(args.prefix_dir).resolve()
+            elif args.capture_dir:
+                pfx = Path(args.capture_dir).resolve() / "compat"
+            else:
+                pfx = run_tmp / "prefix"
+            pfx.mkdir(parents=True, exist_ok=True)
+            shares_rw.append(("prefix", str(pfx)))
+            manifest.append("mount_rw=prefix:/prefix")
+            extra_mount_targets.append("/prefix")
 
         if args.home_dir:
             hdir = Path(args.home_dir).resolve()
@@ -582,6 +720,7 @@ def main():
                 fail(f"invalid --share-ro '{spec}' (expected TAG:HOST_PATH:GUEST_PATH)", 2)
             shares_ro.append((parts[0], os.path.realpath(parts[1])))
             manifest.append(f"mount_ro={parts[0]}:{parts[2]}")
+            extra_mount_targets.append(parts[2])
 
         for spec in args.share_rw:
             parts = spec.split(":", 2)
@@ -589,6 +728,7 @@ def main():
                 fail(f"invalid --share-rw '{spec}' (expected TAG:HOST_PATH:GUEST_PATH)", 2)
             shares_rw.append((parts[0], os.path.realpath(parts[1])))
             manifest.append(f"mount_rw={parts[0]}:{parts[2]}")
+            extra_mount_targets.append(parts[2])
 
         if args.gpu_shm_mib > 0:
             manifest.append("gpu_probe=/helpers/sandbox-vm-gpu-probe")
@@ -601,19 +741,33 @@ def main():
             "XDG_RUNTIME_DIR=/run",
             "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.x86_64.json",
         ]
+        if args.proton_dir:
+            guest_env += [
+                "STEAM_COMPAT_DATA_PATH=/prefix",
+                "STEAM_COMPAT_CLIENT_INSTALL_PATH=/prefix",
+                "PROTON_USE_NTSYNC=1",
+            ]
         guest_env.extend(args.env)
         for kv in guest_env:
             if "\x00" in kv or "=" not in kv:
                 fail(f"invalid guest --env entry: {kv!r}", 2)
             manifest.append(f"env={kv}")
 
-        manifest.append(f"exec={cmd[0]}")
-        for a in cmd[1:]:
+        if sommelier_bin or args.proton_dir:
+            wrapper = helpers_dir / "guest-run.sh"
+            write_guest_wrapper(wrapper, bool(sommelier_bin), args.xwayland,
+                                args.glamor, bool(args.proton_dir))
+            exec_cmd = ["/helpers/guest-run.sh", *cmd]
+        else:
+            exec_cmd = cmd
+
+        manifest.append(f"exec={exec_cmd[0]}")
+        for a in exec_cmd[1:]:
             if "\x00" in a:
                 fail("NUL bytes in guest arguments are not supported", 2)
             manifest.append(f"arg={a}")
 
-        prepare_guest_root(stage_root, args.uid, args.gid, manifest)
+        prepare_guest_root(stage_root, args.uid, args.gid, manifest, extra_mount_targets)
 
         # Control vsock host Unix listener (0600).
         ctrl_sock = run_tmp / "ctrl.sock"
@@ -716,8 +870,8 @@ def main():
                 ctrl_srv.close()
             except OSError:
                 pass
-        if fuse_merged is not None:
-            subprocess.run(["fusermount3", "-u", str(fuse_merged)],
+        for mp in reversed(fuse_mounts):
+            subprocess.run(["fusermount3", "-u", str(mp)],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
         try:
