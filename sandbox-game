@@ -4991,14 +4991,20 @@ if [ "$VENUS" = 1 ]; then
     VENUS_ETC_ARGS=()
     [ -z "$VENUS_ETC_LIST" ] || mapfile -t VENUS_ETC_ARGS <<<"$VENUS_ETC_LIST"
     VENUS_ETC_ARGS=( --perms 0755 --tmpfs /etc "${VENUS_ETC_ARGS[@]}" --remount-ro /etc )
+    VENUS_SECCOMP_BPF="$VENUS_DIR/seccomp.bpf"
+    ( umask 077; "$SECCOMP" --venus > "$VENUS_SECCOMP_BPF" ) || {
+        rm -f -- "$VENUS_SECCOMP_BPF"
+        echo "could not build the render server's seccomp filter; not starting unconfined" >&2
+        exit 1; }
     # A minimal rootfs for the render server: only its libraries, driver
     # configs, GPU sysfs/device nodes, socket subfolder and shader cache. No
     # host /home, /tmp, /run, desktop sockets, or server.py/server.json exist
-    # in its mount namespace; Landlock enforces the same paths plus Unix
-    # connect restriction and signal/abstract-socket scoping from inside.
+    # in its mount namespace; bwrap loads the pre-compiled --venus seccomp BPF
+    # directly, and Landlock enforces the same paths plus Unix connect
+    # restriction and signal/abstract-socket scoping from inside.
     VENUS_SERVER_REAL="$(realpath -- "$VENUS_SERVER")"
     VENUS_SERVER_BWRAP=(
-        --unshare-all --unshare-user --disable-userns
+        --unshare-all --unshare-user --disable-userns --seccomp 9
         --die-with-parent --new-session
         --ro-bind /usr /usr
         --symlink usr/lib   /lib
@@ -5013,7 +5019,6 @@ if [ "$VENUS" = 1 ]; then
         --proc /proc
         --dev /dev
         --tmpfs /dev/shm
-        --ro-bind "$SECCOMP" /run/sandbox-seccomp
         --ro-bind "$LANDLOCK" /run/sandbox-landlock
         --bind "$VENUS_SOCK_DIR" /run/venus-sock
         --bind "$VENUS_CACHE" /run/venus-cache
@@ -5041,10 +5046,10 @@ if [ "$VENUS" = 1 ]; then
     VENUS_SERVER_BWRAP+=( --chdir / )
     python3 -I - "$VENUS_DIR/server.json" "$VENUS_HOST_SOCK" /run/venus-sock/venus.sock \
         /run/venus-cache "$CAP/venus-server.log" "$(command -v bwrap)" "$VENUS_SERVER_EXEC" \
-        "$VENUS_ACL" "${SANDBOX_SECCOMP_POLICY:-}" "${#VENUS_SERVER_BWRAP[@]}" \
+        "$VENUS_ACL" "$VENUS_SECCOMP_BPF" "${#VENUS_SERVER_BWRAP[@]}" \
         "${VENUS_SERVER_BWRAP[@]}" "${VENUS_RULES[@]}" 18>&- <<'PY'
 import json, os, sys
-path, sock, server_sock, server_cache, log, bwrap, server_exec, acl, policy, n = sys.argv[1:11]
+path, sock, server_sock, server_cache, log, bwrap, server_exec, acl, seccomp_bpf, n = sys.argv[1:11]
 n = int(n)
 bwrap_args = sys.argv[11:11 + n]
 rules = sys.argv[11 + n:]
@@ -5053,7 +5058,7 @@ with os.fdopen(fd, "w") as stream:
     json.dump({"socket": sock, "server_socket": server_sock,
                "server_cache": server_cache, "log": log, "bwrap": bwrap,
                "bwrap_args": bwrap_args, "server_exec": server_exec,
-               "acl": acl, "policy": policy, "rules": rules}, stream)
+               "acl": acl, "seccomp_bpf": seccomp_bpf, "rules": rules}, stream)
 PY
     cat > "$VENUS_DIR/server.py" 18>&- <<'PY'
 #!/usr/bin/python3
@@ -5210,15 +5215,22 @@ def start(config, parent):
     except OSError:
         os._exit(1)
     os.closerange(3, 0x7fffffff)    # bwrap's seccomp fd, the X authority, pipes
+    if config.get("seccomp_bpf"):
+        bpf = os.open(config["seccomp_bpf"], os.O_RDONLY | os.O_NOFOLLOW)
+        if bpf != 9:
+            os.dup2(bpf, 9)
+            os.close(bpf)
+        os.set_inheritable(9, True)
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TMPDIR": "/dev/shm",
-           "VK_LOADER_DRIVERS_DISABLE": "*lvp*",
+           "XDG_CACHE_HOME": config["server_cache"],
+           "VK_LOADER_DRIVERS_DISABLE": "*lvp*,*virtio*",
+           "VK_LOADER_LAYERS_DISABLE": "~implicit~",
+           "VK_LOADER_LAYERS_ALLOW": "VK_LAYER_MESA_device_select",
            "MESA_SHADER_CACHE_DIR": config["server_cache"],
+           "MESA_SHADER_CACHE_MAX_SIZE": "4G",
            "__GL_SHADER_DISK_CACHE_PATH": config["server_cache"]}
-    if config["policy"]:
-        env["SANDBOX_SECCOMP_POLICY"] = config["policy"]
-    # bwrap first: the seccomp filter would refuse it the namespaces.
     argv = [config["bwrap"], *config["bwrap_args"], "--",
-            "/run/sandbox-seccomp", "/run/sandbox-landlock",
+            "/run/sandbox-landlock",
             "--require", "fs,scope", "--unix-connect-where-writable",
             *config["rules"], "--", config["server_exec"],
             "--venus", "--no-virgl", "--socket-path", config["server_socket"]]

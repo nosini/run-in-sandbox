@@ -39,18 +39,35 @@ from pathlib import Path
 if sys.argv[1:] == ["--help"]:
     print("--overlay")
 elif "--socket-path" in sys.argv:
+    import ctypes
     with open(Path(__file__).with_name("server-bwrap.log"), "a") as log:
         log.write(json.dumps(sys.argv[1:]) + "\n")
     opts = sys.argv[1:sys.argv.index("--")]
     binds = {}
+    seccomp_fd = None
     i = 0
     while i < len(opts):
         if opts[i] in ("--bind", "--ro-bind", "--dev-bind",
                        "--bind-try", "--ro-bind-try", "--dev-bind-try") and i + 2 < len(opts):
             binds[opts[i + 2]] = opts[i + 1]
             i += 3
+        elif opts[i] == "--seccomp" and i + 1 < len(opts):
+            seccomp_fd = int(opts[i + 1])
+            i += 2
         else:
             i += 1
+    if seccomp_fd is not None:
+        prog_bytes = os.read(seccomp_fd, 65536)
+        os.close(seccomp_fd)
+        class SockFprog(ctypes.Structure):
+            _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p,
+                               ctypes.c_ulong, ctypes.c_ulong]
+        buf = ctypes.create_string_buffer(prog_bytes, len(prog_bytes))
+        prog = SockFprog(len(prog_bytes) // 8, ctypes.addressof(buf))
+        if libc.prctl(38, 1, None, 0, 0) < 0 or libc.prctl(22, 2, ctypes.addressof(prog), 0, 0) < 0:
+            sys.exit(126)
     def remap(arg):
         if arg in binds:
             return binds[arg]
@@ -8167,7 +8184,11 @@ time.sleep(600)
         self.assertEqual(seen["cwd"], "/")
         self.assertTrue(seen["noprivs"], "the server runs without no_new_privs")
         self.assertEqual(seen["seccomp"], "2", "the server runs without a seccomp filter")
-        self.assertEqual(seen["env"].get("VK_LOADER_DRIVERS_DISABLE"), "*lvp*")
+        self.assertEqual(seen["env"].get("VK_LOADER_DRIVERS_DISABLE"), "*lvp*,*virtio*")
+        self.assertEqual(seen["env"].get("VK_LOADER_LAYERS_DISABLE"), "~implicit~")
+        self.assertEqual(seen["env"].get("VK_LOADER_LAYERS_ALLOW"), "VK_LAYER_MESA_device_select")
+        self.assertEqual(seen["env"].get("XDG_CACHE_HOME"), "/run/venus-cache")
+        self.assertEqual(seen["env"].get("MESA_SHADER_CACHE_MAX_SIZE"), "4G")
         for leaked in ("HOME", "VK_DRIVER_FILES", "VTEST_SOCKET_NAME", "VN_DEBUG",
                        "DISPLAY", "WAYLAND_DISPLAY", "MANGOHUD", "REVIEW_SECRET",
                        "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"):
@@ -8185,8 +8206,8 @@ time.sleep(600)
 
         # A minimal bwrap rootfs of its own: never --dev-bind / / or $HOME,
         # filtered read-only /etc, only the socket subfolder (not server.py/
-        # server.json) and shader cache, plus Landlock fs,scope and
-        # --unix-connect-where-writable.
+        # server.json) and shader cache, pre-compiled --seccomp 9 BPF, plus
+        # Landlock fs,scope and --unix-connect-where-writable.
         server_bwraps = [json.loads(line) for line in
                          (self.base / "bin/server-bwrap.log").read_text().splitlines()]
         self.assertEqual(len(server_bwraps), 1)
@@ -8203,6 +8224,7 @@ time.sleep(600)
                      "--die-with-parent", "--new-session"):
             self.assertIn(flag, sb_options)
         sb_pairs = list(zip(sb_options, sb_options[1:]))
+        self.assertIn(("--seccomp", "9"), sb_pairs)
         self.assertIn(("--ro-bind", "/usr", "/usr"), sb_triples)
         self.assertIn(("--tmpfs", "/etc"), sb_pairs)
         self.assertIn(("--remount-ro", "/etc"), sb_pairs)
@@ -8213,8 +8235,8 @@ time.sleep(600)
         self.assertIn(("--bind", str(cache), "/run/venus-cache"), sb_triples)
         self.assertIn(("--chdir", "/"), sb_pairs)
         command = sb[sb.index("--") + 1:]
-        self.assertEqual(Path(command[0]).name, "sandbox-seccomp",
-                         "the server's bwrap does not start under seccomp")
+        self.assertEqual(command[0], "/run/sandbox-landlock",
+                         "the server's bwrap should load seccomp via --seccomp and exec sandbox-landlock directly")
         req_at = command.index("--require")
         self.assertEqual(command[req_at + 1], "fs,scope")
         ll_opts = command[command.index("/run/sandbox-landlock") + 1:command.index("--", 1)]
@@ -8281,7 +8303,7 @@ time.sleep(600)
         i = 0
         while i < len(sb_options):
             tok = sb_options[i]
-            if tok == "--proc":
+            if tok in ("--proc", "--seccomp"):
                 i += 2
             elif tok in ("--unshare-all", "--unshare-user", "--disable-userns",
                          "--die-with-parent", "--new-session"):
@@ -8695,6 +8717,51 @@ time.sleep(600)
                               capture_output=True, text=True, timeout=10)
         self.assertNotEqual(res2.returncode, 0)
         self.assertEqual(target.read_text(), "untouched")
+
+    def test_virtualized_gpu_render_server_seccomp_profile_and_log_mode(self):
+        # The render server runs under its narrower 64-bit --venus allowlist
+        # (blocking AF_INET and ptrace even under default denylist mode), and
+        # honors SANDBOX_SECCOMP=log when diagnosing blocked syscalls.
+        import errno
+        bindir = self.venus_stub()
+        server = bindir / "virgl_test_server"
+        server.write_text(r'''#!/usr/bin/python3
+import ctypes, errno, json, socket, sys, time
+path = sys.argv[sys.argv.index("--socket-path") + 1]
+res = {}
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.close()
+    res["af_inet"] = 0
+except OSError as e:
+    res["af_inet"] = e.errno
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.syscall(101, 0, 0, 0, 0) < 0:
+    res["ptrace"] = ctypes.get_errno()
+else:
+    res["ptrace"] = 0
+print("PROBE " + json.dumps(res), flush=True)
+sock = socket.socket(socket.AF_UNIX)
+sock.bind(path)
+sock.listen(8)
+time.sleep(60)
+''')
+        server.chmod(0o755)
+        self.env.pop("SANDBOX_SECCOMP", None)
+        self.env.pop("SANDBOX_SECCOMP_POLICY", None)
+        self.recorded_args("--virtual-gpu", "--headless")
+        log = self.home / "game-sandboxes/game/venus-server.log"
+        enforced = json.loads(next(l[6:] for l in log.read_text().splitlines()
+                                   if l.startswith("PROBE ")))
+        self.assertEqual(enforced["af_inet"], errno.EAFNOSUPPORT)
+        self.assertEqual(enforced["ptrace"], errno.ENOSYS)
+
+        self.env["SANDBOX_SECCOMP"] = "log"
+        self.addCleanup(self.env.pop, "SANDBOX_SECCOMP", None)
+        self.recorded_args("--virtual-gpu", "--headless")
+        logged = json.loads(next(l[6:] for l in log.read_text().splitlines()
+                                 if l.startswith("PROBE ")))
+        self.assertEqual(logged["af_inet"], 0)
 
     def test_virtualized_gpu_wrapper_reaps_children_before_signal_exit(self):
         # On SIGTERM, server.py must SIGKILL and waitpid() both children before

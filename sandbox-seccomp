@@ -67,6 +67,7 @@ ACT_ALLOW, ACT_LOG = 0x7FFF0000, 0x7FFC0000
 CMP_EQ, CMP_GE, CMP_MASKED_EQ = 4, 5, 7
 AF_UNIX, AF_INET, AF_INET6, AF_NETLINK = 1, 2, 10, 16
 SOCKET_FAMILIES = (AF_UNIX, AF_INET, AF_INET6, AF_NETLINK)
+VENUS_SOCKET_FAMILIES = (AF_UNIX, AF_NETLINK)
 SYS_SOCKET, SYS_SOCKETPAIR = 1, 8       # socketcall()'s first argument
 CLONE_NEWUSER = 0x10000000
 UFFD_USER_MODE_ONLY = 1
@@ -198,16 +199,17 @@ def load_lib():
     return lib
 
 
-def context(lib, default):
-    """A filter for the native architecture and its 32-bit one."""
+def context(lib, default, compat=True):
+    """A filter for the native architecture, and optionally its 32-bit one."""
     ctx = lib.seccomp_init(default)
     if not ctx:
         sys.exit("sandbox-seccomp: seccomp_init failed")
-    compat = COMPAT.get(lib.seccomp_arch_native())
-    if compat is not None:
-        rc = lib.seccomp_arch_add(ctx, compat)
-        if rc < 0 and rc != -errno.EEXIST:
-            sys.exit(f"sandbox-seccomp: cannot add 32-bit arch: {os.strerror(-rc)}")
+    if compat:
+        arch = COMPAT.get(lib.seccomp_arch_native())
+        if arch is not None:
+            rc = lib.seccomp_arch_add(ctx, arch)
+            if rc < 0 and rc != -errno.EEXIST:
+                sys.exit(f"sandbox-seccomp: cannot add 32-bit arch: {os.strerror(-rc)}")
     return ctx
 
 
@@ -225,8 +227,8 @@ def log_mode():
     return os.environ.get("SANDBOX_SECCOMP") == "log"
 
 
-def build(lib):
-    ctx = context(lib, ACT_ALLOW)
+def build(lib, compat=True, socket_families=SOCKET_FAMILIES):
+    ctx = context(lib, ACT_ALLOW, compat=compat)
 
     def rule(action, name, *cmps):
         add_rule(lib, ctx, action, name, *cmps)
@@ -252,24 +254,25 @@ def build(lib):
     # falls back to something slower when refused altogether.
     rule(act(EPERM), "userfaultfd",
          ArgCmp(0, CMP_MASKED_EQ, UFFD_USER_MODE_ONLY, 0))
-    if not families_filtered(lib):
+    if compat and not families_filtered(lib):
         return ctx
     # libseccomp takes one comparison per argument, so no ranges: every family
     # below the highest allowed one by itself, and then everything above it.
     # 64-bit values with high bits set, which the kernel would cut down to an
     # int, compare above it too.
     for name in ("socket", "socketpair"):
-        for family in range(max(SOCKET_FAMILIES)):
-            if family not in SOCKET_FAMILIES:
+        for family in range(max(socket_families)):
+            if family not in socket_families:
                 rule(act(EAFNOSUPPORT), name, ArgCmp(0, CMP_EQ, family, 0))
         rule(act(EAFNOSUPPORT), name,
-             ArgCmp(0, CMP_GE, max(SOCKET_FAMILIES) + 1, 0))
+             ArgCmp(0, CMP_GE, max(socket_families) + 1, 0))
     # Only i386 has socketcall. libseccomp already refuses these two calls
     # through it whenever socket() and socketpair() have rules; saying so here
     # keeps that from resting on a detail of the library. The same errno, or
     # libseccomp takes the two for conflicting rules.
-    for call in (SYS_SOCKET, SYS_SOCKETPAIR):
-        rule(act(EAFNOSUPPORT), "socketcall", ArgCmp(0, CMP_EQ, call, 0))
+    if compat:
+        for call in (SYS_SOCKET, SYS_SOCKETPAIR):
+            rule(act(EAFNOSUPPORT), "socketcall", ArgCmp(0, CMP_EQ, call, 0))
     return ctx
 
 
@@ -421,6 +424,20 @@ ALLOW = [
 # say "not one of these" with rules that overlap, and leaves undocumented
 # which of overlapping rules wins.
 PERSONALITIES = (0, 8, 0xFFFFFFFF, 2**64 - 1)    # PER_LINUX, PER_LINUX32, query twice
+VENUS_PERSONALITIES = (0, 0xFFFFFFFF, 2**64 - 1) # native 64-bit only
+
+# Narrower profile for the 64-bit Venus render server (--venus): drops Wine,
+# Cheat Engine, 32-bit compat, and SysV IPC syscalls, keeping kcmp for Mesa.
+VENUS_EXCLUDE = frozenset({
+    "modify_ldt", "set_thread_area", "get_thread_area", "set_tls",
+    "cacheflush", "breakpoint", "sigreturn",
+    "ptrace", "process_vm_readv", "process_vm_writev",
+    "userfaultfd", "socketcall",
+    "ipc", "shmget", "shmat", "shmdt", "shmctl",
+    "semget", "semop", "semtimedop", "semtimedop_time64", "semctl",
+    "msgget", "msgsnd", "msgrcv", "msgctl",
+})
+VENUS_ALLOW = [name for name in ALLOW if name not in VENUS_EXCLUDE]
 
 # sandbox-landlock makes these calls under the filter. If the installed
 # libseccomp is too old to know them they would get ENOSYS, and Landlock
@@ -438,20 +455,20 @@ def policy():
     return chosen
 
 
-def build_allowlist(lib):
+def build_allowlist(lib, compat=True, allow=ALLOW, personalities=PERSONALITIES):
     for name in REQUIRED:
         if lib.seccomp_syscall_resolve_name(name.encode()) == -1:
             sys.exit(f"sandbox-seccomp: this libseccomp does not know {name}, "
                      "which the allowlist must let through; update libseccomp "
                      "or leave SANDBOX_SECCOMP_POLICY unset")
-    ctx = context(lib, ACT_LOG if log_mode() else act_errno(ENOSYS))
+    ctx = context(lib, ACT_LOG if log_mode() else act_errno(ENOSYS), compat=compat)
     # A binary search over the syscall numbers rather than one comparison
     # after another: a few hundred rules, and Wine makes millions of calls.
     # Without it the filter is slower, not weaker: no reason to refuse.
     lib.seccomp_attr_set(ctx, SCMP_FLTATR_CTL_OPTIMIZE, 2)
-    for name in ALLOW:
+    for name in allow:
         add_rule(lib, ctx, ACT_ALLOW, name)
-    for value in PERSONALITIES:
+    for value in personalities:
         add_rule(lib, ctx, ACT_ALLOW, "personality", ArgCmp(0, CMP_EQ, value, 0))
     return ctx
 
@@ -517,13 +534,25 @@ def restore_signals():
 
 
 def main():
+    args = sys.argv[1:]
+    venus = False
+    if args[:1] == ["--venus"]:
+        venus = True
+        args = args[1:]
     lib = load_lib()
-    allowlist = policy() == "allowlist"
-    ctx = build(lib)
-    # Built before anything is said, so that --check shows a list this
-    # libseccomp cannot build as the failure it is.
-    program = chain(export(lib, ctx), export(lib, build_allowlist(lib))) if allowlist else None
-    if sys.argv[1:] == ["--status"]:    # for sandbox-game --check
+    if venus:
+        allowlist = True
+        ctx = build(lib, compat=False, socket_families=VENUS_SOCKET_FAMILIES)
+        program = chain(export(lib, ctx),
+                        export(lib, build_allowlist(lib, compat=False, allow=VENUS_ALLOW,
+                                                    personalities=VENUS_PERSONALITIES)))
+    else:
+        allowlist = policy() == "allowlist"
+        ctx = build(lib)
+        # Built before anything is said, so that --check shows a list this
+        # libseccomp cannot build as the failure it is.
+        program = chain(export(lib, ctx), export(lib, build_allowlist(lib))) if allowlist else None
+    if not venus and args == ["--status"]:    # for sandbox-game --check
         if families_filtered(lib):
             print("socket families filtered")
         else:
@@ -533,7 +562,7 @@ def main():
                    f"is built for kernel {tag[0]}.{tag[1]} and makes sockets")
             print(f"socket families not filtered: {path} {why} through socketcall")
         return
-    if len(sys.argv) > 1:
+    if args:
         if allowlist:
             load_program(program)
         else:
@@ -542,9 +571,9 @@ def main():
                 sys.exit(f"sandbox-seccomp: cannot install the filter: {os.strerror(-rc)}")
         try:
             restore_signals()
-            os.execvp(sys.argv[1], sys.argv[1:])
+            os.execvp(args[0], args)
         except OSError as e:
-            sys.exit(f"sandbox-seccomp: {sys.argv[1]}: {e.strerror}")
+            sys.exit(f"sandbox-seccomp: {args[0]}: {e.strerror}")
     if sys.stdout.isatty():
         sys.exit("sandbox-seccomp: refusing to write a binary filter to a terminal")
     sys.stdout.flush()
