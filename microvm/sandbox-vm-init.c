@@ -36,6 +36,7 @@ static inline long sc6(long n, long a1, long a2, long a3, long a4, long a5, long
 #define SYS_ioctl       16
 #define SYS_pipe        22
 #define SYS_dup2        33
+#define SYS_nanosleep   35
 #define SYS_socket      41
 #define SYS_connect     42
 #define SYS_fork        57
@@ -64,6 +65,7 @@ static inline long sc6(long n, long a1, long a2, long a3, long a4, long a5, long
 #define MNT_DETACH 2
 
 #define AF_INET   2
+#define AF_INET6 10
 #define AF_VSOCK  40
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
@@ -72,10 +74,16 @@ static inline long sc6(long n, long a1, long a2, long a3, long a4, long a5, long
 #define RLIMIT_CORE   4
 #define RLIMIT_NOFILE 7
 
+#define SIOCADDRT      0x890b
+#define SIOCGIFFLAGS   0x8913
 #define SIOCSIFFLAGS   0x8914
 #define SIOCSIFADDR    0x8916
 #define SIOCSIFNETMASK 0x891c
+#define SIOCGIFINDEX   0x8933
 #define IFF_UP         0x1
+#define IFF_RUNNING    0x40
+#define RTF_UP         0x1
+#define RTF_GATEWAY    0x2
 
 #define LINUX_REBOOT_MAGIC1 0xfee1deadL
 #define LINUX_REBOOT_MAGIC2 672274793L
@@ -107,8 +115,52 @@ struct ifreq_min {
     union {
         struct sockaddr_in_min addr;
         short flags;
+        int ifindex;
         uint8_t pad[24];
     } ifr_ifru;
+};
+
+struct timespec_min {
+    long tv_sec;
+    long tv_nsec;
+};
+
+struct rtentry_min {
+    unsigned long rt_pad1;
+    struct sockaddr_in_min rt_dst;
+    struct sockaddr_in_min rt_gateway;
+    struct sockaddr_in_min rt_genmask;
+    unsigned short rt_flags;
+    short rt_pad2;
+    unsigned long rt_pad3;
+    unsigned char rt_tos;
+    unsigned char rt_class;
+    short rt_pad4[3];
+    short rt_metric;
+    char *rt_dev;
+    unsigned long rt_mtu;
+    unsigned long rt_window;
+    unsigned short rt_irtt;
+    unsigned short rt_pad5[3];
+};
+
+struct in6_ifreq_min {
+    uint8_t ifr6_addr[16];
+    uint32_t ifr6_prefixlen;
+    int ifr6_ifindex;
+};
+
+struct in6_rtmsg_min {
+    uint8_t rtmsg_dst[16];
+    uint8_t rtmsg_src[16];
+    uint8_t rtmsg_gateway[16];
+    uint32_t rtmsg_type;
+    uint16_t rtmsg_dst_len;
+    uint16_t rtmsg_src_len;
+    uint32_t rtmsg_metric;
+    unsigned long rtmsg_info;
+    uint32_t rtmsg_flags;
+    int rtmsg_ifindex;
 };
 
 static size_t slen(const char *s) {
@@ -247,6 +299,132 @@ static void load_modules(void) {
                           || (slen(line) >= 14 && streq(line + slen(line) - 14, "virtio_mmio.ko"))
                            ? mmio_params : "";
         load_mod(line, params);
+    }
+}
+
+static int parse_ipv4(const char *s, uint32_t *out) {
+    uint32_t parts[4] = { 0, 0, 0, 0 };
+    for (int i = 0; i < 4; i++) {
+        if (*s < '0' || *s > '9') return 0;
+        uint32_t v = 0;
+        while (*s >= '0' && *s <= '9') {
+            v = v * 10U + (uint32_t)(*s - '0');
+            if (v > 255) return 0;
+            s++;
+        }
+        parts[i] = v;
+        if (i < 3) {
+            if (*s != '.') return 0;
+            s++;
+        }
+    }
+    if (*s != '\0') return 0;
+    *out = parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24);
+    return 1;
+}
+
+static int parse_hex16(const char *s, uint8_t out[16]) {
+    for (int i = 0; i < 16; i++) {
+        uint8_t v = 0;
+        for (int j = 0; j < 2; j++) {
+            char c = s[i * 2 + j];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= (uint8_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= (uint8_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= (uint8_t)(c - 'A' + 10);
+            else return 0;
+        }
+        out[i] = v;
+    }
+    return 1;
+}
+
+static void setup_eth0(const char *ip4_s, const char *mask4_s, const char *gw4_s,
+                       const char *ip6_s, const char *gw6_s) {
+    uint32_t ip4 = 0, mask4 = 0, gw4 = 0;
+    if (!parse_ipv4(ip4_s, &ip4) || !parse_ipv4(mask4_s, &mask4)) return;
+    int has_gw4 = gw4_s && *gw4_s && parse_ipv4(gw4_s, &gw4);
+
+    long s = sc6(SYS_socket, AF_INET, SOCK_DGRAM, 0, 0, 0, 0);
+    if (s < 0) return;
+
+    struct ifreq_min ifr;
+    int ready = 0;
+    for (int tries = 0; tries < 50; tries++) {
+        mzero(&ifr, sizeof(ifr));
+        mcpy(ifr.ifr_name, "eth0", 5);
+        if (sc6(SYS_ioctl, s, SIOCGIFFLAGS, (long)&ifr, 0, 0, 0) == 0) {
+            ready = 1;
+            break;
+        }
+        struct timespec_min ts = { 0, 20000000L };
+        sc6(SYS_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
+    }
+    if (!ready) {
+        pstr("sandbox-vm-init: eth0 not found\n");
+        sc6(SYS_close, s, 0, 0, 0, 0, 0);
+        return;
+    }
+
+    mzero(&ifr, sizeof(ifr));
+    mcpy(ifr.ifr_name, "eth0", 5);
+    ifr.ifr_ifru.addr.sin_family = AF_INET;
+    ifr.ifr_ifru.addr.sin_addr = ip4;
+    sc6(SYS_ioctl, s, SIOCSIFADDR, (long)&ifr, 0, 0, 0);
+
+    mzero(&ifr, sizeof(ifr));
+    mcpy(ifr.ifr_name, "eth0", 5);
+    ifr.ifr_ifru.addr.sin_family = AF_INET;
+    ifr.ifr_ifru.addr.sin_addr = mask4;
+    sc6(SYS_ioctl, s, SIOCSIFNETMASK, (long)&ifr, 0, 0, 0);
+
+    mzero(&ifr, sizeof(ifr));
+    mcpy(ifr.ifr_name, "eth0", 5);
+    ifr.ifr_ifru.flags = IFF_UP | IFF_RUNNING;
+    sc6(SYS_ioctl, s, SIOCSIFFLAGS, (long)&ifr, 0, 0, 0);
+
+    if (has_gw4) {
+        struct rtentry_min rt;
+        mzero(&rt, sizeof(rt));
+        rt.rt_dst.sin_family = AF_INET;
+        rt.rt_genmask.sin_family = AF_INET;
+        rt.rt_gateway.sin_family = AF_INET;
+        rt.rt_gateway.sin_addr = gw4;
+        rt.rt_flags = RTF_UP | RTF_GATEWAY;
+        rt.rt_dev = "eth0";
+        sc6(SYS_ioctl, s, SIOCADDRT, (long)&rt, 0, 0, 0);
+    }
+
+    int ifindex = 0;
+    mzero(&ifr, sizeof(ifr));
+    mcpy(ifr.ifr_name, "eth0", 5);
+    if (sc6(SYS_ioctl, s, SIOCGIFINDEX, (long)&ifr, 0, 0, 0) == 0) {
+        ifindex = ifr.ifr_ifru.ifindex;
+    }
+    sc6(SYS_close, s, 0, 0, 0, 0, 0);
+
+    if (ifindex > 0 && ip6_s && slen(ip6_s) >= 34 && ip6_s[32] == '/') {
+        long s6 = sc6(SYS_socket, AF_INET6, SOCK_DGRAM, 0, 0, 0, 0);
+        if (s6 >= 0) {
+            struct in6_ifreq_min ifr6;
+            mzero(&ifr6, sizeof(ifr6));
+            if (parse_hex16(ip6_s, ifr6.ifr6_addr)) {
+                ifr6.ifr6_prefixlen = parse_u32(ip6_s + 33);
+                ifr6.ifr6_ifindex = ifindex;
+                sc6(SYS_ioctl, s6, SIOCSIFADDR, (long)&ifr6, 0, 0, 0);
+            }
+            if (gw6_s && slen(gw6_s) == 32) {
+                struct in6_rtmsg_min rt6;
+                mzero(&rt6, sizeof(rt6));
+                if (parse_hex16(gw6_s, rt6.rtmsg_gateway)) {
+                    rt6.rtmsg_metric = 1;
+                    rt6.rtmsg_flags = RTF_UP | RTF_GATEWAY;
+                    rt6.rtmsg_ifindex = ifindex;
+                    sc6(SYS_ioctl, s6, SIOCADDRT, (long)&rt6, 0, 0, 0);
+                }
+            }
+            sc6(SYS_close, s6, 0, 0, 0, 0, 0);
+        }
     }
 }
 
@@ -422,6 +600,11 @@ void _start(void) {
     const char *gpu_probe = NULL;
     const char *workdir = "/";
     const char *exec_path = NULL;
+    const char *net_ip4 = NULL;
+    const char *net_mask4 = NULL;
+    const char *net_gw4 = NULL;
+    const char *net_ip6 = NULL;
+    const char *net_gw6 = NULL;
     char *g_argv[MAX_ARGS];
     size_t n_args = 0;
     char *g_envp[MAX_ENVS];
@@ -479,6 +662,16 @@ void _start(void) {
             ctrl_port = parse_u32(line + 10);
         } else if (starts_with(line, "gpu_probe=")) {
             gpu_probe = line + 10;
+        } else if (starts_with(line, "net_ip4=")) {
+            net_ip4 = line + 8;
+        } else if (starts_with(line, "net_mask4=")) {
+            net_mask4 = line + 10;
+        } else if (starts_with(line, "net_gw4=")) {
+            net_gw4 = line + 8;
+        } else if (starts_with(line, "net_ip6=")) {
+            net_ip6 = line + 8;
+        } else if (starts_with(line, "net_gw6=")) {
+            net_gw6 = line + 8;
         } else if (starts_with(line, "workdir=")) {
             workdir = line + 8;
         } else if (starts_with(line, "exec=")) {
@@ -523,6 +716,9 @@ void _start(void) {
     sc6(SYS_chmod, (long)"/dev/shm", 01777, 0, 0, 0, 0);
 
     setup_loopback();
+    if (net_ip4 && net_mask4) {
+        setup_eth0(net_ip4, net_mask4, net_gw4, net_ip6, net_gw6);
+    }
 
     long ctrl_fd = -1;
     if (ctrl_port > 0) {

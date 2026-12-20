@@ -92,9 +92,10 @@ done
 # A process inside a game could name any capture dir on its command line, so
 # that alone says nothing.
 #
-# Sets SB_PIDS / SB_NAMES / SB_PROTON / SB_OUTERS in parallel, one entry per
-# sandbox.
+# Sets SB_PIDS / SB_NAMES / SB_PROTON / SB_OUTERS / SB_BACKEND /
+# SB_ATTACH_SOCK / SB_HAS_TOOLS in parallel, one entry per sandbox.
 SB_PIDS=(); SB_NAMES=(); SB_PROTON=(); SB_OUTERS=()
+SB_BACKEND=(); SB_ATTACH_SOCK=(); SB_HAS_TOOLS=()
 scan() {
     local p args name child ours
     for p in /proc/[0-9]*; do
@@ -127,16 +128,30 @@ scan() {
         [ -n "$child" ] && ! [[ "/proc/$child/ns/user" -ef /proc/self/ns/user ]] || continue
         SB_PIDS+=( "$child" ); SB_NAMES+=( "$name" )
         [[ " ${args[*]} " == *" STEAM_COMPAT_DATA_PATH "* ]] && SB_PROTON+=( 1 ) || SB_PROTON+=( 0 )
-        SB_OUTERS+=( "$p" )
+        SB_OUTERS+=( "$p" ); SB_BACKEND+=( bwrap ); SB_ATTACH_SOCK+=( "" ); SB_HAS_TOOLS+=( 0 )
     done
+    local sp vp vname vproton vtools vsock
+    while IFS=$'\t' read -r sp vp vname vproton vtools vsock; do
+        [ -n "$vp" ] || continue
+        SB_PIDS+=( "$vp" ); SB_NAMES+=( "$vname" ); SB_PROTON+=( "$vproton" )
+        SB_OUTERS+=( "$sp" ); SB_BACKEND+=( microvm )
+        SB_ATTACH_SOCK+=( "$vsock" ); SB_HAS_TOOLS+=( "$vtools" )
+    done < <(running_microvms "")
 }
 
 # Whether the sandbox found by scan() is still the one at those PIDs: its outer
 # bwrap is still ours, still binds that capture, and still has this child; the
 # child is still bwrap, in a user namespace that is neither the outer's nor
 # ours. A PID can be reused, or its process replaced, while a menu waits.
-verify_target() {                     # $1 = outer PID, $2 = child PID, $3 = NAME
-    local outer="$1" child="$2" name="$3" args=() kargs=() kids=()
+verify_target() {                     # $1 = outer PID, $2 = child PID, $3 = NAME, $4 = BACKEND, $5 = SOCK
+    local outer="$1" child="$2" name="$3" backend="${4:-bwrap}" sock="${5:-}" args=() kargs=() kids=()
+    if [ "$backend" = microvm ]; then
+        local sp vp vn _vp _vt vs
+        while IFS=$'\t' read -r sp vp vn _vp _vt vs; do
+            [ "$vn" = "$name" ] && [ "$vp" = "$child" ] && [ "$vs" = "$sock" ] && return 0
+        done < <(running_microvms "$name")
+        return 1
+    fi
     [[ "$outer" =~ ^[0-9]+$ && "$child" =~ ^[0-9]+$ ]] || return 1
     if [[ "/proc/$outer/ns/user" -ef /proc/self/ns/user ]]; then
         [ "$(stat -c %u -- "/proc/$outer" 2>/dev/null)" = "$(id -u)" ] || return 1
@@ -170,17 +185,20 @@ fi
 [ "${#SB_PIDS[@]}" -gt 0 ] || { echo "$SELF: no sandbox is running" >&2; exit 1; }
 
 TARGET=""; TNAME=""; TPROTON=0; TOUTER=""
+TBACKEND=bwrap; TATTACH_SOCK=""; THAS_TOOLS=0
 if [ -n "$NAME" ]; then
     for i in "${!SB_PIDS[@]}"; do
         [ "${SB_NAMES[$i]}" = "$NAME" ] || continue
         TARGET="${SB_PIDS[$i]}"; TNAME="${SB_NAMES[$i]}"; TPROTON="${SB_PROTON[$i]}"
-        TOUTER="${SB_OUTERS[$i]}"; break
+        TOUTER="${SB_OUTERS[$i]}"; TBACKEND="${SB_BACKEND[$i]}"
+        TATTACH_SOCK="${SB_ATTACH_SOCK[$i]}"; THAS_TOOLS="${SB_HAS_TOOLS[$i]}"; break
     done
     [ -n "$TARGET" ] || { echo "$SELF: no running sandbox named '$NAME'" >&2
                           echo "try: $SELF --list" >&2; exit 1; }
 elif [ "${#SB_PIDS[@]}" = 1 ]; then
     TARGET="${SB_PIDS[0]}"; TNAME="${SB_NAMES[0]}"; TPROTON="${SB_PROTON[0]}"
-    TOUTER="${SB_OUTERS[0]}"
+    TOUTER="${SB_OUTERS[0]}"; TBACKEND="${SB_BACKEND[0]}"
+    TATTACH_SOCK="${SB_ATTACH_SOCK[0]}"; THAS_TOOLS="${SB_HAS_TOOLS[0]}"
 elif [ -t 0 ] && [ -t 2 ]; then
     # Guessing between two running games would attach the debugger to the
     # wrong one. At a terminal, ask.
@@ -196,7 +214,8 @@ elif [ -t 0 ] && [ -t 2 ]; then
     done
     [ -n "$PICK" ] || exit 1                   # Ctrl-D
     TARGET="${SB_PIDS[$PICK]}"; TNAME="${SB_NAMES[$PICK]}"; TPROTON="${SB_PROTON[$PICK]}"
-    TOUTER="${SB_OUTERS[$PICK]}"
+    TOUTER="${SB_OUTERS[$PICK]}"; TBACKEND="${SB_BACKEND[$PICK]}"
+    TATTACH_SOCK="${SB_ATTACH_SOCK[$PICK]}"; THAS_TOOLS="${SB_HAS_TOOLS[$PICK]}"
 else
     # And anywhere else, say which are open and stop.
     echo "$SELF: several sandboxes are running -- pick one with --name:" >&2
@@ -205,7 +224,7 @@ else
 fi
 # The menu may have waited: make sure these are still that sandbox's PIDs
 # before using its name or reading anything through them.
-verify_target "$TOUTER" "$TARGET" "$TNAME" || {
+verify_target "$TOUTER" "$TARGET" "$TNAME" "$TBACKEND" "$TATTACH_SOCK" || {
     echo "$SELF: '$TNAME' is no longer running" >&2; exit 1; }
 
 [ "$MODE" != wine ] || [ "$TPROTON" = 1 ] || {
@@ -254,9 +273,17 @@ done
 # Mounts are fixed at launch, so a game started before the tools folder
 # existed -- or by an older sandbox-game -- has none. Say that, rather than
 # leave Wine to report a missing file with a path that exists on the host.
-[ "$WANT_TOOLS" = 0 ] || [ -d "/proc/$TARGET/root/tools" ] || {
-    echo "$SELF: '$TNAME' has no /tools -- it was started before $TOOLS existed;" >&2
-    echo "restart the game to mount it" >&2; exit 1; }
+if [ "$WANT_TOOLS" = 1 ]; then
+    if [ "$TBACKEND" = microvm ]; then
+        [ "$THAS_TOOLS" = 1 ] || {
+            echo "$SELF: '$TNAME' has no /tools -- it was started before $TOOLS existed;" >&2
+            echo "restart the game to mount it" >&2; exit 1; }
+    else
+        [ -d "/proc/$TARGET/root/tools" ] || {
+            echo "$SELF: '$TNAME' has no /tools -- it was started before $TOOLS existed;" >&2
+            echo "restart the game to mount it" >&2; exit 1; }
+    fi
+fi
 
 # ---- what to run once inside ----------------------------------------------
 # The sandbox's sandbox-landlock starts it (see --attach there): in the
@@ -645,10 +672,239 @@ EOF
 #
 # Under the systemd backend that namespace denies setgroups, and nsenter
 # cannot drop our groups there: sandbox-uid goes in the way it came.
+read -r -d '' VM_CLIENT <<'EOF' || true
+import errno, fcntl, json, os, selectors, signal, socket, struct, sys, termios, threading, time, tty
+
+FRAME_HDR = struct.Struct("!BI")
+MAX_FRAME = 256 * 1024
+MSG_REQ, MSG_STDIN, MSG_WINCH, MSG_SIGNAL = 0x01, 0x02, 0x03, 0x04
+MSG_STDOUT, MSG_STDERR, MSG_EXIT, MSG_ERROR = 0x11, 0x12, 0x13, 0x14
+
+path, argv = sys.argv[1], sys.argv[2:]
+for fd in (0, 1, 2):
+    try:
+        os.fstat(fd)
+    except OSError:
+        os.open(os.devnull, os.O_RDWR)
+
+
+def send_frame(sock, mtype, payload=b""):
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    sock.sendall(FRAME_HDR.pack(mtype, len(payload)) + payload)
+
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        try:
+            chunk = sock.recv(n - len(buf))
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf += chunk
+    return bytes(buf)
+
+
+def recv_frame(sock):
+    hdr = recv_exact(sock, FRAME_HDR.size)
+    if hdr is None:
+        return None, None
+    mtype, length = FRAME_HDR.unpack(hdr)
+    if length > MAX_FRAME:
+        sys.exit(f"sandbox-attach: oversized frame from guest ({length})")
+    if length == 0:
+        return mtype, b""
+    payload = recv_exact(sock, length)
+    if payload is None:
+        return None, None
+    return mtype, payload
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        try:
+            n = os.write(fd, view)
+        except InterruptedError:
+            continue
+        except OSError:
+            return False
+        if n <= 0:
+            return False
+        view = view[n:]
+    return True
+
+
+conn = None
+last_err = None
+deadline = time.monotonic() + 2.5
+while time.monotonic() < deadline:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(path)
+        conn = s
+        break
+    except OSError as e:
+        s.close()
+        last_err = e
+        if e.errno not in (errno.ENOENT, errno.ECONNREFUSED):
+            break
+        time.sleep(0.05)
+if conn is None:
+    msg = last_err.strerror if last_err else "unreachable"
+    sys.exit(f"sandbox-attach: cannot reach microVM attach socket: {msg}")
+
+terminal = os.isatty(0) and os.isatty(1)
+req = {"argv": argv, "env": {"TERM": os.environ.get("TERM") or "dumb"}, "terminal": terminal}
+if terminal:
+    req["size"] = list(struct.unpack("4H", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))[:2])
+
+send_lock = threading.Lock()
+
+
+def send_safe(mtype, payload=b""):
+    with send_lock:
+        send_frame(conn, mtype, payload)
+
+
+try:
+    send_safe(MSG_REQ, json.dumps(req).encode("utf-8"))
+except OSError as e:
+    sys.exit(f"sandbox-attach: failed sending attach request: {e.strerror}")
+
+stop_ev = threading.Event()
+saved_tty = None
+
+if terminal:
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def on_winch(*_):
+        try:
+            os.write(wake_w, b"x")
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGWINCH, on_winch)
+    saved_tty = termios.tcgetattr(0)
+    tty.setraw(0, termios.TCSADRAIN)
+
+    def pump_tty_in():
+        sel = selectors.DefaultSelector()
+        sel.register(0, selectors.EVENT_READ, "in")
+        sel.register(wake_r, selectors.EVENT_READ, "size")
+        try:
+            while not stop_ev.is_set():
+                for key, _ in sel.select(timeout=0.2):
+                    if key.data == "in":
+                        try:
+                            data = os.read(0, 65536)
+                        except OSError:
+                            return
+                        if not data:
+                            try:
+                                send_safe(MSG_STDIN, b"")
+                            except OSError:
+                                pass
+                            return
+                        try:
+                            send_safe(MSG_STDIN, data)
+                        except OSError:
+                            return
+                    else:
+                        try:
+                            os.read(wake_r, 64)
+                            rows, cols = struct.unpack(
+                                "4H", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8)
+                            )[:2]
+                            send_safe(MSG_WINCH, json.dumps({"rows": rows, "cols": cols}).encode("utf-8"))
+                        except OSError:
+                            pass
+        finally:
+            sel.close()
+            for fd in (wake_r, wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    threading.Thread(target=pump_tty_in, daemon=True).start()
+else:
+    def forward_sig(sig, _frame):
+        try:
+            send_safe(MSG_SIGNAL, json.dumps({"signal": sig}).encode("utf-8"))
+        except OSError:
+            pass
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(sig, forward_sig)
+
+    def pump_pipe_in():
+        if os.isatty(0):
+            try:
+                send_safe(MSG_STDIN, b"")
+            except OSError:
+                pass
+            return
+        try:
+            while not stop_ev.is_set():
+                try:
+                    data = os.read(0, 65536)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                send_safe(MSG_STDIN, data)
+            send_safe(MSG_STDIN, b"")
+        except OSError:
+            pass
+
+    threading.Thread(target=pump_pipe_in, daemon=True).start()
+
+exit_code = 1
+try:
+    while True:
+        mtype, payload = recv_frame(conn)
+        if mtype is None:
+            sys.exit("sandbox-attach: the sandbox ended")
+        if mtype == MSG_STDOUT:
+            write_all(1, payload)
+        elif mtype == MSG_STDERR:
+            write_all(2, payload)
+        elif mtype == MSG_ERROR:
+            sys.exit(f"sandbox-attach: {payload.decode('utf-8', errors='replace')}")
+        elif mtype == MSG_EXIT:
+            code = json.loads(payload.decode("utf-8"))["status"]
+            exit_code = code if code >= 0 else 128 - code
+            break
+finally:
+    stop_ev.set()
+    if saved_tty is not None:
+        try:
+            termios.tcsetattr(0, termios.TCSADRAIN, saved_tty)
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except OSError:
+        pass
+sys.exit(exit_code)
+EOF
+
 # The sandbox may have gone or changed since it was picked, and the steps
 # between may have waited: check again, then use the outer PID seen then.
-verify_target "$TOUTER" "$TARGET" "$TNAME" || {
+verify_target "$TOUTER" "$TARGET" "$TNAME" "$TBACKEND" "$TATTACH_SOCK" || {
     echo "$SELF: '$TNAME' is no longer running" >&2; exit 1; }
+if [ "$TBACKEND" = microvm ]; then
+    [ -n "$TATTACH_SOCK" ] || {
+        echo "$SELF: '$TNAME' has no attach socket" >&2; exit 1; }
+    exec python3 -I -c "$VM_CLIENT" "$TATTACH_SOCK" /bin/bash -c "$INNER" "$SELF" "$MODE" ${ARGS[@]+"${ARGS[@]}"}
+fi
 ENTER=()
 OUTER="$TOUTER"
 if [[ "$OUTER" =~ ^[0-9]+$ ]] && ! [[ "/proc/$OUTER/ns/user" -ef /proc/self/ns/user ]]; then

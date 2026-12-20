@@ -1637,6 +1637,26 @@ wait
         self.library.update_settings(entry["name"], {"host_x11": "0", "virtual_gpu": "0"})
         self.assertNotIn("--virtual-gpu", self.pref_flags(entry, 1))
 
+    def test_isolation_microvm_overrides_legacy_default_virtual_gpu(self):
+        entry = self.library.create("game")
+        self.library.update_settings(entry["name"], {"virtual_gpu": "1"}, defaults=True)
+        self.library.save_preferences(entry["name"], {
+            "scope": "game", "isolation": "microvm", "vm_memory": "12G", "vm_cpus": "6",
+        })
+        saved = core.read_settings(self.library.config / "games" / entry["name"])
+        self.assertEqual(saved["isolation"], "microvm")
+        self.assertEqual(saved["vm_memory"], "12G")
+        self.assertEqual(saved["vm_cpus"], "6")
+        self.assertNotIn("virtual_gpu", saved)
+        merged = self.library.settings(entry["name"])
+        self.assertEqual(merged["isolation"], "microvm")
+        self.assertNotIn("virtual_gpu", merged)
+        flags = self.pref_flags(entry, 1)
+        self.assertIn("--microvm", flags)
+        self.assertIn("--vm-memory=12G", flags)
+        self.assertIn("--vm-cpus=6", flags)
+        self.assertNotIn("--virtual-gpu", flags)
+
     def test_split_display_in_the_defaults_leaves_a_game_with_its_own_display(self):
         entry = self.library.create("game")
         self.library.update_settings(entry["name"], {"wayland": "1", "wayland_x11": "1", "gamescope": "1",

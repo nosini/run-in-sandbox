@@ -75,6 +75,24 @@ under the project's seccomp filter and Landlock domains, and writes each
 run's result and the extensions Venus lacks to `summary.txt`. `virtual-gpu/dri3_open_probe.py` checks whether an X server
 hands out a render node through DRI3.
 
+The optional KVM microVM backend lives under `microvm/`:
+
+- `make -C microvm all` builds the freestanding static guest PID 1
+  (`sandbox-vm-init`), the guest Venus readiness probe (`sandbox-vm-gpu-probe`),
+  and the `libkrun` VMM runner (`sandbox-vm`, requires `libkrun-devel`).
+- `./microvm/build-sommelier.sh` builds a pinned ChromiumOS `sommelier` binary
+  into `~/.local/lib/sandbox-game/sommelier` with strict `xdg-shell` initial
+  configure and fullscreen fallback handling.
+- `python3 -m unittest tests.test_microvm -v` runs container-safe unit tests for
+  cached initramfs builds, the `ControlSeqpacketBridge`, `sandbox-vm-guest-agent`
+  framed attach sessions, host launch records, and scoped `isolation=`
+  preferences.
+- `./microvm/test-vm-poc.sh` runs live KVM integration checks on a host or VM
+  with `/dev/kvm` and `libkrun1`: host-kernel boot, Venus GPU readiness
+  handshake, VirGL/DRM native-context refusal, offline TSI isolation, host-side
+  read-only `virtiofs` enforcement, Landlock `--unix-connect-only` negative
+  socket tests, and bidirectional `bwrap` ↔ `microvm` capture conversion.
+
 ## Probes for the systemd backend
 
 [`systemd-backend/probes/`](../systemd-backend/probes/) holds standalone

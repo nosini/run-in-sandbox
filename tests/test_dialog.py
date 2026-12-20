@@ -314,16 +314,17 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertEqual(state.inherited("display"), "wayland")
         self.assertEqual(state.inherited("proton"), "GE-Test")
         saved = state.result()
-        self.assertEqual(saved["inherit"], "display,proton,discord")
-        self.assertTrue({"wayland", "wayland_x11", "gamescope", "host_x11", "proton", "discord"}.isdisjoint(saved))
+        self.assertEqual(saved["inherit"], "display,isolation,proton,discord")
+        self.assertTrue({"wayland", "wayland_x11", "gamescope", "host_x11", "isolation", "proton", "discord"}.isdisjoint(saved))
         # An explicit choice is saved, even one equal to the defaults.
         state.choose("proton", "GE-Test")
         self.assertEqual(state.result()["proton"], "GE-Test")
-        self.assertEqual(state.result()["inherit"], "display,discord")
+        self.assertEqual(state.result()["inherit"], "display,isolation,discord")
         state.choose("display", "x11")
         # Shown now, the resolution is Default too, and still sent for fullscreen.
-        self.assertEqual(state.result()["inherit"], "resolution,discord")
+        self.assertEqual(state.result()["inherit"], "isolation,resolution,discord")
         self.assertEqual(state.result()["gamescope_resolution"], "1280x720")
+        state.choose("isolation", "bwrap")
         state.choose("resolution", "1920x1080")
         state.choose("discord", "off")
         self.assertNotIn("inherit", state.result())
@@ -343,7 +344,7 @@ class PreferencePolicyTests(unittest.TestCase):
         state.set_scope("all")
         self.assertEqual(state.choice("casefold"), "0")
         self.assertIsNone(state.choice("display"))
-        self.assertEqual(state.result()["inherit"], "display,nwjs,save_slots,text_hook,discord")
+        self.assertEqual(state.result()["inherit"], "display,isolation,nwjs,save_slots,text_hook,discord")
         self.assertEqual(state.result()["casefold"], "0")
 
     def test_each_scope_keeps_its_inherited_dropdown_choices(self):
@@ -560,7 +561,7 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertFalse(state.offers_default("with_proton"))
         self.assertFalse(state.offers_default("resolution"))
         self.assertEqual(state.inherited("display"), "x11")
-        self.assertEqual(state.result()["inherit"], "display,proton,nwjs,casefold,webgl,save_slots,text_hook,kawariki,discord")
+        self.assertEqual(state.result()["inherit"], "display,isolation,proton,nwjs,casefold,webgl,save_slots,text_hook,kawariki,discord")
         # Merged values without each file's own (legacy callers): no Default.
         self.assertNotIn("inherit", Preferences({"engine": "native", "values": {}}).result())
 
@@ -642,10 +643,11 @@ class PreferencePolicyTests(unittest.TestCase):
         state = Preferences({"engine": "nwjs", "values": {"gamescope_frames": "1"}})
         self.assertNotIn("gamescope_frames", state.result())
 
-    def test_virtual_gpu_is_refused_where_sandbox_game_would_refuse_it(self):
+    def test_isolation_is_refused_where_sandbox_game_would_refuse_it(self):
+        # Legacy virtual_gpu=1 maps to canonical isolation=vtest.
         state = Preferences({"engine": "proton", "values": {"virtual_gpu": "1", "wayland": "1"}})
         self.assertIsNone(state.error())
-        self.assertEqual(state.result()["virtual_gpu"], "1")
+        self.assertEqual(state.result()["isolation"], "vtest")
         # The host's X server would hand the game a render node anyway.
         state.display = "host-x11"
         self.assertIn("host X11", state.error())
@@ -660,32 +662,52 @@ class PreferencePolicyTests(unittest.TestCase):
         managed = Preferences({"engine": "native", "uid_backend": "systemd",
                                "values": {"virtual_gpu": "1"}})
         self.assertIn("systemd", managed.error())
-        # Off, it is saved as off, and nothing is refused.
-        state.values["virtual_gpu"] = "0"
+        # MicroVM refuses host-x11, split display, and separate host uids,
+        # and validates vm_memory / vm_cpus.
+        state.choose("isolation", "microvm")
+        self.assertIsNone(state.error())
+        self.assertEqual(state.result()["isolation"], "microvm")
+        state.display = "wayland-x11"
+        self.assertIn("split", state.error())
+        state.display = "x11"
+        state.values["separate_uid"] = "1"
+        self.assertIn("separate host uids", state.error())
+        state.values["separate_uid"] = ""
+        state.values["vm_memory"] = "256M"
+        self.assertIn("512M", state.error())
+        state.values["vm_memory"] = "16G"
+        state.values["vm_cpus"] = "0"
+        self.assertIn("vCPUs", state.error())
+        state.values["vm_cpus"] = "8"
+        self.assertIsNone(state.error())
+        self.assertEqual(state.result()["vm_memory"], "16G")
+        self.assertEqual(state.result()["vm_cpus"], "8")
+        # Back to bwrap: nothing is refused and VM fields are omitted.
+        state.choose("isolation", "bwrap")
         state.display = "host-x11"
         self.assertIsNone(state.error())
-        self.assertEqual(state.result()["virtual_gpu"], "0")
-        self.assertEqual(Preferences({"engine": "native", "values": {}}).result()["virtual_gpu"], "0")
-        # Scope switching (game <-> all <-> clear) and defaults refusal checks.
-        game_vals = {"virtual_gpu": "1", "wayland": "1", "host_x11": "0"}
-        all_vals = {"virtual_gpu": "0", "host_x11": "1"}
+        self.assertEqual(state.result()["isolation"], "bwrap")
+        self.assertNotIn("vm_memory", state.result())
+        self.assertNotIn("vm_cpus", state.result())
+        self.assertEqual(Preferences({"engine": "native", "values": {}}).result()["isolation"], "bwrap")
+        # Scope switching (game <-> all <-> clear) and scoped legacy override:
+        # per-game isolation=microvm cleanly overrides default virtual_gpu=1.
+        game_vals = {"isolation": "microvm", "wayland": "1", "host_x11": "0"}
+        all_vals = {"virtual_gpu": "1", "host_x11": "1"}
         scoped = Preferences({
             "engine": "proton",
             "values": {**all_vals, **game_vals},
             "security": {"game": game_vals, "all": all_vals},
         })
         self.assertIsNone(scoped.error())
-        self.assertEqual(scoped.result()["virtual_gpu"], "1")
+        self.assertEqual(scoped.result()["isolation"], "microvm")
         scoped.set_scope("all")
-        self.assertEqual(scoped.result()["virtual_gpu"], "0")
-        scoped.values["virtual_gpu"] = "1"
-        scoped.display = "host-x11"
+        self.assertEqual(scoped.result()["isolation"], "vtest")
         self.assertIn("host X11", scoped.error())
         scoped.display = "x11"
         self.assertIsNone(scoped.error())
-        self.assertEqual(scoped.result()["virtual_gpu"], "1")
         scoped.set_scope("game")
-        self.assertEqual(scoped.result()["virtual_gpu"], "1")
+        self.assertEqual(scoped.result()["isolation"], "microvm")
         scoped.set_scope("clear")
         self.assertIsNone(scoped.error())
         # Defaults editor refuses virtual_gpu=1 with host-x11 or systemd backend.
@@ -1051,13 +1073,20 @@ class GtkDialogTests(unittest.TestCase):
         dialog.save_preferences()
         self.assertEqual(self.responses[0][1]["hdr"], "0")
 
-    def test_virtual_gpu_switch_is_saved(self):
+    def test_isolation_dropdown_is_saved(self):
         dialog = self.create("preferences", {"engine": "proton", "values": {"virtual_gpu": "0"}})
-        self.assertTrue(dialog.rows["virtual_gpu"].get_visible())
-        self.assertFalse(dialog.widgets["virtual_gpu"].get_active())
-        dialog.widgets["virtual_gpu"].set_active(True)
+        self.assertTrue(dialog.rows["isolation"].get_visible())
+        self.assertFalse(dialog.rows["vm_memory"].get_visible())
+        keys = [key for key, _ in dialog.choices["isolation"]]
+        dialog.widgets["isolation"].set_selected(keys.index("microvm"))
+        self.assertTrue(dialog.rows["vm_memory"].get_visible())
+        self.assertTrue(dialog.rows["vm_cpus"].get_visible())
+        dialog.widgets["vm_memory"].set_text("12G")
+        dialog.widgets["vm_cpus"].set_text("6")
         dialog.save_preferences()
-        self.assertEqual(self.responses[0][1]["virtual_gpu"], "1")
+        self.assertEqual(self.responses[0][1]["isolation"], "microvm")
+        self.assertEqual(self.responses[0][1]["vm_memory"], "12G")
+        self.assertEqual(self.responses[0][1]["vm_cpus"], "6")
 
     def test_launcher_changes_controls_inside_the_same_window(self):
         dialog = self.create("preferences", {"engine": "nwjs", "can_proton": True,

@@ -71,6 +71,10 @@ each() {
     "$@" 644 kirikiri-release-mldsa87.pub "$HELPERS"
     "$@" 644 kirikiri-release-ed448.pub   "$HELPERS"
     "$@" 755 virtual-gpu/xwayland-no-glamor "$HELPERS"
+    "$@" 755 microvm/sandbox-vm-supervisor  "$HELPERS"
+    "$@" 755 microvm/sandbox-vm-initramfs   "$HELPERS"
+    "$@" 755 microvm/sandbox-vm-guest-agent "$HELPERS"
+    "$@" 755 microvm/build-sommelier.sh     "$HELPERS"
     "$@" 755 "Sandbox game"             "$SCRIPTS"
     "$@" 755 "Sandbox game preferences" "$SCRIPTS"
     "$@" 755 "Stop sandboxed game"      "$SCRIPTS"
@@ -202,6 +206,11 @@ if [ "$UNINSTALL" = 1 ]; then
     each_old remove_one
     remove_one - sandbox-xwayland-satellite "$HELPERS"
     remove_one - satellite-LICENSE "$HELPERS"
+    remove_one - microvm/sandbox-vm "$HELPERS"
+    remove_one - microvm/sandbox-vm-init "$HELPERS"
+    remove_one - microvm/sandbox-vm-gpu-probe "$HELPERS"
+    remove_one - sommelier "$HELPERS"
+    rmdir "$HELPERS/microvm" 2>/dev/null || true
     rmdir "$HELPERS/virtual-gpu" 2>/dev/null || true
     rmdir "$HELPERS" 2>/dev/null || true
     each_completion remove_one
@@ -323,6 +332,24 @@ each install_one
 if [ "$SATELLITE" = 1 ]; then
     install_one 755 sandbox-xwayland-satellite "$HELPERS"
     install -Dm644 "$SRC/satellite-LICENSE" "$HELPERS/satellite-LICENSE"
+fi
+# Optional compiled microVM helpers: build when toolchain/libkrun-devel are
+# present, or install prebuilt binaries from the checkout. Missing build deps
+# only leave --microvm unavailable rather than blocking normal installation.
+if [ -f "$SRC/microvm/Makefile" ]; then
+    if command -v make >/dev/null && command -v gcc >/dev/null; then
+        if [ ! -x "$SRC/microvm/sandbox-vm-init" ] || [ ! -x "$SRC/microvm/sandbox-vm-gpu-probe" ]; then
+            make -C "$SRC/microvm" guest >/dev/null 2>&1 || true
+        fi
+        if [ ! -x "$SRC/microvm/sandbox-vm" ]; then
+            make -C "$SRC/microvm" vmm >/dev/null 2>&1 || true
+        fi
+    fi
+    for _mvm_bin in microvm/sandbox-vm microvm/sandbox-vm-init microvm/sandbox-vm-gpu-probe; do
+        if [ -x "$SRC/$_mvm_bin" ]; then
+            install_one 755 "$_mvm_bin" "$HELPERS"
+        fi
+    done
 fi
 each_completion install_completion
 mkdir -p "$TOOLS"

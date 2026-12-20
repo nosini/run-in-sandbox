@@ -5,17 +5,25 @@ from concurrent.futures import ThreadPoolExecutor
 import gzip
 import importlib.util
 from importlib.machinery import SourceFileLoader
+import json
 import os
 from pathlib import Path
+import pty
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 INITRAMFS_BIN = ROOT / "microvm" / "sandbox-vm-initramfs"
 SUPERVISOR_BIN = ROOT / "microvm" / "sandbox-vm-supervisor"
+AGENT_BIN = ROOT / "microvm" / "sandbox-vm-guest-agent"
+SANDBOX_GAME = ROOT / "sandbox-game"
+SANDBOX_ATTACH = ROOT / "sandbox-attach"
+SANDBOX_LIB = ROOT / "sandbox-game-lib"
 
 
 def load_script(name, path):
@@ -197,6 +205,299 @@ class ControlSeqpacketBridgeTests(unittest.TestCase):
 
         v2r, r2v, fds_fwd, closed = bridge.stats()
         self.assertEqual((v2r, r2v, fds_fwd, closed), (1, 1, 1, False))
+
+
+class SupervisorHelperTests(unittest.TestCase):
+    def test_prepare_guest_root_net_pulse_and_ro_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            stage = base / "root"
+            mid = base / "mid"
+            mid.write_text("fedcba9876543210fedcba9876543210\n")
+            hosts = base / "hosts"
+            hosts.write_text("127.0.0.1 localhost custom.test\n")
+            extra = base / "custom.cfg"
+            extra.write_text("hello=1\n")
+
+            SUPERVISOR.prepare_guest_root(
+                stage, 1000, 1000, ["uid=1000", "exec=/bin/true"],
+                mount_targets=("/compat",),
+                guest_user="alice", guest_home="/home/alice",
+                machine_id_file=str(mid), hosts_file=str(hosts),
+                ro_files=[(str(extra), "/etc/custom.cfg")],
+                enable_net=True, dns_addr="169.254.1.1", enable_pulse=True,
+            )
+            self.assertIn("alice:x:1000:1000:alice:/home/alice:/bin/sh", (stage / "etc/passwd").read_text())
+            self.assertEqual((stage / "etc/machine-id").read_text(), "fedcba9876543210fedcba9876543210\n")
+            self.assertIn("custom.test", (stage / "etc/hosts").read_text())
+            self.assertEqual((stage / "etc/resolv.conf").read_text(), "nameserver 169.254.1.1\n")
+            self.assertIn("hosts: files dns", (stage / "etc/nsswitch.conf").read_text())
+            self.assertIn("enable-shm = no", (stage / "etc/pulse/client.conf").read_text())
+            self.assertEqual((stage / "etc/custom.cfg").read_text(), "hello=1\n")
+            self.assertTrue((stage / "compat").is_dir())
+            self.assertTrue((stage / "home/alice").is_dir())
+
+    def test_write_guest_wrapper_includes_agent_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            wrapper = Path(td) / "guest-run.sh"
+            SUPERVISOR.write_guest_wrapper(
+                wrapper, use_sommelier=False, use_xwayland=False, use_glamor=False,
+                use_proton=False, use_pulse=True, use_discord=True, use_attach=True,
+            )
+            txt = wrapper.read_text()
+            self.assertIn("/helpers/sandbox-vm-guest-agent", txt)
+            self.assertIn("--pulse-socket /tmp/xdg-runtime/pulse/native", txt)
+            self.assertIn("--discord-socket /tmp/xdg-runtime/discord-ipc-0", txt)
+            self.assertIn("--attach-port 5004", txt)
+            self.assertIn('kill "$AGENT_PID"', txt)
+
+
+class GuestAgentAndAttachTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.rt = self.base / "rt"
+        self.rt.mkdir(mode=0o700)
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.sock = self.rt / "sandbox-vm" / "a-test" / "s"
+        self.sock.parent.mkdir(parents=True, mode=0o700)
+        self.ready = self.base / "agent.ready"
+        self.agent = subprocess.Popen(
+            [sys.executable, "-I", str(AGENT_BIN),
+             "--attach-unix-socket", str(self.sock),
+             "--ready-file", str(self.ready)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(self._stop_agent)
+        deadline = time.monotonic() + 5.0
+        while not self.ready.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(self.ready.is_file(), "guest agent did not become ready")
+
+    def _stop_agent(self):
+        if self.agent.poll() is None:
+            self.agent.terminate()
+            try:
+                self.agent.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                self.agent.kill()
+                self.agent.wait(timeout=2.0)
+        for stream in (self.agent.stdout, self.agent.stderr):
+            if stream is not None:
+                stream.close()
+
+    def _write_record(self, name="testvm", proc=None, proton=False, has_tools=True):
+        p = proc or self.agent
+        start = SUPERVISOR.proc_start_time(p.pid)
+        rec = {
+            "name": name,
+            "supervisor_pid": p.pid,
+            "supervisor_start": start,
+            "vmm_pid": p.pid,
+            "vmm_start": start,
+            "capture_dir": str(self.home / "game-sandboxes" / name),
+            "proton": proton,
+            "has_tools": has_tools,
+            "attach_sock": str(self.sock),
+            "guest_home": str(self.home),
+        }
+        (self.home / "game-sandboxes" / name).mkdir(parents=True, exist_ok=True)
+        rpath = self.rt / "sandbox-vm" / f"{name}.json"
+        rpath.write_text(json.dumps(rec))
+        return rpath
+
+    def _env(self):
+        env = os.environ.copy()
+        env["HOME"] = str(self.home)
+        env["XDG_RUNTIME_DIR"] = str(self.rt)
+        env["XDG_CONFIG_HOME"] = str(self.base / "cfg")
+        return env
+
+    def test_attach_list_exec_put_and_stale_pruning(self):
+        self._write_record("testvm", proton=True)
+        # Also write a stale record with impossible start time and verify it is pruned.
+        stale = self.rt / "sandbox-vm" / "stalevm.json"
+        stale.write_text(json.dumps({
+            "name": "stalevm", "supervisor_pid": os.getpid(), "supervisor_start": 999999999999,
+            "vmm_pid": os.getpid(), "vmm_start": 999999999999,
+            "attach_sock": str(self.sock), "proton": False, "has_tools": False,
+        }))
+
+        listed = subprocess.run([str(SANDBOX_ATTACH), "--list"], env=self._env(),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("testvm", listed.stdout)
+        self.assertIn("proton", listed.stdout)
+        self.assertNotIn("stalevm", listed.stdout)
+        self.assertFalse(stale.exists(), "stale launch record should be pruned")
+
+        # --exec: stdout, stderr, stdin piping, and non-zero exit code propagation.
+        ex = subprocess.run(
+            [str(SANDBOX_ATTACH), "--name", "testvm", "--exec", "--",
+             "/bin/sh", "-c", "cat; echo err_line >&2; exit 7"],
+            input="hello-vm\n", env=self._env(), capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(ex.returncode, 7)
+        self.assertEqual(ex.stdout, "hello-vm\n")
+        self.assertIn("err_line", ex.stderr)
+
+        # --put: atomic write of a file through the framed stream protocol.
+        src = self.base / "save.dat"
+        src.write_bytes(b"SAVE_DATA_12345\n")
+        dst = self.base / "target-save.dat"
+        put = subprocess.run(
+            [str(SANDBOX_ATTACH), "--name", "testvm", "--put", str(src), str(dst)],
+            env=self._env(), capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(put.returncode, 0, put.stderr)
+        self.assertEqual(dst.read_bytes(), b"SAVE_DATA_12345\n")
+        self.assertIn(f"put {dst}", put.stdout)
+
+    def test_attach_pty_shell_and_oversized_frame_rejection(self):
+        self._write_record("testvm")
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        try:
+            proc = subprocess.Popen(
+                [str(SANDBOX_ATTACH), "--name", "testvm", "--shell"],
+                stdin=slave, stdout=slave, stderr=slave, env=self._env(),
+                close_fds=True,
+            )
+        finally:
+            os.close(slave)
+        os.write(master, b"echo PTY_OK_42; exit 0\n")
+        out = bytearray()
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        proc.wait(timeout=5.0)
+        os.set_blocking(master, False)
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                out += chunk
+            except OSError:
+                break
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn(b"PTY_OK_42", out)
+
+        # Oversized request frame must be rejected cleanly.
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(s.close)
+        s.settimeout(5.0)
+        s.connect(str(self.sock))
+        s.sendall(struct.pack("!BI", 0x01, 512 * 1024))
+        hdr = s.recv(5)
+        self.assertEqual(len(hdr), 5)
+        mtype, length = struct.unpack("!BI", hdr)
+        self.assertEqual(mtype, 0x14)  # MSG_ERROR
+        self.assertIn(b"frame too large", s.recv(length))
+
+    def test_sandbox_game_list_and_stop_microvm(self):
+        dummy = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL)
+        self.addCleanup(lambda: dummy.kill() if dummy.poll() is None else None)
+        self._write_record("stopme", proc=dummy)
+
+        lst = subprocess.run([str(SANDBOX_GAME), "--list"], env=self._env(),
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(lst.returncode, 0, lst.stderr)
+        self.assertRegex(lst.stdout, r"stopme\s+.*\srunning")
+
+        stp = subprocess.run([str(SANDBOX_GAME), "--stop", "stopme"], env=self._env(),
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(stp.returncode, 0, stp.stderr)
+        self.assertIn("stopped stopme", stp.stdout)
+        self.assertIsNotNone(dummy.wait(timeout=5.0))
+        self.assertTrue((self.home / "game-sandboxes" / "stopme" / ".stopped").exists())
+
+
+class IsolationPreferencesAndCliTests(unittest.TestCase):
+    def test_cfg_isolation_and_pref_flags_scoped_compatibility(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "cfg"
+            (cfg / "sandbox-game" / "games").mkdir(parents=True)
+            (cfg / "sandbox-game" / "defaults").write_text("virtual_gpu=1\n")
+            (cfg / "sandbox-game" / "games" / "g1").write_text(
+                "isolation=microvm\nvm_memory=12G\nvm_cpus=6\n"
+            )
+            (cfg / "sandbox-game" / "games" / "g2").write_text("net=1\n")
+            env = os.environ.copy()
+            env["XDG_CONFIG_HOME"] = str(cfg)
+
+            # g1 sets isolation=microvm -> must NOT inherit default virtual_gpu=1!
+            r1 = subprocess.run(
+                ["bash", "-c", f'. "{SANDBOX_LIB}"; NAME=g1; echo "ISO=$(cfg_isolation)"; pref_flags 0; printf "%s\\n" "${{FLAG[@]}}"'],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            lines1 = r1.stdout.splitlines()
+            self.assertIn("ISO=microvm", lines1)
+            self.assertIn("--microvm", lines1)
+            self.assertIn("--vm-memory=12G", lines1)
+            self.assertIn("--vm-cpus=6", lines1)
+            self.assertNotIn("--virtual-gpu", lines1)
+
+            # g2 leaves isolation unset -> inherits legacy default virtual_gpu=1 as vtest.
+            r2 = subprocess.run(
+                ["bash", "-c", f'. "{SANDBOX_LIB}"; NAME=g2; echo "ISO=$(cfg_isolation)"; pref_flags 0; printf "%s\\n" "${{FLAG[@]}}"'],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            lines2 = r2.stdout.splitlines()
+            self.assertIn("ISO=vtest", lines2)
+            self.assertIn("--virtual-gpu", lines2)
+            self.assertNotIn("--microvm", lines2)
+
+    def test_microvm_cli_refusals_and_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            gdir = base / "game"
+            gdir.mkdir()
+            env = os.environ.copy()
+            env["HOME"] = str(base / "home")
+            env["XDG_CONFIG_HOME"] = str(base / "cfg")
+            env["XDG_RUNTIME_DIR"] = str(base / "rt")
+            (base / "home").mkdir()
+            (base / "rt").mkdir(mode=0o700)
+
+            cases = [
+                (["--microvm", "--virtual-gpu"], "--microvm cannot be combined with --virtual-gpu"),
+                (["--microvm", "--host-x11"], "--microvm cannot be combined with --host-x11"),
+                (["--microvm", "--wayland-x11"], "--microvm does not support --wayland-x11"),
+                (["--microvm", "--vm-memory", "abc"], "--vm-memory must be"),
+                (["--microvm", "--vm-cpus", "0"], "--vm-cpus must be"),
+            ]
+            for flags, expected in cases:
+                r = subprocess.run(
+                    [str(SANDBOX_GAME), *flags, str(gdir), "/bin/true"],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(r.returncode, 0, f"expected failure for {flags}")
+                self.assertIn(expected, r.stderr)
+
+            # SANDBOX_GPU_CARD=1 and SANDBOX_SEPARATE_UID=1/systemd refusals.
+            for k, v, expected in (
+                ("SANDBOX_GPU_CARD", "1", "SANDBOX_GPU_CARD=1"),
+                ("SANDBOX_SEPARATE_UID", "1", "SANDBOX_SEPARATE_UID=1"),
+                ("SANDBOX_SEPARATE_UID", "systemd", "SANDBOX_SEPARATE_UID=systemd"),
+            ):
+                e2 = env.copy()
+                e2[k] = v
+                r = subprocess.run(
+                    [str(SANDBOX_GAME), "--microvm", "--headless", str(gdir), "/bin/true"],
+                    env=e2, capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(expected, r.stderr)
+
+            # --check prints a microvm status line.
+            chk = subprocess.run([str(SANDBOX_GAME), "--check"], env=env,
+                                 capture_output=True, text=True, timeout=15)
+            self.assertRegex(chk.stdout, r"(?m)^\s*(ok|--)\s+microvm\s+--microvm ")
 
 
 if __name__ == "__main__":

@@ -1171,6 +1171,9 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--mangohud` | the MangoHud overlay. Exporting `MANGOHUD=1` opts in identically. |
 | `--hdr` | HDR for games that offer it; see [HDR](#hdr) |
 | `--virtual-gpu` | Vulkan through a render server of the launch's own, keeping GPU device nodes out of the game's reach; see [Virtualized GPU](#virtualized-gpu) |
+| `--microvm` | run inside a KVM microVM (`libkrun`) with `virtio-gpu` Venus; see [MicroVM](#microvm) |
+| `--vm-memory SIZE` | with `--microvm`: guest RAM size (e.g. `16G`, `8192M`; default: half of host RAM) |
+| `--vm-cpus N` | with `--microvm`: guest vCPU count (`1..255`; default: host CPUs minus 2) |
 | `--gamescope[=ARGS]` | run inside gamescope's nested compositor (default for X11 games); `ARGS` is word-split, so quote the lot |
 | `--proton[=VER]` | run `CMD` as a Windows program; the sandbox cwd becomes the `.exe`'s own directory, since games routinely load assets relative to it |
 | `--mod-loaders` | with `--proton`: load the mod loader a game ships, such as BepInEx; see [Mods](#mods-bepinex-melonloader-and-other-dll-loaders) |
@@ -1449,6 +1452,57 @@ sandbox alone. It ends with the game, and the game with it. Its log is
 `~/game-sandboxes/NAME/venus-server.log`, and its shader cache, kept so
 pipelines are not compiled again on every launch, is
 `~/game-sandboxes/NAME/venus-cache`.
+
+### MicroVM
+
+With **MicroVM with virtual GPU** in the preferences (`isolation=microvm`, CLI
+`--microvm`), the game runs inside a KVM microVM driven by `libkrun` rather
+than directly on the host kernel. The guest boots the host's own kernel image
+(`/usr/lib/modules/$(uname -r)/vmlinuz`) with a minimal cached initramfs built
+automatically on demand under `~/.cache/sandbox-game/`.
+
+Key properties:
+
+- **Independent host confinement domains.** The VMM (`sandbox-vm`) and external
+  `virgl_render_server` run in separate host `bwrap` + `sandbox-landlock`
+  domains (`--unix-connect-only`). The VMM never sees GPU render nodes,
+  PipeWire, or desktop sockets; the render server never sees `/dev/kvm`, game
+  files, Wine prefixes, or network interfaces.
+- **Venus-only `virtio-gpu` with startup verification.** VirGL and DRM native
+  contexts are disabled, and a positive startup handshake confirms the external
+  render server actually serviced a guest Venus submission before releasing the
+  workload. OpenGL inside the guest routes through Zink over Venus.
+- **Capture compatibility.** Game files are merged on the host with
+  `fuse-overlayfs` and exposed via `virtiofs`. Switching a capture between
+  `--microvm` and `bwrap` converts FUSE whiteout/opaque markers automatically
+  under the capture lock.
+- **Display, audio, attach, and networking.** Display forwarding uses ChromiumOS
+  `sommelier` (with guest Xwayland + glamor) over a single host Wayland socket
+  (gamescope or direct Wayland security context). Sound bridges only the
+  playback-only `sandbox-pulse` server over vsock with shared memory disabled;
+  without `sandbox-pulse`, the guest runs silent with a warning. `sandbox-attach`
+  (`--list`, `--shell`, `--exec`, `--put`, and Wine tools), `sandbox-game --list`,
+  and `sandbox-game --stop` work over a dedicated vsock channel and host-side
+  launch records. With `--net`, `libkrun`'s implicit TSI networking remains
+  disabled and traffic goes through `passt` inside a host-side policy network
+  namespace enforcing the same `pasta` + `ip rule` host-address and LAN blocks
+  as `bwrap --net`.
+- **Prerequisites.** Needs readable/writable `/dev/kvm`, readable host
+  `vmlinuz`, Landlock ABI 6 with Unix-socket filtering, `libkrun1` /
+  `libkrun-devel`, `libvirglrenderer1`, `libvulkan_virtio`, `fuse-overlayfs`,
+  `passt` (for `--net`), built `microvm/` helpers (`make -C microvm all &&
+  ./install.sh`), and `sommelier` (`./microvm/build-sommelier.sh` or
+  `/usr/bin/sommelier`). `sandbox-game --check` reports readiness on its
+  `microvm` line.
+- **Current limitations and performance.** Refused with `--virtual-gpu`,
+  `--host-x11`, `--wayland-x11`, `SANDBOX_GPU_CARD=1`, and
+  `SANDBOX_SEPARATE_UID=1|systemd` (including captures carrying a sticky `uid`
+  or `managed-uid` backend). Heavy DX12 (`vkd3d-proton`) workloads still hit
+  Venus command-stream serialization overhead in `virgl_render_server` (about
+  40% of direct-GPU frame rate on an RX 9070 XT in Assassin's Creed Black Flag
+  Resynced at 1080p), so this mode is best suited for lighter-weight titles or
+  launches where KVM and kernel-driver isolation matter more than peak frame
+  rate.
 
 ## Attaching to a running game
 
@@ -2448,7 +2502,10 @@ x11_backend=gamescope|satellite
 x11_exe=Launcher.exe
 mangohud=0|1
 hdr=0|1
-virtual_gpu=0|1
+isolation=bwrap|vtest|microvm
+vm_memory=
+vm_cpus=
+virtual_gpu=0|1   # legacy alias for isolation=bwrap|vtest
 net=0|1
 mod_loaders=0|1
 steam=0|1
@@ -2513,8 +2570,12 @@ fragments may contain spaces.
 `env` explicitly adds variables to the clean sandbox environment, including
 when launching from the file manager.
 
-`hdr` does nothing with `host_x11=1`. `virtual_gpu=1` with `host_x11=1`
-does not start at all; see [Virtualized GPU](#virtualized-gpu).
+`hdr` does nothing with `host_x11=1`. `isolation=vtest` (or legacy
+`virtual_gpu=1`) and `isolation=microvm` do not start with `host_x11=1`;
+`isolation=microvm` also refuses `wayland_x11=1` and `separate_uid=1|systemd`.
+`vm_memory` (e.g. `16G`, `8192M`) and `vm_cpus` (`1..255`) apply only when
+`isolation=microvm`; empty values use the defaults (half of host RAM, logical
+CPUs minus 2). See [Virtualized GPU](#virtualized-gpu) and [MicroVM](#microvm).
 `dotnet` applies only to a native program recognised as needing a .NET runtime.
 `with_proton` applies only when the game runs natively; empty means none.
 It mounts the runner at `/proton` and sets `WINEDLLPATH` so Wine can find the

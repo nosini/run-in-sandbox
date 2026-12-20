@@ -271,31 +271,55 @@ outer_bwraps() {                      # $1 = NAME, empty for all -> "pid name"
 }
 
 stop_sandboxes() {                    # $1 = NAME, empty for all
-    local found pids=() names=() p n
+    local found vms pids=() vm_sups=() vm_vmms=() names=() p n sp vp
     found="$(outer_bwraps "$1")"
-    [ -n "$found" ] || {
+    vms="$(running_microvms "$1")"
+    [ -n "$found" ] || [ -n "$vms" ] || {
         [ -n "$1" ] && echo "no running sandbox named '$1'" >&2 \
                     || echo "no sandboxes running" >&2
         return 1; }
-    while read -r p n; do pids+=( "$p" ); names+=( "$n" ); done <<<"$found"
+    if [ -n "$found" ]; then
+        while read -r p n; do
+            [ -n "$p" ] || continue
+            pids+=( "$p" ); names+=( "$n" )
+        done <<<"$found"
+    fi
+    if [ -n "$vms" ]; then
+        while IFS=$'\t' read -r sp vp n _ _ _; do
+            [ -n "$sp" ] || continue
+            vm_sups+=( "$sp" ); vm_vmms+=( "$vp" ); names+=( "$n" )
+        done <<<"$vms"
+    fi
     # Tells the launching sandbox-game this was asked for, so it exits 0 and
     # the file manager does not report a failure. The capture dir itself is
     # not mounted in the sandbox, so the game cannot fake or clear this.
-    for n in "${names[@]}"; do : > "$HOME/game-sandboxes/$n/.stopped"; done
-    kill -TERM "${pids[@]}" 2>/dev/null || true
+    for n in "${names[@]}"; do
+        [ -d "$HOME/game-sandboxes/$n" ] && : > "$HOME/game-sandboxes/$n/.stopped"
+    done
+    [ "${#pids[@]}" -eq 0 ] || kill -TERM "${pids[@]}" 2>/dev/null || true
+    [ "${#vm_sups[@]}" -eq 0 ] || kill -TERM "${vm_sups[@]}" 2>/dev/null || true
     # Games get no say in this -- a hung one would not answer anyway -- but
-    # give bwrap a moment to go on TERM before insisting.
+    # give bwrap and sandbox-vm-supervisor a moment to go on TERM before insisting.
+    local all_wait=( ${pids[@]+"${pids[@]}"} ${vm_sups[@]+"${vm_sups[@]}"} ${vm_vmms[@]+"${vm_vmms[@]}"} )
     for _ in $(seq 50); do
-        for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && break; p=""; done
+        for p in "${all_wait[@]}"; do kill -0 "$p" 2>/dev/null && break; p=""; done
         [ -n "$p" ] || break
         sleep 0.1
     done
-    # Only the ones still there, and still those sandboxes' bwrap: a PID
+    # Only the ones still there, and still those sandboxes' processes: a PID
     # that went on TERM may already belong to some other process.
     local left=()
-    while read -r p n; do
-        [ -n "$p" ] && [[ " ${pids[*]} " == *" $p "* ]] && left+=( "$p" )
-    done <<<"$(outer_bwraps "$1")"
+    if [ "${#pids[@]}" -gt 0 ]; then
+        while read -r p n; do
+            [ -n "$p" ] && [[ " ${pids[*]} " == *" $p "* ]] && left+=( "$p" )
+        done <<<"$(outer_bwraps "$1")"
+    fi
+    if [ "${#vm_vmms[@]}" -gt 0 ]; then
+        while IFS=$'\t' read -r sp vp n _ _ _; do
+            [ -n "$vp" ] && [[ " ${vm_vmms[*]} " == *" $vp "* ]] && left+=( "$vp" )
+            [ -n "$sp" ] && [[ " ${vm_sups[*]} " == *" $sp "* ]] && left+=( "$sp" )
+        done <<<"$(running_microvms "$1")"
+    fi
     [ "${#left[@]}" -eq 0 ] || kill -KILL "${left[@]}" 2>/dev/null || true
     printf 'stopped %s\n' "${names[@]}" | sort -u
 }
@@ -343,7 +367,7 @@ lock_sandbox() {
 stopped_sandbox() {
     valid_name "$1" && [ -d "$SANDBOXES/$1" ] || {
         echo "no sandbox named '$1' (see sandbox-game --list)" >&2; return 1; }
-    [ -z "$(outer_bwraps "$1")" ] || {
+    [ -z "$(outer_bwraps "$1")" ] && [ -z "$(running_microvms "$1")" ] || {
         echo "'$1' is running; stop it first: sandbox-game --stop $1" >&2; return 1; }
     # Also covers startup, before the outer bwrap has appeared, and holds
     # launches off for the whole delete/reset operation.
@@ -435,7 +459,7 @@ played() {                            # seconds -> "3h 12m"
 
 list_sandboxes() {
     local d name running total last size state
-    running=" $(outer_bwraps "" | awk '{print $2}' | tr '\n' ' ') "
+    running=" $(outer_bwraps "" | awk '{print $2}' | tr '\n' ' ') $(running_microvms "" | cut -f3 | tr '\n' ' ') "
     printf '%-32s %7s %9s  %-16s %s\n' NAME SIZE PLAYED "LAST PLAYED" STATE
     for d in "$SANDBOXES"/*/; do
         [ -d "$d" ] || continue
@@ -1302,6 +1326,31 @@ check_host() {
         _check_line -- venus "--virtual-gpu unavailable: needs ${out%, }"
     fi
 
+    _mvm_missing=()
+    { [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || _mvm_missing+=( "writable /dev/kvm" )
+    [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ] || _mvm_missing+=( "readable host kernel vmlinuz" )
+    [ -x /usr/libexec/virgl_render_server ] || _mvm_missing+=( "virgl_render_server" )
+    [ -e "$VIRTIO_ICD" ] || _mvm_missing+=( "libvulkan_virtio" )
+    command -v fuse-overlayfs >/dev/null || _mvm_missing+=( "fuse-overlayfs" )
+    [ "$abi" -ge 6 ] 2>/dev/null || _mvm_missing+=( "Landlock ABI 6" )
+    python3 -I "$(helper sandbox-landlock)" --has-unix-connect 2>/dev/null || _mvm_missing+=( "Landlock Unix-socket filtering" )
+    _mvm_sup="$(helper microvm/sandbox-vm-supervisor)"
+    _mvm_bin="$(helper microvm/sandbox-vm)"
+    _mvm_init="$(helper microvm/sandbox-vm-init)"
+    { [ -n "$_mvm_sup" ] && [ -x "$_mvm_sup" ] && [ -n "$_mvm_bin" ] && [ -x "$_mvm_bin" ] && [ -n "$_mvm_init" ] && [ -x "$_mvm_init" ]; } \
+        || _mvm_missing+=( "built microvm helpers (make -C microvm all && ./install.sh)" )
+    _mvm_som=""
+    for _c in "$HOME/.local/lib/sandbox-game/sommelier" /usr/bin/sommelier; do
+        if [ -x "$_c" ]; then _mvm_som="$_c"; break; fi
+    done
+    [ -n "$_mvm_som" ] || _mvm_missing+=( "sommelier (microvm/build-sommelier.sh)" )
+    if [ "${#_mvm_missing[@]}" = 0 ]; then
+        _check_line ok microvm "--microvm possible (/dev/kvm, virgl_render_server, sommelier)"
+    else
+        out="$(printf '%s, ' "${_mvm_missing[@]}")"
+        _check_line -- microvm "--microvm unavailable: needs ${out%, }"
+    fi
+
     if ! command -v gamescope >/dev/null; then
         _check_line '!!' gamescope "not installed: the default display needs it (--wayland does not)"
     elif python3 -I "$(helper sandbox-landlock)" --has-unix-connect 2>/dev/null; then
@@ -1431,11 +1480,12 @@ requirement_failures() {
                          "(README: \"Memory, CPU and task limits\")"
                 fi ;;
             audio)
-                # A uid of its own gets no sound at all without that server.
+                # A uid of its own or --microvm gets no sound at all without that server.
                 # Only the values a launch would take count as one: a launch
                 # refuses an invalid SANDBOX_SEPARATE_UID, so the check fails
                 # on it rather than pass as a separate uid of its own.
                 [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/sandbox-pulse/native" ] \
+                    || [ "${MICROVM:-0}" = 1 ] \
                     || case "${SEPARATE_UID:-${SANDBOX_SEPARATE_UID:-0}}" in
                            1|systemd) ;;
                            0|"") echo "audio: no playback-only sound server (./install.sh --restrict-audio sets one up)" ;;
@@ -1545,6 +1595,14 @@ Other
                         (OpenGL draws on the CPU, 32-bit programs too); not
                         with --host-x11, SANDBOX_SEPARATE_UID=systemd or
                         SANDBOX_GPU_CARD=1
+  --microvm             run inside a KVM microVM (libkrun) with virtio-gpu
+                        Venus through an independently confined render server;
+                        not with --virtual-gpu, --host-x11, --wayland-x11,
+                        SANDBOX_GPU_CARD=1 or SANDBOX_SEPARATE_UID=1|systemd
+  --vm-memory SIZE      with --microvm: guest RAM (e.g. 16G or 8192M; default:
+                        half of host RAM)
+  --vm-cpus N           with --microvm: guest vCPU count (1..255; default:
+                        logical CPUs minus 2)
 
 Managing sandboxes
   --list                every sandbox: size, time played, last played, running
@@ -1610,6 +1668,7 @@ RO_FOLDERS=()
 REQUIRE_CLI=""
 DISCORD="off"; DISCORD_APP_ID=""; DISCORD_APP_ID_SET=0
 VENUS=0                                   # --virtual-gpu
+MICROVM=0; VM_MEMORY=""; VM_CPUS=""       # --microvm / --vm-memory / --vm-cpus
 [ "${MANGOHUD:-0}" = 1 ] && MHUD=1        # an inherited MANGOHUD=1 opts in too
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1629,6 +1688,15 @@ while [ "$#" -gt 0 ]; do
         --mangohud)  MHUD=1; shift ;;
         --hdr)       HDR=1; shift ;;
         --virtual-gpu) VENUS=1; shift ;;
+        --microvm)   MICROVM=1; shift ;;
+        --vm-memory) need_args "$#" 2 "--vm-memory needs a size (e.g. 16G or 8192M)"
+                     need_value "$2" "--vm-memory needs a size (e.g. 16G or 8192M)"
+                     VM_MEMORY="$2"; shift 2 ;;
+        --vm-memory=*) VM_MEMORY="${1#--vm-memory=}"; shift ;;
+        --vm-cpus)   need_args "$#" 2 "--vm-cpus needs a number between 1 and 255"
+                     need_value "$2" "--vm-cpus needs a number between 1 and 255"
+                     VM_CPUS="$2"; shift 2 ;;
+        --vm-cpus=*) VM_CPUS="${1#--vm-cpus=}"; shift ;;
         --gamescope) GS=1; GS_SET=1; shift ;;
         --gamescope=*) GS=1; GS_SET=1; read -r -a GS_ARGS <<<"${1#--gamescope=}"; shift ;;
         --print-name) PRINT_NAME=1; shift ;;
@@ -1729,8 +1797,36 @@ case "$X11_BACKEND" in gamescope|satellite) ;; *)
     echo "--x11-backend needs --wayland-x11" >&2; exit 1; }
 [ "$X11_BACKEND" != satellite ] || [ "$GS_SET" = 0 ] || {
     echo "--gamescope cannot be used with --x11-backend=satellite" >&2; exit 1; }
+[ "$MICROVM" = 0 ] || [ "$WAYLAND_X11" = 0 ] || {
+    echo "--microvm does not support --wayland-x11 split display" >&2; exit 1; }
 [ "$WAYLAND_X11" = 0 ] || [ -n "$PROTON_SPEC" ] || {
     echo "--wayland-x11 needs --proton and a runner with per-process graphics selection" >&2; exit 1; }
+[ "$VENUS" = 0 ] || [ "$MICROVM" = 0 ] || {
+    echo "--microvm cannot be combined with --virtual-gpu" >&2; exit 1; }
+if [ -n "$VM_MEMORY" ]; then
+    if [[ "$VM_MEMORY" =~ ^([1-9][0-9]*)([MGmg])?$ ]]; then
+        _vm_amt="${BASH_REMATCH[1]}"; _vm_unit="${BASH_REMATCH[2]:-M}"
+        case "$_vm_unit" in
+            G|g) VM_MEMORY_MIB=$(( _vm_amt * 1024 )) ;;
+            *)   VM_MEMORY_MIB=$_vm_amt ;;
+        esac
+        [ "$VM_MEMORY_MIB" -ge 512 ] || {
+            echo "--vm-memory must be at least 512M (got: $VM_MEMORY)" >&2; exit 1; }
+    else
+        echo "--vm-memory must be a size such as 16G or 8192M (got: $VM_MEMORY)" >&2; exit 1
+    fi
+else
+    VM_MEMORY_MIB=""
+fi
+if [ -n "$VM_CPUS" ]; then
+    if [[ ! "$VM_CPUS" =~ ^[1-9][0-9]*$ ]] || [ "$VM_CPUS" -lt 1 ] || [ "$VM_CPUS" -gt 255 ]; then
+        echo "--vm-cpus must be an integer between 1 and 255 (got: $VM_CPUS)" >&2; exit 1
+    fi
+fi
+[ "$MICROVM" = 0 ] || [ "$WAYLAND_X11" = 0 ] || {
+    echo "--microvm does not support --wayland-x11 split display" >&2; exit 1; }
+[ "$MICROVM" = 0 ] || [ "$HOST_X11" = 0 ] || {
+    echo "--microvm cannot be combined with --host-x11" >&2; exit 1; }
 # Split display is private X11 with the desktop's Wayland for the game, set
 # up in "landlock" alone. WAYLAND stays 0: everything --wayland asks of
 # gamescope (its own Wayland socket, Proton's Wayland setting) is not wanted.
@@ -2227,6 +2323,39 @@ if [ "$VENUS" = 1 ]; then
     [ "$_venus_abi" -ge 6 ] || {
         echo "--virtual-gpu needs Landlock ABI 6 (Linux 6.12) for scoped signals; this kernel has $_venus_abi" >&2
         exit 1; }
+fi
+if [ "$MICROVM" = 1 ]; then
+    [ "$HOST_X11" = 0 ] || {
+        echo "--microvm cannot be combined with --host-x11" >&2; exit 1; }
+    [ "$WAYLAND_X11" = 0 ] || {
+        echo "--microvm does not support --wayland-x11 split display" >&2; exit 1; }
+    [ "$SEPARATE_UID" = 0 ] || {
+        echo "--microvm does not yet support SANDBOX_SEPARATE_UID=$SEPARATE_UID (or captures with $CAP/uid or $CAP/managed-uid)" >&2
+        exit 1; }
+    [ "${SANDBOX_GPU_CARD:-0}" != 1 ] || {
+        echo "--microvm cannot be combined with SANDBOX_GPU_CARD=1" >&2; exit 1; }
+    _mvm_abi="$(python3 -I "$(helper sandbox-landlock)" --abi 2>/dev/null || echo 0)"
+    [[ "$_mvm_abi" =~ ^[0-9]+$ ]] || _mvm_abi=0
+    [ "$_mvm_abi" -ge 6 ] || {
+        echo "--microvm needs Landlock ABI 6 (Linux 6.12) for scoped signals; this kernel has $_mvm_abi" >&2
+        exit 1; }
+    python3 -I "$(helper sandbox-landlock)" --has-unix-connect 2>/dev/null || {
+        echo "--microvm needs Landlock Unix-socket filtering (sandbox-landlock --unix-connect-only)" >&2
+        exit 1; }
+    if [ ! -c /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+        echo "--microvm needs a readable and writable /dev/kvm" >&2; exit 1
+    fi
+    if [ ! -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then
+        echo "--microvm needs a readable host kernel image at /usr/lib/modules/$(uname -r)/vmlinuz" >&2; exit 1
+    fi
+    if [ ! -x /usr/libexec/virgl_render_server ]; then
+        echo "--microvm needs /usr/libexec/virgl_render_server (libvirglrenderer)" >&2; exit 1
+    fi
+    if [ ! -e "$VIRTIO_ICD" ]; then
+        echo "--microvm needs Mesa Venus ($VIRTIO_ICD / libvulkan_virtio)" >&2; exit 1
+    fi
+    command -v fuse-overlayfs >/dev/null || {
+        echo "--microvm needs fuse-overlayfs" >&2; exit 1; }
 fi
 if [ "$SEPARATE_UID" = systemd ] || { [ "$SEPARATE_UID" != 1 ] && [ -f "$CAP/uid" ]; }; then
     UIDHELPER="$(helper sandbox-uid)"
@@ -3662,8 +3791,8 @@ if [ "$MHUD" = 1 ]; then
     # gamescope_args, and mangoapp breaks on the socket however it got there.
     # In split display the game draws on the desktop, out of mangoapp's sight:
     # the wrapper then covers the whole Proton command, X11 launchers included.
-    [ "$GS" = 1 ] && [ "$GS_EXPOSE" = 0 ] && [ "$WAYLAND_X11" = 0 ] && MHUD_VIA_APP=1
-    [ "$MHUD_VIA_APP" = 1 ] || command -v mangohud >/dev/null || {
+    [ "$MICROVM" = 0 ] && [ "$GS" = 1 ] && [ "$GS_EXPOSE" = 0 ] && [ "$WAYLAND_X11" = 0 ] && MHUD_VIA_APP=1
+    [ "$MHUD_VIA_APP" = 1 ] || [ "$MICROVM" = 1 ] || command -v mangohud >/dev/null || {
         echo "mangohud not found (openSUSE: zypper in mangohud)" >&2; exit 1; }
     CFG="${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud"
     if [ -d "$CFG" ]; then
@@ -3690,7 +3819,11 @@ if [ "$MHUD" = 1 ]; then
         done
         echo "sandbox-game: MangoHud shortcuts disabled in split mode so closing gamescope can leave the game running" >&2
     fi
-    [ "$MHUD_VIA_APP" = 1 ] || set -- mangohud "$@"
+    if [ "$MICROVM" = 1 ]; then
+        MANGOHUD_ARGS+=( --setenv MANGOHUD 1 )
+    elif [ "$MHUD_VIA_APP" = 0 ]; then
+        set -- mangohud "$@"
+    fi
 fi
 
 # ---- gamescope -------------------------------------------------------------
@@ -4061,19 +4194,23 @@ if [ -S "$SANDBOX_PULSE" ]; then
     AUDIO_ARGS=( --ro-bind "$SANDBOX_PULSE" "$RT/pulse/native"
         --setenv PULSE_SERVER "unix:$RT/pulse/native" )
 else
-    [ "$SEPARATE_UID" != 0 ] || ! required audio || {
+    [ "$SEPARATE_UID" != 0 ] || [ "$MICROVM" = 1 ] || ! required audio || {
         echo "sandbox-game: not starting $NAME: it requires playback-only sound, and there is no sandbox sound server" >&2
         exit 1; }
-    [ "$SEPARATE_UID" != 0 ] || {     # it gets none of these then
+    [ "$SEPARATE_UID" != 0 ] || [ "$MICROVM" = 1 ] || {     # it gets none of these then
     echo "sandbox-game: warning: no playback-only sound server; the game can record and load sound server modules" >&2
     echo "                       (./install.sh --restrict-audio sets one up)" >&2; }
-    runtime_socket "$RT/pipewire-0" || exit 1
-    PIPEWIRE_BIND="$SOCKET_BIND"
-    runtime_socket "$RT/pulse" || exit 1
-    PULSE_BIND="$SOCKET_BIND"
-    AUDIO_ARGS=( --ro-bind-try "$PIPEWIRE_BIND" "$RT/pipewire-0"
-        --ro-bind-try "$PULSE_BIND" "$RT/pulse"
-        --setenv PULSE_SERVER "unix:$RT/pulse/native" )
+    if [ "$MICROVM" = 0 ]; then
+        runtime_socket "$RT/pipewire-0" || exit 1
+        PIPEWIRE_BIND="$SOCKET_BIND"
+        runtime_socket "$RT/pulse" || exit 1
+        PULSE_BIND="$SOCKET_BIND"
+        AUDIO_ARGS=( --ro-bind-try "$PIPEWIRE_BIND" "$RT/pipewire-0"
+            --ro-bind-try "$PULSE_BIND" "$RT/pulse"
+            --setenv PULSE_SERVER "unix:$RT/pulse/native" )
+    else
+        AUDIO_ARGS=()
+    fi
 fi
 
 # ---- Discord ------------------------------------------------------------------
@@ -4375,7 +4512,11 @@ fuse_overlay() {                     # lower, upper, work, mountpoint
 }
 # Under a uid of its own, sandbox-uid mounts these itself (see there), from
 # the same options, whatever this bwrap supports.
-if [ "$SEPARATE_UID" != 0 ] || [[ "$(bwrap --help 2>&1)" == *--overlay* ]]; then     # no grep -q: see probe_limits
+if [ "$MICROVM" = 1 ]; then
+    # sandbox-vm-supervisor mounts host fuse-overlayfs for /game (and /proton)
+    # and writes $CAP/.overlay-fuse before mounting.
+    OVERLAY_ARGS=()
+elif [ "$SEPARATE_UID" != 0 ] || [[ "$(bwrap --help 2>&1)" == *--overlay* ]]; then     # no grep -q: see probe_limits
     # A prior launch (e.g. --microvm or bwrap without --overlay) may have
     # mounted overlay/rw through fuse-overlayfs, whose .wh..wh..opq markers
     # kernel overlayfs ignores. Convert under the capture lock before mounting.
@@ -4885,10 +5026,12 @@ SECCOMP="$(helper sandbox-seccomp)"
 [ -n "$SECCOMP" ] || { echo "sandbox-seccomp not found; run install.sh" >&2; exit 1; }
 LANDLOCK="$(helper sandbox-landlock)"
 [ -n "$LANDLOCK" ] || { echo "sandbox-landlock not found; run install.sh" >&2; exit 1; }
-SECCOMP_BPF="$(mktemp)"
-"$SECCOMP" > "$SECCOMP_BPF" || { rm -f "$SECCOMP_BPF"
-    echo "could not build the seccomp filter; not starting unconfined" >&2; exit 1; }
-exec 9< "$SECCOMP_BPF"; rm -f "$SECCOMP_BPF"
+if [ "$MICROVM" = 0 ]; then
+    SECCOMP_BPF="$(mktemp)"
+    "$SECCOMP" > "$SECCOMP_BPF" || { rm -f "$SECCOMP_BPF"
+        echo "could not build the seccomp filter; not starting unconfined" >&2; exit 1; }
+    exec 9< "$SECCOMP_BPF"; rm -f "$SECCOMP_BPF"
+fi
 
 # ---- resource limits -------------------------------------------------------
 # See probe_limits. Without a user manager to ask -- a bare TTY, some
@@ -4911,6 +5054,215 @@ else
                          exit 1; }
     SCOPE=()
     echo "sandbox-game: warning: no systemd user manager; running without memory, CPU or task limits" >&2
+fi
+
+# ---- KVM microVM backend (--microvm) ---------------------------------------
+if [ "$MICROVM" = 1 ]; then
+    if [ "$NET" = 1 ]; then
+        command -v passt >/dev/null || {
+            echo "--microvm --net needs passt (openSUSE: zypper in passt)" >&2
+            exit 1
+        }
+    fi
+    MVM_SUP="$(helper microvm/sandbox-vm-supervisor)"
+    [ -n "$MVM_SUP" ] && [ -x "$MVM_SUP" ] || {
+        echo "--microvm needs built microvm helpers (run 'make -C microvm all' and './install.sh')" >&2
+        exit 1
+    }
+    # Validate read-only binds inside $HOME against guest-planted symlinks.
+    HOME_N="$(realpath -ms -- "$HOME")"
+    for ((i = 0; i + 2 < ${#EXTRA_RO[@]} + ${#RO_FOLDER_ARGS[@]}; i += 3)); do
+        if [ "$i" -lt "${#EXTRA_RO[@]}" ]; then
+            ro_dest="$(realpath -ms -- "${EXTRA_RO[i+2]}")"; ro_opt=--ro
+        else
+            ro_dest="${RO_FOLDER_ARGS[i - ${#EXTRA_RO[@]} + 2]}"; ro_opt=--ro-folder
+        fi
+        [[ "$ro_dest/" == "$HOME_N"/?* ]] || continue
+        bind_target_safe "${ro_dest#"$HOME_N"/}" "$CAP/home" || {
+            echo "$ro_opt: not binding $ro_dest: a symbolic link is on the way there in the sandbox's home" >&2
+            exit 1; }
+    done
+
+    if [ -n "$VM_CPUS" ]; then
+        MVM_VCPUS="$VM_CPUS"
+    else
+        _ncpu="$(nproc)"
+        MVM_VCPUS=$(( _ncpu > 2 ? _ncpu - 2 : 1 ))
+    fi
+    if [ -n "$VM_MEMORY_MIB" ]; then
+        MVM_RAM_MIB="$VM_MEMORY_MIB"
+    else
+        _mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+        MVM_RAM_MIB=$(( _mem_kb / 1024 / 2 ))
+        [ "$MVM_RAM_MIB" -ge 1024 ] || MVM_RAM_MIB=1024
+    fi
+
+    MVM_CMD=(
+        "$MVM_SUP"
+        --name "$NAME"
+        --vcpus "$MVM_VCPUS"
+        --ram-mib "$MVM_RAM_MIB"
+        --gpu-shm-mib 8192
+        --game-dir "$GAMEDIR"
+        --capture-dir "$CAP"
+        --home-dir "$CAP/home"
+        --guest-home "$HOME"
+        --guest-user "$(id -un)"
+        --uid "$(id -u)"
+        --gid "$(id -g)"
+        --workdir "$CHDIR"
+    )
+    if [ -S "$SANDBOX_PULSE" ]; then
+        MVM_CMD+=( --pulse-socket "$SANDBOX_PULSE" )
+    else
+        echo "sandbox-game: warning: no playback-only sound server, so no sound under --microvm" >&2
+        echo "                       (./install.sh --restrict-audio sets one up)" >&2
+    fi
+    if [ -n "${DISCORD_LISTEN:-}" ] && [ -S "$DISCORD_LISTEN" ]; then
+        MVM_CMD+=( --discord-socket "$DISCORD_LISTEN" )
+    fi
+    if [ "$NET" = 1 ]; then
+        MVM_CMD+=(
+            --net
+            --net-mac "$MAC"
+            --net-pasta-bin "$PASTA_BIN"
+            --net-pasta-pidfile "$PASTA_PID"
+            --net-dns-addr "$DNS_ADDR"
+            --net-allow-lan "$ALLOW_LAN_JSON"
+        )
+        [ "$LAN" = 0 ] || MVM_CMD+=( --net-lan )
+    fi
+    [ ! -s "$CAP/machine-id" ] || MVM_CMD+=( --machine-id-file "$CAP/machine-id" )
+    MVM_HOSTS_TMP=""
+    if [ "$HOSTS" = 1 ]; then
+        if [ "$HOSTS_RW" = 1 ] && [ -f "$CAP/hosts" ]; then
+            MVM_CMD+=( --hosts-file "$CAP/hosts" )
+        else
+            MVM_HOSTS_TMP="$(mktemp)" || exit 1
+            cat <&5 > "$MVM_HOSTS_TMP" 2>/dev/null || true
+            MVM_CMD+=( --hosts-file "$MVM_HOSTS_TMP" )
+        fi
+    fi
+    if [ -n "$PROTON" ]; then
+        MVM_CMD+=( --proton-dir "$PROTON" --prefix-dir "$CAP/compat" --prefix-mount /compat )
+    fi
+
+    # Translate bwrap mount/env arrays from all runtimes into microvm shares/env.
+    MVM_TAG_IDX=0
+    mvm_add_bwrap_args() {
+        local is_user_env="$1"; shift
+        local i=0 op src dst key val
+        local -a a=( "$@" )
+        while [ "$i" -lt "${#a[@]}" ]; do
+            op="${a[i]}"
+            case "$op" in
+                --clearenv) i=$((i + 1)) ;;
+                --setenv)
+                    key="${a[i+1]}"; val="${a[i+2]}"; i=$((i + 3))
+                    case "$key" in
+                        XDG_RUNTIME_DIR|WAYLAND_DISPLAY|DISPLAY) continue ;;
+                        # Proton's winewayland driver does not map windows over Sommelier;
+                        # keep Xwayland unless the user explicitly requested it via --env.
+                        PROTON_ENABLE_WAYLAND) [ "$is_user_env" = 1 ] || continue ;;
+                    esac
+                    MVM_CMD+=( --env "$key=$val" ) ;;
+                --ro-bind|--ro-bind-try)
+                    src="${a[i+1]}"; dst="${a[i+2]}"; i=$((i + 3))
+                    [ -e "$src" ] || continue
+                    case "$dst" in /game|/proton|/compat|"$HOME") continue ;; esac
+                    if [ -d "$src" ]; then
+                        [[ "$src" != *:* && "$dst" != *:* ]] || {
+                            echo "--microvm: path with ':' cannot be shared via virtiofs: $src -> $dst" >&2
+                            exit 1; }
+                        MVM_TAG_IDX=$((MVM_TAG_IDX + 1))
+                        MVM_CMD+=( --share-ro "ro$MVM_TAG_IDX:$src:$dst" )
+                    elif [ -f "$src" ]; then
+                        MVM_CMD+=( --bind-file-ro "$src:$dst" )
+                    fi ;;
+                --bind|--bind-try)
+                    src="${a[i+1]}"; dst="${a[i+2]}"; i=$((i + 3))
+                    [ -e "$src" ] || continue
+                    case "$dst" in /game|/proton|/compat|"$HOME") continue ;; esac
+                    if [ -d "$src" ]; then
+                        [[ "$src" != *:* && "$dst" != *:* ]] || {
+                            echo "--microvm: path with ':' cannot be shared via virtiofs: $src -> $dst" >&2
+                            exit 1; }
+                        MVM_TAG_IDX=$((MVM_TAG_IDX + 1))
+                        MVM_CMD+=( --share-rw "rw$MVM_TAG_IDX:$src:$dst" )
+                    fi ;;
+                --dir|--perms|--tmpfs) i=$((i + 2)) ;;
+                --symlink|--ro-bind-data) i=$((i + 3)) ;;
+                *) i=$((i + 1)) ;;
+            esac
+        done
+    }
+    mvm_add_bwrap_args 0 \
+        "${BASE_ENV[@]}" \
+        "${TOOLS_ARGS[@]}" \
+        "${EXTRA_RO[@]}" \
+        "${RO_FOLDER_ARGS[@]}" \
+        "${PROTON_ARGS[@]}" \
+        "${MKXP_ARGS[@]}" \
+        "${PGMMV_ARGS[@]}" \
+        "${RENPY_ARGS[@]}" \
+        "${GODOT_ARGS[@]}" \
+        "${KIRI_ARGS[@]}" \
+        "${SAVES_ARGS[@]}" \
+        "${DOTNET_ARGS[@]}" \
+        "${WITH_PROTON_ARGS[@]}" \
+        "${WINE_ENV_ARGS[@]}" \
+        "${MANGOHUD_ARGS[@]}"
+    # Apply user --env last so it wins inside the guest only.
+    mvm_add_bwrap_args 1 "${ENV_ARGS[@]}"
+
+    if [ -n "${SANDBOX_WARNING_BOUNDARY:-}" ]; then
+        boundary_size="$(stat -L -c %s /proc/self/fd/3 3>&2 2>/dev/null)" || boundary_size=0
+        printf '%s\n' "${boundary_size:-0}" > "$SANDBOX_WARNING_BOUNDARY" 2>/dev/null || true
+    fi
+    if [ "$DISCORD" != off ] && [ -z "$DISCORD_PID" ]; then
+        start_discord_helper detect || true
+    fi
+    PLAY_START="$(date +%s)"
+    if [ "$HEADLESS" = 1 ]; then
+        ( trap - INT QUIT; exec "${SCOPE[@]}" "${MVM_CMD[@]}" -- "$@" ) 18>&- &
+        BW=$!
+        wait "$BW" && rc=0 || rc=$?
+        BW=""
+    elif [ "$GS" = 1 ]; then
+        MVM_GS=( env WAYLAND_DISPLAY="$WL_HOST" gamescope "${GS_ARGS[@]}" )
+        [[ " ${GS_ARGS[*]} " == *" --expose-wayland "* ]] || MVM_GS+=( --expose-wayland )
+        [ "$HDR" != 1 ] || [[ " ${GS_ARGS[*]} " == *" --hdr-enabled "* ]] || MVM_GS+=( --hdr-enabled )
+        ( trap - INT QUIT; exec "${SCOPE[@]}" "${MVM_GS[@]}" -- /bin/sh -c '
+            set -eu
+            if [ -z "${WAYLAND_DISPLAY:-}" ] || [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+                echo "sandbox-game: gamescope did not expose a Wayland socket for --microvm" >&2
+                exit 1
+            fi
+            sock="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+            i=0
+            while [ ! -S "$sock" ] && [ "$i" -lt 100 ]; do
+                i=$((i + 1))
+                sleep 0.05
+            done
+            [ -S "$sock" ] || { echo "sandbox-game: gamescope socket missing: $sock" >&2; exit 1; }
+            sup="$1"; shift
+            exec "$sup" --wayland-socket "$sock" --xwayland --glamor "$@"
+        ' _ "${MVM_CMD[@]}" -- "$@" ) 18>&- &
+        BW=$!
+        wait "$BW" && rc=0 || rc=$?
+        BW=""
+    else
+        ( trap - INT QUIT; exec "${SCOPE[@]}" "${MVM_CMD[@]}" \
+            --wayland-socket "$WL_HOST" --xwayland --glamor -- "$@" ) 18>&- &
+        BW=$!
+        wait "$BW" && rc=0 || rc=$?
+        BW=""
+    fi
+    [ -z "$MVM_HOSTS_TMP" ] || rm -f -- "$MVM_HOSTS_TMP"
+    cleanup; trap - EXIT INT TERM HUP
+    if [ -n "$PROTON" ]; then keep_registry || true; fi
+    if [ -e "$CAP/.stopped" ]; then rm -f "$CAP/.stopped"; rc=0; fi
+    exit "$rc"
 fi
 
 # ---- a uid of its own ------------------------------------------------------

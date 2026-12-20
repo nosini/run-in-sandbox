@@ -21,9 +21,15 @@ Orchestrates independent host confinement domains for:
 """
 import argparse
 import array
+import ctypes
+import fcntl
+import ipaddress
+import json
 import os
 from pathlib import Path
+import re
 import selectors
+import shlex
 import shutil
 import signal
 import socket
@@ -34,7 +40,297 @@ import threading
 import time
 
 CTRL_VSOCK_PORT = 4401
+PULSE_VSOCK_PORT = 5002
+DISCORD_VSOCK_PORT = 5003
+ATTACH_VSOCK_PORT = 5004
 HANDSHAKE_TIMEOUT_S = 20.0
+
+NS_GET_USERNS = 0xB701
+CLONE_NEWUSER = 0x10000000
+CLONE_NEWNET = 0x40000000
+
+GUEST_NET_IP4 = "10.0.2.15"
+GUEST_NET_MASK4 = "255.255.255.0"
+GUEST_NET_GW4 = "10.0.2.2"
+GUEST_NET_IP6 = "fd00::15"
+GUEST_NET_PREFIX6 = 64
+GUEST_NET_GW6 = "fe80::1"
+
+
+class _Terminated(BaseException):
+    """Raised on SIGTERM so cleanup finally blocks run cleanly."""
+
+
+def proc_start_time(pid):
+    data = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+    rparen = data.rfind(")")
+    if rparen < 0:
+        return None
+    fields = data[rparen + 2:].split()
+    return int(fields[19]) if len(fields) > 19 else None
+
+
+def vm_records_dir():
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(rt) / "sandbox-vm"
+
+
+def build_host_net_policy(dns_addr, whole_lan, allowed_json):
+    """Build host-enforced IPv4/IPv6 ip-rule batches matching sandbox-game's NET_HELPER."""
+    ip_bin = shutil.which("ip") or next(
+        (p for p in ("/usr/sbin/ip", "/sbin/ip") if os.access(p, os.X_OK)),
+        None,
+    )
+    if not ip_bin:
+        fail("--net needs ip (iproute2)")
+
+    lan = bool(whole_lan)
+    block = {
+        4: ["0.0.0.0/8"] + ([] if lan else [
+            "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12",
+            "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32",
+        ]),
+        6: [] if lan else ["fc00::/7", "fe80::/10", "ff00::/8"],
+    }
+    host_addresses = {4: [], 6: []}
+    has_v6 = False
+    ether = set()
+    out = subprocess.run([ip_bin, "-j", "addr", "show"],
+                         capture_output=True, text=True, check=True).stdout
+    for link in json.loads(out):
+        if link.get("link_type") == "ether":
+            ether.add(link.get("ifname"))
+        loopback = link.get("link_type") == "loopback"
+        for a in link.get("addr_info", []):
+            if not a.get("prefixlen"):
+                continue
+            scope = a.get("scope")
+            if scope == "host" or loopback or scope not in ("global", "site", "link"):
+                continue
+            own = ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}")
+            host_addresses[own.version].append(str(own.ip))
+            if link.get("link_type") == "ether" and not lan and scope != "link":
+                block[own.version].append(str(own.network))
+            if own.version == 6 and scope == "global":
+                has_v6 = True
+    for ver in ((4, 6) if not lan else ()):
+        out = subprocess.run([ip_bin, "-j", f"-{ver}", "route", "show", "table", "all"],
+                             capture_output=True, text=True, check=True).stdout
+        for r in json.loads(out or "[]"):
+            if (r.get("dev") not in ether or r.get("type", "unicast") != "unicast"
+                    or r.get("table") == "local" or r.get("dst", "default") == "default"):
+                continue
+            net = ipaddress.ip_network(r["dst"], strict=False)
+            if net.prefixlen and "gateway" not in r:
+                block[ver].append(str(net))
+
+    dns_host = None
+    try:
+        with open("/etc/resolv.conf") as conf:
+            for line in conf:
+                words = line.split()
+                if words[:1] == ["nameserver"] and len(words) > 1:
+                    try:
+                        if ipaddress.ip_address(words[1]).version == 4:
+                            dns_host = words[1]
+                            break
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    dns_args = ["--dns-forward", dns_addr] + (["--dns-host", dns_host] if dns_host else [])
+
+    allowed = json.loads(allowed_json or "[]")
+    batches = {}
+    for ver, nets in block.items():
+        if ver == 6 and not has_v6:
+            continue
+        rules = ([f"rule add priority 90 to {dns_addr} ipproto {p} dport 53 lookup main"
+                  for p in ("udp", "tcp")] if ver == 4 else [])
+        rules += [f"rule add priority 94 to {a} prohibit"
+                  for a in dict.fromkeys(host_addresses[ver])]
+        for net, proto, ports in allowed:
+            if ipaddress.ip_network(net).version != ver:
+                continue
+            where = f"rule add priority 95 to {net}"
+            for p in ([proto] if proto else ["tcp", "udp"] if ports else [""]):
+                rules.append(where + (f" ipproto {p}" if p else "")
+                             + (f" dport {ports}" if ports else "") + " lookup main")
+        rules += [f"rule add priority 100 to {n} prohibit" for n in dict.fromkeys(nets)]
+        if rules:
+            batches[ver] = rules
+
+    return ip_bin, has_v6, dns_args, batches
+
+
+class HostPolicyNet:
+    """Host-side policy netns (pasta + ip-rules) running passt --fd outside VMM netns."""
+
+    def __init__(self, run_tmp, pasta_bin, pasta_pidfile, dns_addr, whole_lan, allowed_json):
+        self.passt_proc = None
+        self.pasta_pidfile = Path(pasta_pidfile) if pasta_pidfile else (run_tmp / "pasta.pid")
+        self.vmm_sock = None
+        self.has_v6 = False
+
+        passt_bin = shutil.which("passt")
+        if not passt_bin:
+            fail("--microvm --net needs passt (openSUSE: zypper in passt)")
+        if not pasta_bin:
+            pasta_bin = shutil.which("pasta")
+        if not pasta_bin or not os.access(pasta_bin, os.X_OK):
+            fail("--microvm --net needs pasta (openSUSE: zypper in passt)")
+
+        ip_bin, self.has_v6, dns_args, batches = build_host_net_policy(
+            dns_addr, whole_lan, allowed_json
+        )
+
+        passt_sock, self.vmm_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        ready_r, ready_w = os.pipe()
+        go_r, go_w = os.pipe()
+
+        passt_cmd = [
+            passt_bin,
+            "--foreground",
+            "--quiet",
+            "--fd", str(passt_sock.fileno()),
+            "-t", "none", "-u", "none",
+            "--map-host-loopback", "none",
+            "--map-guest-addr", "none",
+            "-a", GUEST_NET_IP4,
+            "-n", "24",
+            "-g", GUEST_NET_GW4,
+            "--dns-forward", dns_addr,
+            "--dns-host", dns_addr,
+        ]
+        if self.has_v6:
+            passt_cmd += ["-a", GUEST_NET_IP6, "-g", GUEST_NET_GW6]
+        else:
+            passt_cmd += ["-4"]
+
+        keeper_code = (
+            "import ctypes, json, os, sys\n"
+            "CLONE_NEWUSER, CLONE_NEWNET = 0x10000000, 0x40000000\n"
+            "uid, gid = os.getuid(), os.getgid()\n"
+            "ready_w, go_r = int(sys.argv[1]), int(sys.argv[2])\n"
+            "cmd = json.loads(sys.argv[3])\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "if libc.unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0:\n"
+            "    raise OSError(ctypes.get_errno(), 'unshare')\n"
+            "open('/proc/self/setgroups', 'w').write('deny\\n')\n"
+            "open('/proc/self/uid_map', 'w').write(f'0 {uid} 1\\n')\n"
+            "open('/proc/self/gid_map', 'w').write(f'0 {gid} 1\\n')\n"
+            "os.write(ready_w, b'READY\\n')\n"
+            "os.close(ready_w)\n"
+            "data = os.read(go_r, 16)\n"
+            "os.close(go_r)\n"
+            "if not data.startswith(b'GO'):\n"
+            "    sys.exit(1)\n"
+            "# Drop from uid 0 to non-root inside a child userns while staying in\n"
+            "# the same policy netns so passt can self-isolate without mapped nobody.\n"
+            "if libc.unshare(CLONE_NEWUSER) != 0:\n"
+            "    raise OSError(ctypes.get_errno(), 'unshare-child')\n"
+            "open('/proc/self/setgroups', 'w').write('deny\\n')\n"
+            "open('/proc/self/uid_map', 'w').write(f'{uid} 0 1\\n')\n"
+            "open('/proc/self/gid_map', 'w').write(f'{gid} 0 1\\n')\n"
+            "os.setresgid(gid, gid, gid)\n"
+            "os.setresuid(uid, uid, uid)\n"
+            "os.execv(cmd[0], cmd)\n"
+        )
+
+        os.set_inheritable(passt_sock.fileno(), True)
+        os.set_inheritable(ready_w, True)
+        os.set_inheritable(go_r, True)
+        try:
+            self.passt_proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", keeper_code,
+                 str(ready_w), str(go_r), json.dumps(passt_cmd)],
+                stdin=subprocess.DEVNULL,
+                pass_fds=(passt_sock.fileno(), ready_w, go_r),
+            )
+        finally:
+            passt_sock.close()
+            os.close(ready_w)
+            os.close(go_r)
+
+        try:
+            ready_data = os.read(ready_r, 64)
+            os.close(ready_r)
+            if not ready_data.startswith(b"READY"):
+                fail("policy network namespace setup failed before pasta")
+
+            net_fd = os.open(f"/proc/{self.passt_proc.pid}/ns/net", os.O_RDONLY)
+            user_fd = fcntl.ioctl(net_fd, NS_GET_USERNS)
+            libc = ctypes.CDLL(None, use_errno=True)
+
+            def enter(*namespaces):
+                def go():
+                    for fd, kind in namespaces:
+                        if libc.setns(fd, kind) != 0:
+                            raise OSError(ctypes.get_errno(), "setns")
+                return go
+
+            try:
+                pasta_cmd = [
+                    pasta_bin, "--quiet", "--config-net", "--netns-only",
+                    "--netns", f"/proc/{self.passt_proc.pid}/ns/net",
+                    "--no-netns-quit", "-P", str(self.pasta_pidfile),
+                    "-t", "none", "-u", "none", "-T", "none", "-U", "none",
+                    "--map-host-loopback", "none", "--map-guest-addr", "none",
+                    *dns_args,
+                ] + ([] if self.has_v6 else ["-4"])
+                pasta_run = subprocess.run(
+                    pasta_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    preexec_fn=enter((user_fd, CLONE_NEWUSER)),
+                    pass_fds=(user_fd,),
+                )
+                if pasta_run.stderr:
+                    sys.stderr.buffer.write(pasta_run.stderr)
+                if pasta_run.returncode != 0:
+                    fail(f"pasta failed with status {pasta_run.returncode}")
+
+                for ver, rules in batches.items():
+                    subprocess.run(
+                        [ip_bin, f"-{ver}", "-batch", "-"],
+                        input="\n".join(rules) + "\n",
+                        text=True,
+                        check=True,
+                        pass_fds=(user_fd, net_fd),
+                        preexec_fn=enter((user_fd, CLONE_NEWUSER), (net_fd, CLONE_NEWNET)),
+                    )
+            finally:
+                os.close(user_fd)
+                os.close(net_fd)
+
+            os.write(go_w, b"GO\n")
+            os.close(go_w)
+            go_w = -1
+        except BaseException:
+            if go_w >= 0:
+                try:
+                    os.close(go_w)
+                except OSError:
+                    pass
+            self.stop()
+            raise
+
+    def stop(self):
+        if self.vmm_sock is not None:
+            try:
+                self.vmm_sock.close()
+            except OSError:
+                pass
+            self.vmm_sock = None
+        terminate_proc(self.passt_proc)
+        self.passt_proc = None
+        try:
+            pid_txt = self.pasta_pidfile.read_text().strip()
+            if pid_txt.isdigit():
+                os.kill(int(pid_txt), signal.SIGTERM)
+        except OSError:
+            pass
 
 
 def fail(msg, code=1):
@@ -140,39 +436,81 @@ class ControlSeqpacketBridge:
                     pass
 
 
-def write_synthetic_etc(etc_dir, uid, gid):
+def write_synthetic_etc(etc_dir, uid, gid, guest_user="sandbox", guest_home="/home/sandbox",
+                        machine_id_file="", hosts_file="", enable_net=False,
+                        dns_addr="169.254.1.1", enable_pulse=False):
     etc_dir.mkdir(parents=True, exist_ok=True)
     (etc_dir / "passwd").write_text(
         f"root:x:0:0:root:/root:/bin/sh\n"
-        f"sandbox:x:{uid}:{gid}:sandbox:/home/sandbox:/bin/sh\n"
+        f"{guest_user}:x:{uid}:{gid}:{guest_user}:{guest_home}:/bin/sh\n"
     )
     (etc_dir / "group").write_text(
         f"root:x:0:\n"
-        f"sandbox:x:{gid}:\n"
+        f"{guest_user}:x:{gid}:\n"
     )
-    (etc_dir / "hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
-    (etc_dir / "hostname").write_text("sandbox\n")
-    (etc_dir / "machine-id").write_text("0123456789abcdef0123456789abcdef\n")
-    (etc_dir / "nsswitch.conf").write_text("passwd: files\ngroup: files\nhosts: files\n")
-    # Provide ld.so.cache if available on host so dynamic binaries find /usr/lib64 fast.
-    host_ldcache = Path("/etc/ld.so.cache")
-    if host_ldcache.is_file():
-        shutil.copy2(host_ldcache, etc_dir / "ld.so.cache")
-    host_localtime = Path("/etc/localtime")
-    if host_localtime.is_file():
-        shutil.copy2(host_localtime, etc_dir / "localtime")
-    host_os_release = Path("/etc/os-release")
-    if host_os_release.is_file():
-        shutil.copy2(host_os_release, etc_dir / "os-release")
-    host_fonts = Path("/etc/fonts")
-    if host_fonts.is_dir():
-        shutil.copytree(host_fonts, etc_dir / "fonts", symlinks=True, dirs_exist_ok=True)
+    if hosts_file and os.path.isfile(hosts_file):
+        shutil.copy2(hosts_file, etc_dir / "hosts")
+    else:
+        (etc_dir / "hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
+    (etc_dir / "hostname").write_text("localhost\n")
+    if machine_id_file and os.path.isfile(machine_id_file):
+        shutil.copy2(machine_id_file, etc_dir / "machine-id")
+    else:
+        (etc_dir / "machine-id").write_text("0123456789abcdef0123456789abcdef\n")
+    hosts_nss = "files dns" if enable_net else "files"
+    (etc_dir / "nsswitch.conf").write_text(
+        f"passwd: files\ngroup: files\nhosts: {hosts_nss}\nprotocols: files\nservices: files\n"
+    )
+    if enable_net:
+        (etc_dir / "resolv.conf").write_text(f"nameserver {dns_addr}\n")
+    if enable_pulse:
+        pulse_dir = etc_dir / "pulse"
+        pulse_dir.mkdir(parents=True, exist_ok=True)
+        (pulse_dir / "client.conf").write_text("enable-shm = no\nautospawn = no\n")
+    # Copy only safe public TLS/font/system metadata (never /etc/ssl/private).
+    for fname in ("ld.so.cache", "localtime", "os-release", "protocols",
+                  "services", "host.conf", "gai.conf",
+                  "ssl/cert.pem", "ssl/ca-bundle.pem", "ssl/openssl.cnf",
+                  "pki/tls/cert.pem", "pki/tls/openssl.cnf"):
+        hp = Path("/etc") / fname
+        if hp.is_symlink():
+            dst = etc_dir / fname
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.exists() and not dst.is_symlink():
+                dst.symlink_to(os.readlink(hp))
+        elif hp.is_file():
+            dst = etc_dir / fname
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(hp, dst)
+    for dname in ("fonts", "ssl/certs", "pki/tls/certs", "pki/ca-trust",
+                  "ca-certificates", "crypto-policies"):
+        hd = Path("/etc") / dname
+        if hd.is_symlink():
+            dst = etc_dir / dname
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.exists() and not dst.is_symlink():
+                dst.symlink_to(os.readlink(hd))
+        elif hd.is_dir():
+            dst = etc_dir / dname
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copytree(hd, dst, symlinks=True,
+                                ignore_dangling_symlinks=True, dirs_exist_ok=True)
+            except shutil.Error:
+                pass
 
 
-def prepare_guest_root(stage_dir, uid, gid, manifest_lines, mount_targets=()):
+def prepare_guest_root(stage_dir, uid, gid, manifest_lines, mount_targets=(),
+                       guest_user="sandbox", guest_home="/home/sandbox",
+                       machine_id_file="", hosts_file="", ro_files=(),
+                       enable_net=False, dns_addr="169.254.1.1", enable_pulse=False):
     for d in ("dev", "proc", "sys", "tmp", "run", "usr", "etc", "game",
-              "home", "home/sandbox", "helpers", "var"):
+              "home", "helpers", "var"):
         (stage_dir / d).mkdir(parents=True, exist_ok=True)
+    home_rel = guest_home.lstrip("/")
+    if not home_rel or ".." in Path(home_rel).parts:
+        fail(f"invalid --guest-home: {guest_home!r}", 2)
+    (stage_dir / home_rel).mkdir(parents=True, exist_ok=True)
     for target in mount_targets:
         rel = target.lstrip("/")
         if not rel or ".." in Path(rel).parts:
@@ -184,7 +522,18 @@ def prepare_guest_root(stage_dir, uid, gid, manifest_lines, mount_targets=()):
         lp = stage_dir / link
         if not lp.exists() and not lp.is_symlink():
             lp.symlink_to(target)
-    write_synthetic_etc(stage_dir / "etc", uid, gid)
+    write_synthetic_etc(stage_dir / "etc", uid, gid,
+                        guest_user=guest_user, guest_home=guest_home,
+                        machine_id_file=machine_id_file, hosts_file=hosts_file,
+                        enable_net=enable_net, dns_addr=dns_addr,
+                        enable_pulse=enable_pulse)
+    for host_file, guest_path in ro_files:
+        rel = guest_path.lstrip("/")
+        if not rel or ".." in Path(rel).parts:
+            fail(f"invalid --bind-file-ro guest path: {guest_path!r}", 2)
+        dst = stage_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(host_file, dst)
     (stage_dir / "etc" / "sandbox-vm-manifest").write_bytes(
         b"".join(line.encode("utf-8") + b"\x00" for line in manifest_lines)
     )
@@ -302,7 +651,9 @@ def start_confined_render_server(repo_root, rs_sock_fd, cache_dir, seccomp_bpf,
 
 def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_root,
                        helpers_dir, shares_ro, shares_rw, ctrl_sock, wayland_sock,
-                       vmm_xdg_dir, vcpus, ram_mib, gpu_shm_mib, rs_vmm_fd, log_level):
+                       vmm_xdg_dir, vcpus, ram_mib, gpu_shm_mib, rs_vmm_fd, log_level,
+                       pulse_sock=None, discord_sock=None, attach_dir=None, attach_sock=None,
+                       net_vmm_fd=-1, net_mac=""):
     landlock = str(repo_root / "sandbox-landlock")
     if not os.path.exists("/dev/kvm"):
         fail("/dev/kvm is not available")
@@ -398,11 +749,31 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
         ll_cmd += ["--unix-connect", vmm_sock_path]
         vmm_env["WAYLAND_DISPLAY"] = sock_name
 
+    if pulse_sock:
+        bwrap_cmd += ["--ro-bind", pulse_sock, pulse_sock]
+        ll_cmd += ["--unix-connect", pulse_sock]
+        vmm_args += ["--vsock-port", f"{PULSE_VSOCK_PORT}:{pulse_sock}"]
+
+    if discord_sock:
+        bwrap_cmd += ["--ro-bind", discord_sock, discord_sock]
+        ll_cmd += ["--unix-connect", discord_sock]
+        vmm_args += ["--vsock-port", f"{DISCORD_VSOCK_PORT}:{discord_sock}"]
+
+    if attach_dir and attach_sock:
+        bwrap_cmd += ["--bind", str(attach_dir), str(attach_dir)]
+        ll_cmd += ["--rw", str(attach_dir)]
+        vmm_args += ["--vsock-listen", f"{ATTACH_VSOCK_PORT}:{attach_sock}"]
+
     pass_fds = []
     if gpu_shm_mib > 0:
         os.set_inheritable(rs_vmm_fd, True)
         pass_fds.append(rs_vmm_fd)
         vmm_args += ["--gpu-shm-mib", str(gpu_shm_mib), "--render-server-fd", str(rs_vmm_fd)]
+
+    if net_vmm_fd >= 0 and net_mac:
+        os.set_inheritable(net_vmm_fd, True)
+        pass_fds.append(net_vmm_fd)
+        vmm_args += ["--net-fd", f"{net_vmm_fd}:{net_mac}"]
 
     full_cmd = bwrap_cmd + ["--"] + ll_cmd + ["--"] + vmm_args
     # Keep stdin detached from the host TTY so libkrun's serial console never
@@ -460,14 +831,18 @@ def find_sommelier(explicit_path):
     fail("sommelier not found (run microvm/build-sommelier.sh or pass --sommelier PATH)")
 
 
-def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proton):
-    """Write a minimal read-only guest session wrapper for Sommelier and/or Proton."""
+def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proton,
+                        prefix_mount="/prefix", tmp_ro_links=(),
+                        use_pulse=False, use_discord=False, use_attach=False):
+    """Write a minimal read-only guest session wrapper for Sommelier, Proton, and guest agent."""
     glamor_flag = " --glamor" if use_glamor else ""
+    use_agent = bool(use_pulse or use_discord or use_attach)
     lines = [
         "#!/bin/sh",
         "set -eu",
         "SOM_WL_PID=''",
         "SOM_X11_PID=''",
+        "AGENT_PID=''",
         "cleanup() {",
         "    rc=$?",
     ]
@@ -477,11 +852,13 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
             '    for c in /proton/files/bin/wineserver /proton/dist/bin/wineserver; do',
             '        if [ -x "$c" ]; then WS="$c"; break; fi',
             '    done',
-            '    if [ -n "$WS" ] && [ -d /prefix/pfx ]; then',
-            '        WINEPREFIX=/prefix/pfx "$WS" -w 2>/dev/null || true',
+            f'    PFX="${{STEAM_COMPAT_DATA_PATH:-{prefix_mount}}}/pfx"',
+            '    if [ -n "$WS" ] && [ -d "$PFX" ]; then',
+            '        WINEPREFIX="$PFX" "$WS" -w 2>/dev/null || true',
             '    fi',
         ]
     lines += [
+        '    if [ -n "$AGENT_PID" ]; then kill "$AGENT_PID" 2>/dev/null || true; wait "$AGENT_PID" 2>/dev/null || true; fi',
         '    if [ -n "$SOM_X11_PID" ]; then kill "$SOM_X11_PID" 2>/dev/null || true; wait "$SOM_X11_PID" 2>/dev/null || true; fi',
         '    if [ -n "$SOM_WL_PID" ]; then kill "$SOM_WL_PID" 2>/dev/null || true; wait "$SOM_WL_PID" 2>/dev/null || true; fi',
         '    exit "$rc"',
@@ -490,6 +867,12 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
         "mkdir -p /tmp/xdg-runtime && chmod 700 /tmp/xdg-runtime",
         "export XDG_RUNTIME_DIR=/tmp/xdg-runtime",
     ]
+    for helper_path, guest_path in tmp_ro_links:
+        gdir = os.path.dirname(guest_path)
+        lines += [
+            f"mkdir -p {shlex.quote(gdir)}",
+            f"ln -snf {shlex.quote(helper_path)} {shlex.quote(guest_path)}",
+        ]
     if use_sommelier:
         lines += [
             "/helpers/sommelier --parent --virtgpu-channel --enable-linux-dmabuf "
@@ -523,6 +906,31 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
             "    exit 1",
             "fi",
             "export DISPLAY=:0",
+        ]
+    if use_agent:
+        agent_cmd = ["python3", "-I", "/helpers/sandbox-vm-guest-agent",
+                     "--ready-file", "/tmp/xdg-runtime/.agent-ready"]
+        if use_pulse:
+            agent_cmd += ["--pulse-socket", "/tmp/xdg-runtime/pulse/native",
+                          "--pulse-port", str(PULSE_VSOCK_PORT)]
+        if use_discord:
+            agent_cmd += ["--discord-socket", "/tmp/xdg-runtime/discord-ipc-0",
+                          "--discord-port", str(DISCORD_VSOCK_PORT)]
+        if use_attach:
+            agent_cmd += ["--attach-port", str(ATTACH_VSOCK_PORT)]
+        lines += [
+            "rm -f /tmp/xdg-runtime/.agent-ready",
+            f"{shlex.join(agent_cmd)} &",
+            "AGENT_PID=$!",
+            "i=0",
+            'while [ ! -f /tmp/xdg-runtime/.agent-ready ] && [ "$i" -lt 100 ]; do',
+            "    i=$((i + 1))",
+            "    sleep 0.05",
+            "done",
+            'if [ ! -f /tmp/xdg-runtime/.agent-ready ]; then',
+            '    echo "sandbox-vm: guest agent did not become ready" >&2',
+            "    exit 1",
+            "fi",
         ]
     lines += [
         '"$@"',
@@ -579,9 +987,41 @@ def main():
     p.add_argument("--proton-dir", default="",
                    help="Host Proton directory (mounted via disposable fuse-overlayfs at /proton)")
     p.add_argument("--prefix-dir", default="",
-                   help="Writable Proton/Wine compatdata directory mounted at /prefix")
+                   help="Writable Proton/Wine compatdata directory mounted at --prefix-mount")
     p.add_argument("--prefix-lower", default="",
-                   help="Read-only Proton/Wine compatdata mounted via disposable fuse-overlayfs at /prefix (source untouched)")
+                   help="Read-only Proton/Wine compatdata mounted via disposable fuse-overlayfs at --prefix-mount (source untouched)")
+    p.add_argument("--prefix-mount", default="/prefix",
+                   help="Guest mount path for Proton compatdata (default: /prefix; sandbox-game uses /compat)")
+    p.add_argument("--guest-home", default="/home/sandbox",
+                   help="Guest home directory path (default: /home/sandbox)")
+    p.add_argument("--guest-user", default="sandbox",
+                   help="Guest username for synthetic /etc/passwd (default: sandbox)")
+    p.add_argument("--machine-id-file", default="",
+                   help="Host file copied to synthetic guest /etc/machine-id")
+    p.add_argument("--hosts-file", default="",
+                   help="Host file copied to synthetic guest /etc/hosts")
+    p.add_argument("--bind-file-ro", action="append", default=[],
+                   help="HOST_FILE:GUEST_PATH read-only single file staged into guest root (repeatable)")
+    p.add_argument("--name", default="",
+                   help="Sandbox name (enables host launch record and sandbox-attach over vsock)")
+    p.add_argument("--pulse-socket", default="",
+                   help="Host playback-only sandbox-pulse socket bridged over vsock")
+    p.add_argument("--discord-socket", default="",
+                   help="Host filtered Discord IPC socket bridged over vsock")
+    p.add_argument("--net", action="store_true",
+                   help="Enable host-enforced networking via pasta + passt --fd")
+    p.add_argument("--net-mac", default="52:54:00:12:34:56",
+                   help="Guest virtio-net MAC address when --net is set")
+    p.add_argument("--net-pasta-bin", default="",
+                   help="Path to per-game pasta binary for host policy netns")
+    p.add_argument("--net-pasta-pidfile", default="",
+                   help="PID file for per-game pasta process")
+    p.add_argument("--net-dns-addr", default="169.254.1.1",
+                   help="DNS forwarder address inside policy netns and guest /etc/resolv.conf")
+    p.add_argument("--net-lan", action="store_true",
+                   help="Allow LAN networks (host addresses remain blocked)")
+    p.add_argument("--net-allow-lan", default="[]",
+                   help="JSON array of [net, proto, ports] LAN allow rules")
     p.add_argument("--uid", type=int, default=1000)
     p.add_argument("--gid", type=int, default=1000)
     p.add_argument("--workdir", default="/")
@@ -599,10 +1039,18 @@ def main():
         cmd = cmd[1:]
     if not cmd:
         fail("no guest command specified (pass -- CMD [ARGS...])", 2)
+    if args.name:
+        if (not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]*", args.name)
+                or args.name in (".", "..", ".locks")):
+            fail(f"invalid --name: {args.name!r}", 2)
     if args.gpu_shm_mib > 0 and args.skip_gpu_probe:
         fail("--skip-gpu-probe is not permitted when GPU is enabled", 2)
     if args.xwayland and not args.wayland_socket:
         fail("--xwayland requires --wayland-socket", 2)
+    if args.gpu_shm_mib > 0 and not args.render_node and not args.allow_lavapipe:
+        nodes = sorted(Path("/dev/dri").glob("renderD*"))
+        if nodes:
+            args.render_node = str(nodes[0])
 
     sommelier_bin = find_sommelier(args.sommelier) if args.wayland_socket else None
 
@@ -612,10 +1060,22 @@ def main():
     init_bin = microvm_dir / "sandbox-vm-init"
     probe_bin = microvm_dir / "sandbox-vm-gpu-probe"
     initramfs_tool = microvm_dir / "sandbox-vm-initramfs"
+    guest_agent_bin = microvm_dir / "sandbox-vm-guest-agent"
 
     for req in (vmm_bin, init_bin, probe_bin, initramfs_tool):
         if not req.is_file():
             fail(f"missing {req} (run 'make -C microvm all')")
+
+    use_attach = bool(args.name)
+    pulse_sock = os.path.realpath(args.pulse_socket) if args.pulse_socket else None
+    discord_sock = os.path.realpath(args.discord_socket) if args.discord_socket else None
+    if pulse_sock and not os.path.exists(pulse_sock):
+        fail(f"Pulse socket not found: {pulse_sock}")
+    if discord_sock and not os.path.exists(discord_sock):
+        fail(f"Discord socket not found: {discord_sock}")
+    use_agent = bool(use_attach or pulse_sock or discord_sock)
+    if use_agent and not guest_agent_bin.is_file():
+        fail(f"missing {guest_agent_bin}")
 
     kver = os.uname().release
     kernel_path = Path(f"/usr/lib/modules/{kver}/vmlinuz")
@@ -639,12 +1099,21 @@ def main():
     ctrl_srv = None
     vmm_pair = None
     rs_pair = None
+    policy_net = None
+    attach_dir = None
+    attach_sock = None
+    record_path = None
+
+    def _on_sigterm(_signum, _frame):
+        raise _Terminated()
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     try:
         stage_root = run_tmp / "root"
         helpers_dir = run_tmp / "helpers"
         vmm_xdg_dir = run_tmp / "vmm-xdg"
-        cache_dir = run_tmp / "venus-cache"
+        cache_dir = (Path(args.capture_dir).resolve() / "venus-cache") if args.capture_dir else (run_tmp / "venus-cache")
         helpers_dir.mkdir(mode=0o755)
         vmm_xdg_dir.mkdir(mode=0o755)
         shutil.copy2(probe_bin, helpers_dir / "sandbox-vm-gpu-probe")
@@ -652,6 +1121,19 @@ def main():
         if sommelier_bin:
             shutil.copy2(sommelier_bin, helpers_dir / "sommelier")
             os.chmod(helpers_dir / "sommelier", 0o755)
+        if use_agent:
+            shutil.copy2(guest_agent_bin, helpers_dir / "sandbox-vm-guest-agent")
+            os.chmod(helpers_dir / "sandbox-vm-guest-agent", 0o755)
+
+        if use_attach:
+            rec_dir = vm_records_dir()
+            rec_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(rec_dir, 0o700)
+            attach_dir = rec_dir / f"a-{os.getpid()}"
+            attach_dir.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(attach_dir, 0o700)
+            attach_sock = attach_dir / "s"
+            record_path = rec_dir / f"{args.name}.json"
 
         # If Wayland forwarding is enabled, create a placeholder file inside
         # vmm_xdg_dir so bwrap --ro-bind can mount the single socket over it
@@ -703,9 +1185,9 @@ def main():
                 cap_home = cap / "home"
                 cap_home.mkdir(parents=True, exist_ok=True)
                 shares_rw.append(("home", str(cap_home)))
-                manifest.append("mount_rw=home:/home/sandbox")
+                manifest.append(f"mount_rw=home:{args.guest_home}")
 
-        # Optional disposable Proton overlay (/proton) and prefix (/prefix).
+        # Optional disposable Proton overlay (/proton) and prefix (--prefix-mount).
         extra_mount_targets = []
         if args.proton_dir:
             proton_lower = Path(args.proton_dir).resolve()
@@ -741,15 +1223,16 @@ def main():
                 pfx = run_tmp / "prefix"
             pfx.mkdir(parents=True, exist_ok=True)
             shares_rw.append(("prefix", str(pfx)))
-            manifest.append("mount_rw=prefix:/prefix")
-            extra_mount_targets.append("/prefix")
+            manifest.append(f"mount_rw=prefix:{args.prefix_mount}")
+            extra_mount_targets.append(args.prefix_mount)
 
         if args.home_dir:
             hdir = Path(args.home_dir).resolve()
             hdir.mkdir(parents=True, exist_ok=True)
             shares_rw.append(("home", str(hdir)))
-            manifest.append("mount_rw=home:/home/sandbox")
+            manifest.append(f"mount_rw=home:{args.guest_home}")
 
+        has_tools = False
         for spec in args.share_ro:
             parts = spec.split(":", 2)
             if len(parts) != 3:
@@ -757,6 +1240,16 @@ def main():
             shares_ro.append((parts[0], os.path.realpath(parts[1])))
             manifest.append(f"mount_ro={parts[0]}:{parts[2]}")
             extra_mount_targets.append(parts[2])
+            if parts[2] == "/tools":
+                has_tools = True
+
+        # Share distro CA certificate store outside /etc (e.g. openSUSE) read-only.
+        if os.path.isdir("/var/lib/ca-certificates") and not any(
+            t == "/var/lib/ca-certificates" for t in extra_mount_targets
+        ):
+            shares_ro.append(("cacerts", os.path.realpath("/var/lib/ca-certificates")))
+            manifest.append("mount_ro=cacerts:/var/lib/ca-certificates")
+            extra_mount_targets.append("/var/lib/ca-certificates")
 
         for spec in args.share_rw:
             parts = spec.split(":", 2)
@@ -766,8 +1259,43 @@ def main():
             manifest.append(f"mount_rw={parts[0]}:{parts[2]}")
             extra_mount_targets.append(parts[2])
 
+        if args.net:
+            policy_net = HostPolicyNet(
+                run_tmp, args.net_pasta_bin, args.net_pasta_pidfile,
+                args.net_dns_addr, args.net_lan, args.net_allow_lan,
+            )
+            manifest += [
+                f"net_ip4={GUEST_NET_IP4}",
+                f"net_mask4={GUEST_NET_MASK4}",
+                f"net_gw4={GUEST_NET_GW4}",
+            ]
+            if policy_net.has_v6:
+                ip6_hex = ipaddress.IPv6Address(GUEST_NET_IP6).packed.hex()
+                gw6_hex = ipaddress.IPv6Address(GUEST_NET_GW6).packed.hex()
+                manifest += [
+                    f"net_ip6={ip6_hex}/{GUEST_NET_PREFIX6}",
+                    f"net_gw6={gw6_hex}",
+                ]
+
         if args.gpu_shm_mib > 0:
             manifest.append("gpu_probe=/helpers/sandbox-vm-gpu-probe")
+
+        stage_ro_files = []
+        tmp_ro_links = []
+        for idx, spec in enumerate(args.bind_file_ro):
+            parts = spec.split(":", 1)
+            if len(parts) != 2 or not parts[0] or not parts[1].startswith("/"):
+                fail(f"invalid --bind-file-ro '{spec}' (expected HOST_FILE:GUEST_PATH)", 2)
+            hpath = os.path.realpath(parts[0])
+            if not os.path.isfile(hpath):
+                fail(f"--bind-file-ro source not a file: {hpath}", 2)
+            gpath = parts[1]
+            if gpath.startswith(("/tmp/", "/run/")):
+                staged_name = f"rofile-{idx}-{os.path.basename(hpath)}"
+                shutil.copy2(hpath, helpers_dir / staged_name)
+                tmp_ro_links.append((f"/helpers/{staged_name}", gpath))
+            else:
+                stage_ro_files.append((hpath, gpath))
 
         # Default guest environment + user --env applied exclusively inside guest.
         vk_icds = [
@@ -778,8 +1306,13 @@ def main():
         ] or ["/usr/share/vulkan/icd.d/virtio_icd.x86_64.json"]
         guest_env = [
             "PATH=/usr/bin:/bin",
-            "HOME=/home/sandbox",
-            "XDG_CACHE_HOME=/home/sandbox/.cache",
+            f"HOME={args.guest_home}",
+            f"USER={args.guest_user}",
+            f"LOGNAME={args.guest_user}",
+            f"XDG_CONFIG_HOME={args.guest_home}/.config",
+            f"XDG_DATA_HOME={args.guest_home}/.local/share",
+            f"XDG_CACHE_HOME={args.guest_home}/.cache",
+            f"XDG_STATE_HOME={args.guest_home}/.local/state",
             "XDG_RUNTIME_DIR=/run",
             f"VK_DRIVER_FILES={':'.join(vk_icds)}",
         ]
@@ -788,22 +1321,39 @@ def main():
             guest_env.append("MESA_LOADER_DRIVER_OVERRIDE=zink")
         if args.proton_dir:
             guest_env += [
-                "STEAM_COMPAT_DATA_PATH=/prefix",
-                "STEAM_COMPAT_CLIENT_INSTALL_PATH=/prefix",
+                f"STEAM_COMPAT_DATA_PATH={args.prefix_mount}",
+                f"STEAM_COMPAT_CLIENT_INSTALL_PATH={args.prefix_mount}",
                 "STEAM_COMPAT_INSTALL_PATH=/game",
                 "UMU_ID=umu-default",
                 "PROTON_USE_NTSYNC=1",
             ]
+        if pulse_sock:
+            guest_env += [
+                "PULSE_SERVER=unix:/tmp/xdg-runtime/pulse/native",
+                "PULSE_CLIENTCONFIG=/etc/pulse/client.conf",
+            ]
         guest_env.extend(args.env)
+        # Deduplicate keeping the last assignment for each KEY: execve/getenv
+        # returns the first matching entry in envp, so later --env overrides
+        # must replace earlier defaults rather than sit behind them.
+        env_map = {}
         for kv in guest_env:
             if "\x00" in kv or "=" not in kv:
                 fail(f"invalid guest --env entry: {kv!r}", 2)
-            manifest.append(f"env={kv}")
+            k, v = kv.split("=", 1)
+            env_map[k] = v
+        for k, v in env_map.items():
+            manifest.append(f"env={k}={v}")
 
-        if sommelier_bin or args.proton_dir:
+        if sommelier_bin or args.proton_dir or tmp_ro_links or use_agent:
             wrapper = helpers_dir / "guest-run.sh"
             write_guest_wrapper(wrapper, bool(sommelier_bin), args.xwayland,
-                                args.glamor, bool(args.proton_dir))
+                                args.glamor, bool(args.proton_dir),
+                                prefix_mount=args.prefix_mount,
+                                tmp_ro_links=tmp_ro_links,
+                                use_pulse=bool(pulse_sock),
+                                use_discord=bool(discord_sock),
+                                use_attach=use_attach)
             exec_cmd = ["/helpers/guest-run.sh", *cmd]
         else:
             exec_cmd = cmd
@@ -814,7 +1364,11 @@ def main():
                 fail("NUL bytes in guest arguments are not supported", 2)
             manifest.append(f"arg={a}")
 
-        prepare_guest_root(stage_root, args.uid, args.gid, manifest, extra_mount_targets)
+        prepare_guest_root(stage_root, args.uid, args.gid, manifest, extra_mount_targets,
+                           guest_user=args.guest_user, guest_home=args.guest_home,
+                           machine_id_file=args.machine_id_file, hosts_file=args.hosts_file,
+                           ro_files=stage_ro_files, enable_net=args.net,
+                           dns_addr=args.net_dns_addr, enable_pulse=bool(pulse_sock))
 
         # Control vsock host Unix listener (0600).
         ctrl_sock = run_tmp / "ctrl.sock"
@@ -845,12 +1399,19 @@ def main():
             helpers_dir, shares_ro, shares_rw, ctrl_sock, wayland_sock,
             vmm_xdg_dir, args.vcpus, args.ram_mib, args.gpu_shm_mib,
             rs_vmm_fd, args.log_level,
+            pulse_sock=pulse_sock, discord_sock=discord_sock,
+            attach_dir=attach_dir, attach_sock=attach_sock,
+            net_vmm_fd=(policy_net.vmm_sock.fileno() if policy_net is not None else -1),
+            net_mac=args.net_mac,
         )
         if vmm_pair is not None:
             vmm_pair[1].close()
+        if policy_net is not None and policy_net.vmm_sock is not None:
+            policy_net.vmm_sock.close()
+            policy_net.vmm_sock = None
 
         # Positive startup handshake before authorizing workload execution.
-        # Poll in short slices so an early VMM or render-server exit fails fast.
+        # Poll in short slices so an early VMM, render-server, or passt exit fails fast.
         ctrl_srv.settimeout(0.1)
         deadline = time.monotonic() + HANDSHAKE_TIMEOUT_S
         conn = None
@@ -859,6 +1420,8 @@ def main():
                 fail(f"VMM exited early with status {vmm_proc.returncode} before handshake")
             if rs_proc is not None and rs_proc.poll() is not None:
                 fail(f"external virgl_render_server exited early with status {rs_proc.returncode}")
+            if policy_net is not None and policy_net.passt_proc is not None and policy_net.passt_proc.poll() is not None:
+                fail(f"passt exited early with status {policy_net.passt_proc.returncode}")
             if time.monotonic() >= deadline:
                 fail("timed out waiting for guest startup handshake")
             try:
@@ -889,7 +1452,29 @@ def main():
                 if line != "BOOT_READY":
                     fail(f"unexpected guest boot handshake: {line!r}")
 
+            if policy_net is not None and policy_net.passt_proc is not None and policy_net.passt_proc.poll() is not None:
+                fail(f"passt exited early with status {policy_net.passt_proc.returncode}")
+
             f.write(b"PROCEED\n")
+
+            if record_path is not None:
+                rec = {
+                    "name": args.name,
+                    "supervisor_pid": os.getpid(),
+                    "supervisor_start": proc_start_time(os.getpid()),
+                    "vmm_pid": vmm_proc.pid,
+                    "vmm_start": proc_start_time(vmm_proc.pid),
+                    "capture_dir": str(Path(args.capture_dir).resolve()) if args.capture_dir else "",
+                    "proton": bool(args.proton_dir),
+                    "has_tools": has_tools,
+                    "attach_sock": str(attach_sock),
+                    "guest_home": args.guest_home,
+                }
+                tmp_rec = record_path.with_suffix(".json.tmp")
+                fd = os.open(str(tmp_rec), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as rf:
+                    json.dump(rec, rf)
+                os.replace(tmp_rec, record_path)
 
             # Wait for guest EXIT code (unlimited timeout while workload runs).
             conn.settimeout(None)
@@ -909,8 +1494,17 @@ def main():
         sys.exit(guest_rc)
     except KeyboardInterrupt:
         sys.exit(130)
+    except _Terminated:
+        sys.exit(143)
     finally:
+        if record_path is not None:
+            try:
+                record_path.unlink()
+            except OSError:
+                pass
         terminate_proc(vmm_proc)
+        if policy_net is not None:
+            policy_net.stop()
         if bridge is not None:
             bridge.stop()
         terminate_proc(rs_proc)
@@ -919,6 +1513,8 @@ def main():
                 ctrl_srv.close()
             except OSError:
                 pass
+        if attach_dir is not None:
+            shutil.rmtree(attach_dir, ignore_errors=True)
         for mp in reversed(fuse_mounts):
             subprocess.run(["fusermount3", "-u", str(mp)],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

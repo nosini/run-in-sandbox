@@ -932,6 +932,10 @@ PY
         # As cfg_wayland_x11: split display goes with the file that chose the display.
         if own.keys() & {"wayland", "gamescope", "host_x11"}:
             defaults.pop("wayland_x11", None)
+        # As cfg_isolation: isolation and legacy virtual_gpu resolve per scope.
+        if own.keys() & {"isolation", "virtual_gpu"}:
+            defaults.pop("isolation", None)
+            defaults.pop("virtual_gpu", None)
         return {**defaults, **own}
 
     def uid_backend(self, name):

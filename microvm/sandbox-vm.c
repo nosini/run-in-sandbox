@@ -35,7 +35,26 @@ struct share_spec {
 struct vsock_spec {
     uint32_t port;
     char *path;
+    bool listen;
 };
+
+static bool parse_mac(const char *s, uint8_t mac[6]) {
+    if (!s || strlen(s) != 17) return false;
+    for (int i = 0; i < 6; i++) {
+        if (i > 0 && s[i * 3 - 1] != ':') return false;
+        unsigned int val = 0;
+        for (int j = 0; j < 2; j++) {
+            char c = s[i * 3 + j];
+            val <<= 4;
+            if (c >= '0' && c <= '9') val |= (unsigned int)(c - '0');
+            else if (c >= 'a' && c <= 'f') val |= (unsigned int)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') val |= (unsigned int)(c - 'A' + 10);
+            else return false;
+        }
+        mac[i] = (uint8_t)val;
+    }
+    return true;
+}
 
 static void die_krun(const char *what, int32_t rc) {
     int err = rc < 0 ? -rc : rc;
@@ -56,8 +75,10 @@ static void usage(void) {
         "  --share-rw TAG:PATH     Read-write virtiofs share (repeatable)\n"
         "  --gpu-shm-mib N         Enable Venus-only virtio-gpu with N MiB host-visible window\n"
         "  --render-server-fd FD   Required with --gpu-shm-mib: external virgl_render_server fd\n"
-        "  --vsock-port PORT:PATH  Explicit host Unix socket backed vsock port (repeatable)\n"
-        "  --log-level N           libkrun log level 0..5 (default: 2)\n");
+        "  --vsock-port PORT:PATH   Guest-to-host vsock port backed by Unix socket (repeatable)\n"
+        "  --vsock-listen PORT:PATH Host-to-guest vsock listener socket created by libkrun (repeatable)\n"
+        "  --net-fd FD:MAC          Enable virtio-net over connected unixstream FD (e.g. passt --fd)\n"
+        "  --log-level N            libkrun log level 0..5 (default: 2)\n");
     exit(2);
 }
 
@@ -99,6 +120,8 @@ int main(int argc, char **argv) {
     uint32_t ram_mib = 2048;
     uint64_t gpu_shm_mib = 0;
     int render_server_fd = -1;
+    int net_fd = -1;
+    uint8_t net_mac[6] = { 0 };
     uint32_t log_level = 2;
 
     struct share_spec shares[MAX_SHARES];
@@ -152,14 +175,17 @@ int main(int argc, char **argv) {
                 return 2;
             }
             render_server_fd = (int)fd;
-        } else if (strcmp(argv[i], "--vsock-port") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "--vsock-port") == 0 ||
+                    strcmp(argv[i], "--vsock-listen") == 0) && i + 1 < argc) {
+            const char *opt = argv[i];
+            bool is_listen = strcmp(opt, "--vsock-listen") == 0;
             if (n_vsocks >= MAX_VSOCK_PORTS) {
                 fprintf(stderr, "sandbox-vm: too many vsock ports (max %d)\n", MAX_VSOCK_PORTS);
                 return 2;
             }
             char *pstr = NULL;
             char *path = NULL;
-            parse_colon_pair(argv[++i], &pstr, &path, "--vsock-port");
+            parse_colon_pair(argv[++i], &pstr, &path, opt);
             uint64_t port = parse_u64(pstr, "vsock port");
             free(pstr);
             if (port == 0 || port > UINT32_MAX) {
@@ -168,7 +194,25 @@ int main(int argc, char **argv) {
             }
             vsocks[n_vsocks].port = (uint32_t)port;
             vsocks[n_vsocks].path = path;
+            vsocks[n_vsocks].listen = is_listen;
             n_vsocks++;
+        } else if (strcmp(argv[i], "--net-fd") == 0 && i + 1 < argc) {
+            if (net_fd >= 0) {
+                fprintf(stderr, "sandbox-vm: --net-fd may only be specified once\n");
+                return 2;
+            }
+            char *fstr = NULL;
+            char *mstr = NULL;
+            parse_colon_pair(argv[++i], &fstr, &mstr, "--net-fd");
+            uint64_t fd = parse_u64(fstr, "net fd");
+            free(fstr);
+            if (fd > INT_MAX || !parse_mac(mstr, net_mac)) {
+                fprintf(stderr, "sandbox-vm: invalid --net-fd FD:MAC\n");
+                free(mstr);
+                return 2;
+            }
+            free(mstr);
+            net_fd = (int)fd;
         } else if (strcmp(argv[i], "--log-level") == 0 && i + 1 < argc) {
             uint64_t l = parse_u64(argv[++i], "--log-level");
             if (l > 5) {
@@ -280,8 +324,14 @@ int main(int argc, char **argv) {
     if (rc < 0) die_krun("krun_add_vsock(0)", rc);
 
     for (size_t i = 0; i < n_vsocks; i++) {
-        rc = krun_add_vsock_port2((uint32_t)ctx, vsocks[i].port, vsocks[i].path, false);
+        rc = krun_add_vsock_port2((uint32_t)ctx, vsocks[i].port, vsocks[i].path, vsocks[i].listen);
         if (rc < 0) die_krun("krun_add_vsock_port2", rc);
+    }
+
+    if (net_fd >= 0) {
+        rc = krun_add_net_unixstream((uint32_t)ctx, NULL, net_fd, net_mac,
+                                     COMPAT_NET_FEATURES, 0);
+        if (rc < 0) die_krun("krun_add_net_unixstream", rc);
     }
 
     if (gpu_shm_mib > 0) {

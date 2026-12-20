@@ -81,6 +81,25 @@ cfg_wayland_x11() {
     printf '0\n'
 }
 
+# Canonical isolation backend (bwrap, vtest, microvm) with scoped legacy
+# virtual_gpu=1 compatibility: per-game settings override defaults completely,
+# so a per-game isolation=microvm never activates a default virtual_gpu=1 too.
+cfg_isolation() {
+    local f v
+    for f in "$CFGDIR/games/$NAME" "$CFGDIR/defaults"; do
+        if v="$(file_get "$f" isolation)"; then
+            case "$v" in
+                bwrap|vtest|microvm) printf '%s\n' "$v"; return ;;
+            esac
+        fi
+        if v="$(file_get "$f" virtual_gpu)"; then
+            if [ "$v" = 1 ]; then printf 'vtest\n'; else printf 'bwrap\n'; fi
+            return
+        fi
+    done
+    printf 'bwrap\n'
+}
+
 # Protections a game can require (require= in its preferences, --require):
 # the launch is refused when one cannot be had, where it would otherwise go on
 # with a warning. Guarantees, not features: each says what the game cannot do.
@@ -1322,6 +1341,7 @@ godot_release() {
 # shellcheck disable=SC2034  # outputs, read by whoever sourced this
 pref_flags() {
     local host_x11 split=0 gs=0 x11_exe x11_backend lan_allow e wp ga pv nv discord discord_app_id
+    local isolation vm_memory vm_cpus
     local -a host_entries cfg_env folders
     FLAG=( --name "$NAME" )
     host_x11="$(cfg_get host_x11 0)"
@@ -1345,7 +1365,16 @@ pref_flags() {
     [ "$host_x11" != 1 ] && [ "$(cfg_get hdr 0)" = 1 ] && FLAG+=( --hdr )
     # Not dropped for host X11 the way HDR is: sandbox-game refuses the pair,
     # rather than a game asked to be kept from the GPU getting it after all.
-    [ "$(cfg_get virtual_gpu 0)" = 1 ] && FLAG+=( --virtual-gpu )
+    isolation="$(cfg_isolation)"
+    case "$isolation" in
+        vtest) FLAG+=( --virtual-gpu ) ;;
+        microvm)
+            FLAG+=( --microvm )
+            vm_memory="$(cfg_get vm_memory '')"
+            [ -z "$vm_memory" ] || FLAG+=( "--vm-memory=$vm_memory" )
+            vm_cpus="$(cfg_get vm_cpus '')"
+            [ -z "$vm_cpus" ] || FLAG+=( "--vm-cpus=$vm_cpus" ) ;;
+    esac
     if [ "$(cfg_get net 0)" = 1 ]; then
         FLAG+=( --net )
         [ "$(cfg_get mac_vendor 0)" != 1 ] || FLAG+=( --mac-vendor )
@@ -1441,6 +1470,7 @@ prefs_save() (
 import json, re, sys
 values = json.loads(sys.argv[1])
 keys = {"scope", "launch_with", "wayland", "host_x11", "gamescope", "mangohud", "hdr", "virtual_gpu",
+        "isolation", "vm_memory", "vm_cpus",
         "wayland_x11", "x11_exe", "x11_backend",
         "net", "proton", "mod_loaders", "steam", "hide_tray", "gamescope_frames", "nwjs", "casefold", "webgl",
         "save_slots", "text_hook", "kawariki", "gamescope_resolution", "gamescope_fullscreen", "dotnet", "with_proton",
@@ -1452,11 +1482,16 @@ assert all(k in keys and isinstance(v, str) and not any(c in v for c in "\n\r\t\
            for k, v in values.items())
 assert values.get("x11_backend", "gamescope") in {"gamescope", "satellite"}
 # Dropdowns left on Default: their keys are removed from the file.
-assert all(word in {"launch_with", "display", "x11_backend", "proton", "nwjs", "casefold", "webgl",
+assert all(word in {"launch_with", "display", "x11_backend", "isolation", "proton", "nwjs", "casefold", "webgl",
                     "save_slots", "text_hook", "kawariki", "with_proton", "resolution", "discord"}
            for word in values.get("inherit", "").split(",") if word)
 assert re.fullmatch(r"(?:[0-9]{17,20})?", values.get("discord_app_id", ""))
-for key, choices in (("discord", {"", "off", "detect", "full"}),
+assert re.fullmatch(r"(?:[1-9][0-9]*[MGmg]?)?", values.get("vm_memory", ""))
+assert re.fullmatch(r"(?:[1-9][0-9]*)?", values.get("vm_cpus", ""))
+if values.get("vm_cpus"):
+    assert 1 <= int(values["vm_cpus"]) <= 255
+for key, choices in (("isolation", {"", "bwrap", "vtest", "microvm"}),
+                     ("discord", {"", "off", "detect", "full"}),
                      ("separate_uid", {"", "0", "1", "systemd"}),
                      ("seccomp_policy", {"", "denylist", "allowlist"}),
                      ("seccomp", {"", "enforce", "log"})):
@@ -1511,6 +1546,7 @@ PY
     for key in ${inherit//,/ }; do
         case "$key" in
             display) inherited+="wayland wayland_x11 gamescope host_x11 " ;;
+            isolation) inherited+="isolation virtual_gpu " ;;
             *) inherited+="$key " ;;
         esac
     done
@@ -1564,9 +1600,9 @@ PY
         fi
     fi
 
-    bools="wayland wayland_x11 host_x11 mangohud hdr virtual_gpu gamescope net launch_with mod_loaders steam hide_tray gamescope_frames nwjs casefold webgl save_slots text_hook kawariki proton
+    bools="wayland wayland_x11 host_x11 mangohud hdr isolation virtual_gpu gamescope net launch_with mod_loaders steam hide_tray gamescope_frames nwjs casefold webgl save_slots text_hook kawariki proton
            dotnet lan mac_vendor private_hosts hosts_writable"
-    optional="with_proton lan_allow hosts x11_exe x11_backend require discord discord_app_id"
+    optional="with_proton lan_allow hosts x11_exe x11_backend require discord discord_app_id vm_memory vm_cpus"
     security="$SECURITY_PREF_KEYS"
     mkdir -p "$(dirname "$TARGET")" || { echo "Cannot create $(dirname "$TARGET")" >&2; exit 1; }
     tmp="$(mktemp "$(dirname "$TARGET")/.$(basename "$TARGET").tmp.XXXXXX")" \
@@ -1576,8 +1612,10 @@ PY
     {   echo "# sandbox-game preferences -- edit by hand or via the Nautilus script"
         for key in $bools; do
             [[ "$inherited" != *" $key "* ]] || continue
+            # Writing canonical isolation= retires legacy virtual_gpu= in that file.
+            if [ "$key" = virtual_gpu ] && [ "${RESULT[isolation]+set}" ]; then continue; fi
             saved_key "$key" || continue
-            case "$key" in launch_with|webgl|proton|nwjs) fallback=auto ;; casefold|kawariki) fallback=1 ;; *) fallback=0 ;; esac
+            case "$key" in launch_with|webgl|proton|nwjs) fallback=auto ;; isolation) fallback=bwrap ;; casefold|kawariki) fallback=1 ;; *) fallback=0 ;; esac
             printf '%s=%s\n' "$key" "$(chosen "$key" "$fallback")"
         done
         if [ "$TARGET" = "$CFGDIR/defaults" ]; then
@@ -1727,4 +1765,86 @@ bound_capture() {                     # "$@" = the bwrap's command line
         fi
         i=$((i + 1 + n))
     done
+}
+
+# Running microVM sandboxes from host-side launch records under
+# $XDG_RUNTIME_DIR/sandbox-vm/*.json (outside guest-writable shares).
+# Verifies VMM PID liveness, ownership, and /proc start time against PID reuse,
+# pruning stale records. Prints tab-separated lines:
+#   SUPERVISOR_PID  VMM_PID  NAME  PROTON(0|1)  HAS_TOOLS(0|1)  ATTACH_SOCK
+running_microvms() {                  # $1 = NAME, empty for all
+    local rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    [ -d "$rt/sandbox-vm" ] || return 0
+    python3 -I - "$rt/sandbox-vm" "${1:-}" <<'PY'
+import json, os, re, stat, sys
+from pathlib import Path
+
+rec_dir = Path(sys.argv[1])
+want = sys.argv[2]
+uid = os.getuid()
+name_re = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*$")
+
+
+def proc_alive_match(pid, expected_start):
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    pdir = Path(f"/proc/{pid}")
+    try:
+        st = os.stat(pdir)
+        if st.st_uid != uid:
+            return False
+        data = (pdir / "stat").read_text(errors="replace")
+    except OSError:
+        return False
+    rparen = data.rfind(")")
+    if rparen < 0:
+        return False
+    fields = data[rparen + 2:].split()
+    if len(fields) <= 19:
+        return False
+    try:
+        start = int(fields[19])
+    except ValueError:
+        return False
+    return expected_start is None or start == expected_start
+
+
+for p in sorted(rec_dir.glob("*.json")):
+    try:
+        st = os.lstat(p)
+    except OSError:
+        continue
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+        continue
+    try:
+        rec = json.loads(p.read_text())
+    except (OSError, ValueError):
+        continue
+    if not isinstance(rec, dict):
+        continue
+    name = rec.get("name", "")
+    if (not isinstance(name, str) or name != p.stem
+            or not name_re.match(name) or name in (".", "..", ".locks")):
+        continue
+    if want and name != want:
+        continue
+    vmm_pid = rec.get("vmm_pid")
+    vmm_start = rec.get("vmm_start")
+    sup_pid = rec.get("supervisor_pid")
+    sup_start = rec.get("supervisor_start")
+    if not proc_alive_match(vmm_pid, vmm_start):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+        continue
+    if not proc_alive_match(sup_pid, sup_start):
+        sup_pid = vmm_pid
+    attach_sock = rec.get("attach_sock", "")
+    if not isinstance(attach_sock, str) or "\t" in attach_sock or "\n" in attach_sock:
+        attach_sock = ""
+    proton = 1 if rec.get("proton") else 0
+    has_tools = 1 if rec.get("has_tools") else 0
+    print(f"{sup_pid}\t{vmm_pid}\t{name}\t{proton}\t{has_tools}\t{attach_sock}")
+PY
 }
