@@ -741,6 +741,169 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             argv3 = run_case(["--net", "--lan"])
             self.assertIn("--net-lan", argv3)
 
+    def test_microvm_ro_bind_rejects_symlinks_in_game_and_compat(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            bindir = base / "repo"
+            bindir.mkdir()
+            (bindir / "microvm").mkdir()
+            sg = bindir / "sandbox-game"
+            src = SANDBOX_GAME.read_text()
+            for needle in (
+                'if [ ! -c /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then',
+                'if [ ! -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then',
+                'if [ ! -x /usr/libexec/virgl_render_server ]; then',
+                'if [ ! -e "$VIRTIO_ICD" ]; then',
+            ):
+                src = src.replace(needle, 'if false; then', 1)
+            sg.write_text(src)
+            sg.chmod(0o755)
+            for helper_name in ("sandbox-game-lib", "sandbox-landlock", "sandbox-seccomp"):
+                (bindir / helper_name).symlink_to(ROOT / helper_name)
+            sup = bindir / "microvm" / "sandbox-vm-supervisor"
+            sup.write_text("#!/bin/sh\nexit 0\n")
+            sup.chmod(0o755)
+            stubs = base / "stubs"
+            stubs.mkdir()
+            for tool in ("bwrap", "fuse-overlayfs"):
+                p = stubs / tool
+                p.write_text("#!/bin/sh\nexit 0\n")
+                p.chmod(0o755)
+
+            gdir = base / "game"
+            gdir.mkdir()
+            ro_src = base / "moddir"
+            ro_src.mkdir()
+            home = base / "home"
+            cap1 = home / "game-sandboxes" / "symgame"
+            (cap1 / "overlay" / "rw").mkdir(parents=True)
+            (cap1 / "overlay" / "rw" / "escape").symlink_to("/tmp")
+            cap2 = home / "game-sandboxes" / "symcompat"
+            (cap2 / "compat").mkdir(parents=True)
+            (cap2 / "compat" / "escape").symlink_to("/tmp")
+            (base / "rt").mkdir(mode=0o700)
+
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["XDG_CONFIG_HOME"] = str(base / "cfg")
+            env["XDG_RUNTIME_DIR"] = str(base / "rt")
+            env["PATH"] = f"{stubs}:{env.get('PATH', '')}"
+
+            r_game = subprocess.run(
+                [str(sg), "--microvm", "--headless", "--name", "symgame",
+                 "--ro", str(ro_src), "/game/escape/sub", str(gdir), "/bin/true"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r_game.returncode, 0)
+            self.assertIn("symbolic link is on the way there in /game", r_game.stderr)
+
+            r_compat = subprocess.run(
+                [str(sg), "--microvm", "--headless", "--name", "symcompat",
+                 "--ro", str(ro_src), "/compat/escape/sub", str(gdir), "/bin/true"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r_compat.returncode, 0)
+            self.assertIn("symbolic link is on the way there in /compat", r_compat.stderr)
+
+
+class GuestInitAndVmmCTests(unittest.TestCase):
+    def test_sandbox_vm_init_nofollow_and_read_file_exact(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            harness = base / "harness.c"
+            init_c = ROOT / "microvm" / "sandbox-vm-init.c"
+            harness.write_text(f'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <assert.h>
+#define _start init_unused_start
+#include "{init_c}"
+#undef _start
+int main(int argc, char **argv) {{
+    (void)argc;
+    const char *root = argv[1];
+    assert(ensure_target_nofollow(root, "/game/ok/sub", 0) == 0);
+    assert(ensure_target_nofollow(root, "/game/link/sub", 0) < 0);
+    assert(ensure_target_nofollow(root, "/game/ok/file.ini", 1) == 0);
+    assert(ensure_target_nofollow(root, "/game/ok/file.ini", 1) == 0);
+    assert(ensure_target_nofollow(root, "/game/ok/sub", 1) == -EISDIR);
+    assert(ensure_target_nofollow(root, "/game/linkfile", 1) < 0);
+    assert(ensure_target_nofollow(root, "/game/../escape", 0) == -EINVAL);
+
+    char small[8];
+    assert(read_file_exact(argv[2], small, sizeof(small)) == -EOVERFLOW);
+    assert(read_file_exact(argv[3], small, sizeof(small)) == 5);
+    return 0;
+}}
+''')
+            root = base / "newroot"
+            (root / "game").mkdir(parents=True)
+            (root / "game" / "link").symlink_to("/tmp")
+            (root / "game" / "linkfile").symlink_to("/etc/hosts")
+            big_f = base / "big"
+            big_f.write_bytes(b"0123456789")
+            small_f = base / "small"
+            small_f.write_bytes(b"hello")
+
+            exe = base / "harness"
+            cc = subprocess.run(
+                ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                 "-o", str(exe), str(harness)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(cc.returncode, 0, cc.stderr)
+            run = subprocess.run([str(exe), str(root), str(big_f), str(small_f)],
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_sandbox_vm_cli_rejects_whitespace_and_shm_overflow(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            inc = base / "inc"
+            inc.mkdir()
+            (inc / "libkrun.h").write_text('''
+#include <stdint.h>
+#include <stdbool.h>
+#define KRUN_FS_ROOT_TAG "/dev/root"
+#define KRUN_KERNEL_FORMAT_IMAGE_GZ 2
+#define VIRGLRENDERER_VENUS (1U << 0)
+#define VIRGLRENDERER_NO_VIRGL (1U << 1)
+#define VIRGLRENDERER_RENDER_SERVER (1U << 2)
+#define VIRGLRENDERER_USE_EXTERNAL_BLOB (1U << 3)
+#define VIRGLRENDERER_USE_ASYNC_FENCE_CB (1U << 4)
+#define VIRGLRENDERER_THREAD_SYNC (1U << 5)
+#define COMPAT_NET_FEATURES 0
+static inline int32_t krun_set_log_level(uint32_t l) { (void)l; return 0; }
+static inline int32_t krun_create_ctx(void) { return 0; }
+static inline int32_t krun_set_vm_config(uint32_t c, uint8_t v, uint32_t r) { (void)c;(void)v;(void)r; return 0; }
+static inline int32_t krun_disable_implicit_console(uint32_t c) { (void)c; return 0; }
+static inline int32_t krun_add_serial_console_default(uint32_t c, int a, int b) { (void)c;(void)a;(void)b; return 0; }
+static inline int32_t krun_add_virtiofs3(uint32_t c, const char *t, const char *p, uint64_t s, bool r) { (void)c;(void)t;(void)p;(void)s;(void)r; return 0; }
+static inline int32_t krun_disable_implicit_vsock(uint32_t c) { (void)c; return 0; }
+static inline int32_t krun_add_vsock(uint32_t c, uint32_t f) { (void)c;(void)f; return 0; }
+static inline int32_t krun_add_vsock_port2(uint32_t c, uint32_t p, const char *s, bool l) { (void)c;(void)p;(void)s;(void)l; return 0; }
+static inline int32_t krun_add_net_unixstream(uint32_t c, const char *p, int fd, uint8_t *m, uint32_t f, uint32_t fl) { (void)c;(void)p;(void)fd;(void)m;(void)f;(void)fl; return 0; }
+static inline int32_t krun_set_gpu_options2(uint32_t c, uint32_t f, uint64_t s) { (void)c;(void)f;(void)s; return 0; }
+static inline int32_t krun_set_gpu_render_server_fd(uint32_t c, int fd) { (void)c;(void)fd; return 0; }
+static inline int32_t krun_set_kernel(uint32_t c, const char *k, uint32_t f, const char *i, const char *cl) { (void)c;(void)k;(void)f;(void)i;(void)cl; return 0; }
+static inline int32_t krun_start_enter(uint32_t c) { (void)c; return 0; }
+''')
+            exe = base / "sandbox-vm-test"
+            cc = subprocess.run(
+                ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{inc}",
+                 "-o", str(exe), str(ROOT / "microvm" / "sandbox-vm.c")],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(cc.returncode, 0, cc.stderr)
+
+            r1 = subprocess.run([str(exe), "--vcpus", " -1"], capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 2)
+            self.assertIn("invalid --vcpus", r1.stderr)
+
+            r2 = subprocess.run([str(exe), "--gpu-shm-mib", str(1 << 44)], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 2)
+            self.assertIn("--gpu-shm-mib must be", r2.stderr)
+
     def test_fuse_mountpoint_detection_and_unmount_fallback(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as td:

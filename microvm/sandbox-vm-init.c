@@ -55,9 +55,22 @@ static inline long sc6(long n, long a1, long a2, long a3, long a4, long a5, long
 #define SYS_mount      165
 #define SYS_umount2    166
 #define SYS_reboot     169
+#define SYS_openat     257
+#define SYS_mkdirat    258
 #define SYS_finit_module 313
 
-#define O_RDONLY 0
+#define O_RDONLY    0
+#define O_CREAT     0x40
+#define O_EXCL      0x80
+#define O_DIRECTORY 0x10000
+#define O_NOFOLLOW  0x20000
+#define O_CLOEXEC   0x80000
+
+#define ENOENT      2
+#define ENOTDIR     20
+#define EISDIR      21
+#define EINVAL      22
+#define EOVERFLOW   75
 #define MS_RDONLY 1
 #define MS_NOSUID 2
 #define MS_NODEV  4
@@ -239,6 +252,32 @@ static long read_file(const char *path, char *buf, size_t cap) {
         long n = sc6(SYS_read, fd, (long)(buf + total), (long)(cap - 1 - total), 0, 0, 0);
         if (n <= 0) break;
         total += (size_t)n;
+    }
+    sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+    buf[total] = '\0';
+    return (long)total;
+}
+
+static long read_file_exact(const char *path, char *buf, size_t cap) {
+    long fd = sc6(SYS_open, (long)path, O_RDONLY, 0, 0, 0, 0);
+    if (fd < 0) return fd;
+    size_t total = 0;
+    while (total + 1 < cap) {
+        long n = sc6(SYS_read, fd, (long)(buf + total), (long)(cap - 1 - total), 0, 0, 0);
+        if (n < 0) {
+            sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+            return n;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    if (total + 1 >= cap) {
+        char extra = 0;
+        long more = sc6(SYS_read, fd, (long)&extra, 1, 0, 0, 0);
+        if (more > 0) {
+            sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+            return -EOVERFLOW;
+        }
     }
     sc6(SYS_close, fd, 0, 0, 0, 0, 0);
     buf[total] = '\0';
@@ -458,19 +497,71 @@ static void setup_loopback(void) {
     sc6(SYS_close, s, 0, 0, 0, 0, 0);
 }
 
-static void mkdir_p(const char *path) {
-    char tmp[512];
-    size_t len = slen(path);
-    if (len == 0 || len >= sizeof(tmp)) return;
-    mcpy(tmp, path, len + 1);
-    for (size_t i = 1; i < len; i++) {
-        if (tmp[i] == '/') {
-            tmp[i] = '\0';
-            sc6(SYS_mkdir, (long)tmp, 0755, 0, 0, 0, 0);
-            tmp[i] = '/';
-        }
+/*
+ * Walk target beneath root component-by-component with O_NOFOLLOW | O_DIRECTORY
+ * so guest-planted symlinks inside RW shares can never redirect mkdir/mount.
+ * When want_file is non-zero, creates/verifies a non-symlink, non-directory
+ * leaf file instead of a directory.
+ */
+static long ensure_target_nofollow(const char *root, const char *target, int want_file) {
+    if (!target || target[0] != '/') return -EINVAL;
+    long dirfd = sc6(SYS_open, (long)root, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0, 0);
+    if (dirfd < 0) return dirfd;
+
+    const char *p = target;
+    while (*p == '/') p++;
+    if (!*p) {
+        sc6(SYS_close, dirfd, 0, 0, 0, 0, 0);
+        return want_file ? -EISDIR : 0;
     }
-    sc6(SYS_mkdir, (long)tmp, 0755, 0, 0, 0, 0);
+
+    char comp[256];
+    while (*p) {
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        while (*p == '/') p++;
+        int is_last = (*p == '\0');
+
+        if (len == 0 || len >= sizeof(comp) ||
+            (len == 1 && start[0] == '.') ||
+            (len == 2 && start[0] == '.' && start[1] == '.')) {
+            sc6(SYS_close, dirfd, 0, 0, 0, 0, 0);
+            return -EINVAL;
+        }
+        mcpy(comp, start, len);
+        comp[len] = '\0';
+
+        if (is_last && want_file) {
+            long dfd = sc6(SYS_openat, dirfd, (long)comp,
+                           O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0);
+            if (dfd >= 0) {
+                sc6(SYS_close, dfd, 0, 0, 0, 0, 0);
+                sc6(SYS_close, dirfd, 0, 0, 0, 0, 0);
+                return -EISDIR;
+            }
+            long ffd = sc6(SYS_openat, dirfd, (long)comp,
+                           O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0);
+            if (ffd == -ENOENT) {
+                ffd = sc6(SYS_openat, dirfd, (long)comp,
+                          O_RDONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644, 0, 0);
+            }
+            sc6(SYS_close, dirfd, 0, 0, 0, 0, 0);
+            if (ffd < 0) return ffd;
+            sc6(SYS_close, ffd, 0, 0, 0, 0, 0);
+            return 0;
+        }
+
+        sc6(SYS_mkdirat, dirfd, (long)comp, 0755, 0, 0, 0);
+        long next = sc6(SYS_openat, dirfd, (long)comp,
+                        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0);
+        sc6(SYS_close, dirfd, 0, 0, 0, 0, 0);
+        if (next < 0) return next;
+        dirfd = next;
+    }
+
+    sc6(SYS_close, dirfd, 0, 0, 0, 0, 0);
+    return 0;
 }
 
 static long connect_vsock(uint32_t port) {
@@ -504,7 +595,10 @@ static long read_line(long fd, char *buf, size_t cap) {
 
 static void drop_privileges(uint32_t uid, uint32_t gid) {
     if (uid == 0 && gid == 0) return;
-    sc6(SYS_setgroups, 0, 0, 0, 0, 0, 0);
+    if (sc6(SYS_setgroups, 0, 0, 0, 0, 0, 0) < 0) {
+        pstr("sandbox-vm-init: setgroups failed\n");
+        sc6(SYS_exit, 126, 0, 0, 0, 0, 0);
+    }
     if (sc6(SYS_setresgid, gid, gid, gid, 0, 0, 0) < 0) {
         pstr("sandbox-vm-init: setresgid failed\n");
         sc6(SYS_exit, 126, 0, 0, 0, 0, 0);
@@ -521,11 +615,11 @@ static void poweroff(void) {
     sc6(SYS_exit, 0, 0, 0, 0, 0, 0);
 }
 
-#define MAX_MOUNTS 64
-#define MAX_ARGS   128
-#define MAX_ENVS   128
+#define MAX_MOUNTS 128
+#define MAX_ARGS   512
+#define MAX_ENVS   512
 
-static char manifest_buf[65536];
+static char manifest_buf[131072];
 static const char *rw_mount_targets[MAX_MOUNTS];
 static size_t n_rw_mounts = 0;
 
@@ -592,7 +686,11 @@ void _start(void) {
         poweroff();
     }
 
-    long mn = read_file("/newroot/etc/sandbox-vm-manifest", manifest_buf, sizeof(manifest_buf));
+    long mn = read_file_exact("/newroot/etc/sandbox-vm-manifest", manifest_buf, sizeof(manifest_buf));
+    if (mn == -EOVERFLOW) {
+        pstr("sandbox-vm-init: manifest exceeds buffer size\n");
+        poweroff();
+    }
     if (mn <= 0) {
         pstr("sandbox-vm-init: missing /newroot/etc/sandbox-vm-manifest\n");
         poweroff();
@@ -627,23 +725,34 @@ void _start(void) {
             char *spec = line + 9;
             char *colon = spec;
             while (*colon && *colon != ':') colon++;
-            if (*colon == ':') {
-                *colon = '\0';
-                const char *tag = spec;
-                const char *target = colon + 1;
-                char full[512];
-                join_newroot(full, sizeof(full), target);
-                mkdir_p(full);
-                unsigned long mflags = MS_NODEV | MS_NOSUID | (ro ? MS_RDONLY : 0);
-                long mrc = sc6(SYS_mount, (long)tag, (long)full, (long)"virtiofs", (long)mflags, 0, 0);
-                if (mrc < 0) {
-                    pstr("sandbox-vm-init: mount virtiofs "); pstr(tag); pstr(" -> "); pstr(target);
-                    pstr(" failed: "); pnum(mrc); pstr("\n");
-                    poweroff();
-                }
-                if (!ro && n_rw_mounts < MAX_MOUNTS) {
-                    rw_mount_targets[n_rw_mounts++] = target;
-                }
+            if (*colon != ':') {
+                pstr("sandbox-vm-init: malformed mount entry\n");
+                poweroff();
+            }
+            *colon = '\0';
+            const char *tag = spec;
+            const char *target = colon + 1;
+            char full[512];
+            join_newroot(full, sizeof(full), target);
+            if (!full[0]) {
+                pstr("sandbox-vm-init: mount target path too long: "); pstr(target); pstr("\n");
+                poweroff();
+            }
+            long trc = ensure_target_nofollow("/newroot", target, 0);
+            if (trc < 0) {
+                pstr("sandbox-vm-init: unsafe mount target "); pstr(target);
+                pstr(" ("); pnum(trc); pstr(")\n");
+                poweroff();
+            }
+            unsigned long mflags = MS_NODEV | MS_NOSUID | (ro ? MS_RDONLY : 0);
+            long mrc = sc6(SYS_mount, (long)tag, (long)full, (long)"virtiofs", (long)mflags, 0, 0);
+            if (mrc < 0) {
+                pstr("sandbox-vm-init: mount virtiofs "); pstr(tag); pstr(" -> "); pstr(target);
+                pstr(" failed: "); pnum(mrc); pstr("\n");
+                poweroff();
+            }
+            if (!ro && n_rw_mounts < MAX_MOUNTS) {
+                rw_mount_targets[n_rw_mounts++] = target;
             }
         } else if (starts_with(line, "mount_rw_hub=")) {
             const char *tag = line + 13;
@@ -657,53 +766,111 @@ void _start(void) {
             }
             rw_hub_mounted = 1;
         } else if (starts_with(line, "bind_rw=")) {
+            if (!rw_hub_mounted) {
+                pstr("sandbox-vm-init: bind_rw without active rw hub\n");
+                poweroff();
+            }
             char *spec = line + 8;
             char *colon = spec;
             while (*colon && *colon != ':') colon++;
-            if (*colon == ':') {
-                *colon = '\0';
-                const char *sub = spec;
-                const char *target = colon + 1;
-                char src[512];
-                size_t sl = slen(sub);
-                if (8 + sl + 1 < sizeof(src)) {
-                    mcpy(src, "/mnt_rw/", 8);
-                    mcpy(src + 8, sub, sl + 1);
-                    char dst[512];
-                    join_newroot(dst, sizeof(dst), target);
-                    mkdir_p(dst);
-                    long mrc = sc6(SYS_mount, (long)src, (long)dst, 0, MS_BIND, 0, 0);
-                    if (mrc < 0) {
-                        pstr("sandbox-vm-init: bind_rw "); pstr(sub); pstr(" -> "); pstr(target);
-                        pstr(" failed: "); pnum(mrc); pstr("\n");
-                        poweroff();
-                    }
-                    if (n_rw_mounts < MAX_MOUNTS) {
-                        rw_mount_targets[n_rw_mounts++] = target;
-                    }
-                }
+            if (*colon != ':') {
+                pstr("sandbox-vm-init: malformed bind_rw entry\n");
+                poweroff();
+            }
+            *colon = '\0';
+            const char *sub = spec;
+            const char *target = colon + 1;
+            char src[512];
+            size_t sl = slen(sub);
+            if (sl == 0 || 8 + sl + 1 >= sizeof(src)) {
+                pstr("sandbox-vm-init: bind_rw source path overflow: "); pstr(sub); pstr("\n");
+                poweroff();
+            }
+            mcpy(src, "/mnt_rw/", 8);
+            mcpy(src + 8, sub, sl + 1);
+            char dst[512];
+            join_newroot(dst, sizeof(dst), target);
+            if (!dst[0]) {
+                pstr("sandbox-vm-init: bind_rw target path too long: "); pstr(target); pstr("\n");
+                poweroff();
+            }
+            long trc = ensure_target_nofollow("/newroot", target, 0);
+            if (trc < 0) {
+                pstr("sandbox-vm-init: unsafe bind_rw target "); pstr(target);
+                pstr(" ("); pnum(trc); pstr(")\n");
+                poweroff();
+            }
+            long mrc = sc6(SYS_mount, (long)src, (long)dst, 0, MS_BIND, 0, 0);
+            if (mrc < 0) {
+                pstr("sandbox-vm-init: bind_rw "); pstr(sub); pstr(" -> "); pstr(target);
+                pstr(" failed: "); pnum(mrc); pstr("\n");
+                poweroff();
+            }
+            if (n_rw_mounts < MAX_MOUNTS) {
+                rw_mount_targets[n_rw_mounts++] = target;
             }
         } else if (starts_with(line, "bind_ro=")) {
+            /* Detach /mnt_rw before processing any RO binds so no symlink inside
+             * an RW share can ever resolve into /mnt_rw. */
+            if (rw_hub_mounted) {
+                sc6(SYS_umount2, (long)"/mnt_rw", MNT_DETACH, 0, 0, 0, 0);
+                rw_hub_mounted = 0;
+            }
             char *spec = line + 8;
             char *colon = spec;
             while (*colon && *colon != ':') colon++;
-            if (*colon == ':') {
-                *colon = '\0';
-                const char *src_rel = spec;
-                const char *target = colon + 1;
-                char src[512];
-                char dst[512];
-                join_newroot(src, sizeof(src), src_rel);
-                join_newroot(dst, sizeof(dst), target);
-                mkdir_p(dst);
-                long mrc = sc6(SYS_mount, (long)src, (long)dst, 0, MS_BIND | MS_RDONLY, 0, 0);
-                if (mrc < 0) {
-                    pstr("sandbox-vm-init: bind_ro "); pstr(src_rel); pstr(" -> "); pstr(target);
-                    pstr(" failed: "); pnum(mrc); pstr("\n");
+            if (*colon != ':') {
+                pstr("sandbox-vm-init: malformed bind_ro entry\n");
+                poweroff();
+            }
+            *colon = '\0';
+            const char *src_rel = spec;
+            const char *target = colon + 1;
+            char src[512];
+            char dst[512];
+            join_newroot(src, sizeof(src), src_rel);
+            join_newroot(dst, sizeof(dst), target);
+            if (!src[0] || !dst[0]) {
+                pstr("sandbox-vm-init: bind_ro path too long\n");
+                poweroff();
+            }
+            int want_file = 0;
+            long sfd = sc6(SYS_open, (long)src, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0, 0);
+            if (sfd >= 0) {
+                sc6(SYS_close, sfd, 0, 0, 0, 0, 0);
+                want_file = 0;
+            } else if (sfd == -ENOTDIR) {
+                long ffd = sc6(SYS_open, (long)src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0, 0);
+                if (ffd < 0) {
+                    pstr("sandbox-vm-init: bind_ro source unreadable "); pstr(src_rel);
+                    pstr(" ("); pnum(ffd); pstr(")\n");
                     poweroff();
                 }
-                sc6(SYS_mount, 0, (long)dst, 0,
-                    MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NODEV | MS_NOSUID, 0, 0);
+                sc6(SYS_close, ffd, 0, 0, 0, 0, 0);
+                want_file = 1;
+            } else {
+                pstr("sandbox-vm-init: bind_ro source invalid "); pstr(src_rel);
+                pstr(" ("); pnum(sfd); pstr(")\n");
+                poweroff();
+            }
+            long trc = ensure_target_nofollow("/newroot", target, want_file);
+            if (trc < 0) {
+                pstr("sandbox-vm-init: unsafe bind_ro target "); pstr(target);
+                pstr(" ("); pnum(trc); pstr(")\n");
+                poweroff();
+            }
+            long mrc = sc6(SYS_mount, (long)src, (long)dst, 0, MS_BIND | MS_RDONLY, 0, 0);
+            if (mrc < 0) {
+                pstr("sandbox-vm-init: bind_ro "); pstr(src_rel); pstr(" -> "); pstr(target);
+                pstr(" failed: "); pnum(mrc); pstr("\n");
+                poweroff();
+            }
+            long rrc = sc6(SYS_mount, 0, (long)dst, 0,
+                           MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NODEV | MS_NOSUID, 0, 0);
+            if (rrc < 0) {
+                pstr("sandbox-vm-init: bind_ro remount "); pstr(target);
+                pstr(" failed: "); pnum(rrc); pstr("\n");
+                poweroff();
             }
         } else if (starts_with(line, "tmpfs=")) {
             char *spec = line + 6;
@@ -716,8 +883,23 @@ void _start(void) {
             }
             char full[512];
             join_newroot(full, sizeof(full), spec);
-            mkdir_p(full);
-            sc6(SYS_mount, (long)"tmpfs", (long)full, (long)"tmpfs", MS_NODEV | MS_NOSUID, (long)opts, 0);
+            if (!full[0]) {
+                pstr("sandbox-vm-init: tmpfs path too long: "); pstr(spec); pstr("\n");
+                poweroff();
+            }
+            long trc = ensure_target_nofollow("/newroot", spec, 0);
+            if (trc < 0) {
+                pstr("sandbox-vm-init: unsafe tmpfs target "); pstr(spec);
+                pstr(" ("); pnum(trc); pstr(")\n");
+                poweroff();
+            }
+            long mrc = sc6(SYS_mount, (long)"tmpfs", (long)full, (long)"tmpfs",
+                           MS_NODEV | MS_NOSUID, (long)opts, 0);
+            if (mrc < 0) {
+                pstr("sandbox-vm-init: tmpfs mount "); pstr(spec);
+                pstr(" failed: "); pnum(mrc); pstr("\n");
+                poweroff();
+            }
         } else if (starts_with(line, "uid=")) {
             uid = parse_u32(line + 4);
         } else if (starts_with(line, "gid=")) {
@@ -742,9 +924,17 @@ void _start(void) {
             exec_path = line + 5;
             if (n_args == 0) g_argv[n_args++] = line + 5;
         } else if (starts_with(line, "arg=")) {
-            if (n_args + 1 < MAX_ARGS) g_argv[n_args++] = line + 4;
+            if (n_args + 1 >= MAX_ARGS) {
+                pstr("sandbox-vm-init: too many arg= entries in manifest\n");
+                poweroff();
+            }
+            g_argv[n_args++] = line + 4;
         } else if (starts_with(line, "env=")) {
-            if (n_envs + 1 < MAX_ENVS) g_envp[n_envs++] = line + 4;
+            if (n_envs + 1 >= MAX_ENVS) {
+                pstr("sandbox-vm-init: too many env= entries in manifest\n");
+                poweroff();
+            }
+            g_envp[n_envs++] = line + 4;
         }
     }
     g_argv[n_args] = NULL;

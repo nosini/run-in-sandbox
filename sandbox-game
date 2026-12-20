@@ -5075,7 +5075,7 @@ if [ "$MICROVM" = 1 ]; then
         echo "--microvm needs built microvm helpers (run 'make -C microvm all' and './install.sh')" >&2
         exit 1
     }
-    # Validate read-only binds inside $HOME against guest-planted symlinks.
+    # Validate read-only binds inside persistent RW shares against guest-planted symlinks.
     HOME_N="$(realpath -ms -- "$HOME")"
     for ((i = 0; i + 2 < ${#EXTRA_RO[@]} + ${#RO_FOLDER_ARGS[@]}; i += 3)); do
         if [ "$i" -lt "${#EXTRA_RO[@]}" ]; then
@@ -5083,10 +5083,19 @@ if [ "$MICROVM" = 1 ]; then
         else
             ro_dest="${RO_FOLDER_ARGS[i - ${#EXTRA_RO[@]} + 2]}"; ro_opt=--ro-folder
         fi
-        [[ "$ro_dest/" == "$HOME_N"/?* ]] || continue
-        bind_target_safe "${ro_dest#"$HOME_N"/}" "$CAP/home" || {
-            echo "$ro_opt: not binding $ro_dest: a symbolic link is on the way there in the sandbox's home" >&2
-            exit 1; }
+        if [[ "$ro_dest/" == "$HOME_N"/?* ]]; then
+            bind_target_safe "${ro_dest#"$HOME_N"/}" "$CAP/home" || {
+                echo "$ro_opt: not binding $ro_dest: a symbolic link is on the way there in the sandbox's home" >&2
+                exit 1; }
+        elif [[ "$ro_dest/" == /game/?* ]]; then
+            bind_target_safe "${ro_dest#/game/}" "$CAP/overlay/rw" "$GAMEDIR" || {
+                echo "$ro_opt: not binding $ro_dest: a symbolic link is on the way there in /game" >&2
+                exit 1; }
+        elif [[ "$ro_dest/" == /compat/?* ]]; then
+            bind_target_safe "${ro_dest#/compat/}" "$CAP/compat" || {
+                echo "$ro_opt: not binding $ro_dest: a symbolic link is on the way there in /compat" >&2
+                exit 1; }
+        fi
     done
 
     if [ -n "$VM_CPUS" ]; then

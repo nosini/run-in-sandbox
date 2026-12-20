@@ -83,7 +83,7 @@ static void usage(void) {
 }
 
 static uint64_t parse_u64(const char *s, const char *name) {
-    if (!s || !*s || s[0] == '-') {
+    if (!s || s[0] < '0' || s[0] > '9') {
         fprintf(stderr, "sandbox-vm: invalid %s: %s\n", name, s ? s : "(null)");
         exit(2);
     }
@@ -164,8 +164,8 @@ int main(int argc, char **argv) {
             n_shares++;
         } else if (strcmp(argv[i], "--gpu-shm-mib") == 0 && i + 1 < argc) {
             gpu_shm_mib = parse_u64(argv[++i], "--gpu-shm-mib");
-            if (gpu_shm_mib < 64) {
-                fprintf(stderr, "sandbox-vm: --gpu-shm-mib must be >= 64\n");
+            if (gpu_shm_mib < 64 || gpu_shm_mib > (1ULL << 24)) {
+                fprintf(stderr, "sandbox-vm: --gpu-shm-mib must be 64..16777216\n");
                 return 2;
             }
         } else if (strcmp(argv[i], "--render-server-fd") == 0 && i + 1 < argc) {
