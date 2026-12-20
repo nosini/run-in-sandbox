@@ -1495,14 +1495,13 @@ Key properties:
   `/usr/bin/sommelier`). `sandbox-game --check` reports readiness on its
   `microvm` line.
 - **Current limitations and performance.** Refused with `--virtual-gpu`,
-  `--host-x11`, `--wayland-x11`, `SANDBOX_GPU_CARD=1`, and
+  `--host-x11`, `--wayland-x11`, `--hosts-writable`, `SANDBOX_GPU_CARD=1`, and
   `SANDBOX_SEPARATE_UID=1|systemd` (including captures carrying a sticky `uid`
   or `managed-uid` backend). Heavy DX12 (`vkd3d-proton`) workloads still hit
-  Venus command-stream serialization overhead in `virgl_render_server` (about
-  40% of direct-GPU frame rate on an RX 9070 XT in Assassin's Creed Black Flag
-  Resynced at 1080p), so this mode is best suited for lighter-weight titles or
-  launches where KVM and kernel-driver isolation matter more than peak frame
-  rate.
+  Venus command-stream serialization overhead in `virgl_render_server` (roughly
+  half of direct-GPU frame rate in heavy DX12 titles), so this mode is best
+  suited for lighter-weight titles or launches where KVM and kernel-driver
+  isolation matter more than peak frame rate.
 
 ## Attaching to a running game
 

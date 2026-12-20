@@ -86,12 +86,13 @@ The optional KVM microVM backend lives under `microvm/`:
 - `python3 -m unittest tests.test_microvm -v` runs container-safe unit tests for
   cached initramfs builds, the `ControlSeqpacketBridge`, `sandbox-vm-guest-agent`
   framed attach sessions, host launch records, and scoped `isolation=`
-  preferences.
+  preferences; Landlock `--unix-connect-only` negative socket tests live in
+  `tests/test_landlock.py`.
 - `./microvm/test-vm-poc.sh` runs live KVM integration checks on a host or VM
   with `/dev/kvm` and `libkrun1`: host-kernel boot, Venus GPU readiness
   handshake, VirGL/DRM native-context refusal, offline TSI isolation, host-side
-  read-only `virtiofs` enforcement, Landlock `--unix-connect-only` negative
-  socket tests, and bidirectional `bwrap` ↔ `microvm` capture conversion.
+  read-only `virtiofs` enforcement, and bidirectional `bwrap` ↔ `microvm`
+  capture conversion.
 
 ## Probes for the systemd backend
 

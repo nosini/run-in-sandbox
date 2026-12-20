@@ -338,12 +338,8 @@ fi
 # only leave --microvm unavailable rather than blocking normal installation.
 if [ -f "$SRC/microvm/Makefile" ]; then
     if command -v make >/dev/null && command -v gcc >/dev/null; then
-        if [ ! -x "$SRC/microvm/sandbox-vm-init" ] || [ ! -x "$SRC/microvm/sandbox-vm-gpu-probe" ]; then
-            make -C "$SRC/microvm" guest >/dev/null 2>&1 || true
-        fi
-        if [ ! -x "$SRC/microvm/sandbox-vm" ]; then
-            make -C "$SRC/microvm" vmm >/dev/null 2>&1 || true
-        fi
+        make -C "$SRC/microvm" guest >/dev/null 2>&1 || true
+        make -C "$SRC/microvm" vmm >/dev/null 2>&1 || true
     fi
     for _mvm_bin in microvm/sandbox-vm microvm/sandbox-vm-init microvm/sandbox-vm-gpu-probe; do
         if [ -x "$SRC/$_mvm_bin" ]; then

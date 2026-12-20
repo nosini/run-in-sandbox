@@ -1343,6 +1343,39 @@ static inline int32_t krun_start_enter(uint32_t c) { (void)c; return 0; }
             self.assertEqual(r2.returncode, 2)
             self.assertIn("--gpu-shm-mib must be", r2.stderr)
 
+    def test_install_sh_rebuilds_updated_microvm_sources(self):
+        import shutil as _sh
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src = base / "repo"
+            _sh.copytree(ROOT, src, ignore=_sh.ignore_patterns(".git", "__pycache__", "handoff"))
+            # Plant older pre-existing compiled binaries with stale content & old mtime.
+            init_bin = src / "microvm" / "sandbox-vm-init"
+            probe_bin = src / "microvm" / "sandbox-vm-gpu-probe"
+            for b in (init_bin, probe_bin):
+                b.write_bytes(b"STALE_BINARY")
+                b.chmod(0o755)
+                os.utime(b, (1_000_000_000, 1_000_000_000))
+
+            home = base / "home"
+            home.mkdir()
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["XDG_CONFIG_HOME"] = str(base / "cfg")
+            env["XDG_DATA_HOME"] = str(base / "data")
+            env["XDG_RUNTIME_DIR"] = str(base / "rt")
+            (base / "rt").mkdir(mode=0o700)
+
+            r = subprocess.run([str(src / "install.sh")], env=env,
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            installed_init = home / ".local" / "lib" / "sandbox-game" / "microvm" / "sandbox-vm-init"
+            installed_probe = home / ".local" / "lib" / "sandbox-game" / "microvm" / "sandbox-vm-gpu-probe"
+            self.assertTrue(installed_init.is_file())
+            self.assertTrue(installed_probe.is_file())
+            self.assertTrue(installed_init.read_bytes().startswith(b"\x7fELF"))
+            self.assertTrue(installed_probe.read_bytes().startswith(b"\x7fELF"))
+
     def test_fuse_mountpoint_detection_and_unmount_fallback(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as td:
