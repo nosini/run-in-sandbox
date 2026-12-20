@@ -2000,6 +2000,170 @@ def managed_launch(cap, argv, net=None):
     exec_bwrap(argv, bwrap_bin)
 
 
+FUSE_OVERLAY_MARKER = ".overlay-fuse"
+
+
+def is_whiteout_dev(st):
+    """Whether lstat result ST is a kernel overlayfs 0/0 char-device whiteout."""
+    return stat.S_ISCHR(st.st_mode) and st.st_rdev == 0
+
+
+def collect_overlay_layer(rw):
+    """Walk overlay upper layer RW (without following symlinks or crossing
+    submounts) and return [(dir_path, whiteouts, stale_tmps), ...].
+
+    Temporarily unlocks owner-owned directories lacking r-x (0o500) during
+    traversal and restores their original permissions bottom-up on exit."""
+    layer = []
+    if not os.path.isdir(rw) or os.path.islink(rw):
+        return layer
+    me = os.getuid()
+    root_dev = os.lstat(rw).st_dev
+    todo = [rw]
+    unlocked = []
+    try:
+        while todo:
+            d = todo.pop()
+            st_d = os.lstat(d)
+            orig_d = stat.S_IMODE(st_d.st_mode)
+            if st_d.st_uid == me and (orig_d & 0o500) != 0o500:
+                os.chmod(d, orig_d | 0o700)
+                unlocked.append((d, orig_d))
+            whiteouts, stale_tmps = [], []
+            with os.scandir(d) as it:
+                for e in it:
+                    st = os.lstat(e.path)
+                    if stat.S_ISLNK(st.st_mode) or st.st_dev != root_dev:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        todo.append(e.path)
+                    elif e.name.startswith(".sandbox-uid-adopt-") and is_whiteout_dev(st):
+                        stale_tmps.append(e.name)
+                    elif e.name.startswith(".wh.") \
+                            and e.name[4:].strip(".") \
+                            and not e.name[4:].startswith(".wh.") \
+                            and stat.S_ISREG(st.st_mode):
+                        whiteouts.append(e.name)
+            layer.append((d, whiteouts, stale_tmps))
+    finally:
+        for d, orig in reversed(unlocked):
+            try:
+                os.chmod(d, orig)
+            except OSError:
+                pass
+    return layer
+
+
+def convert_overlay_layer(layer, me):
+    """Convert fuse-overlayfs opaque/whiteout markers in LAYER into the format
+    kernel overlayfs reads, keeping fuse-overlayfs compatibility intact.
+
+    Safe to re-run after an interrupted conversion: opaque xattrs are written
+    before unlinking .wh..wh..opq, stale temporary whiteout devices are cleaned
+    up, and an already-renamed 0/0 char-device whiteout lets a retry finish
+    unlinking its .wh.<name> source cleanly."""
+    unlocked = []
+    try:
+        for d, whiteouts, stale_tmps in layer:
+            st = os.lstat(d)
+            orig = stat.S_IMODE(st.st_mode)
+            if st.st_uid == me and (orig & 0o700) != 0o700:
+                os.chmod(d, orig | 0o700)
+                unlocked.append((d, orig))
+            try:
+                opaque = os.getxattr(d, "user.fuseoverlayfs.opaque",
+                                     follow_symlinks=False) == b"y"
+            except OSError:
+                opaque = False
+            marker = os.path.join(d, ".wh..wh..opq")
+            try:
+                marker_st = os.lstat(marker)
+            except OSError:
+                marker_st = None
+            is_marker = marker_st is not None and stat.S_ISREG(marker_st.st_mode)
+            if opaque or is_marker:
+                os.setxattr(d, "user.overlay.opaque", b"y", follow_symlinks=False)
+                if is_marker:
+                    os.unlink(marker)
+            for stale in stale_tmps:
+                try:
+                    os.unlink(os.path.join(d, stale))
+                except FileNotFoundError:
+                    pass
+            for name in whiteouts:
+                # A whiteout fuse-overlayfs could not make as a device.
+                # Make the device beside it first: unlinking first would
+                # lose the whiteout if mknod then failed, and the old file
+                # would show.
+                target = os.path.join(d, name[4:])
+                try:
+                    target_st = os.lstat(target)
+                except FileNotFoundError:
+                    target_st = None
+                if target_st is not None:
+                    if is_whiteout_dev(target_st):
+                        # A prior conversion renamed the 0/0 whiteout into
+                        # place and was interrupted before unlinking .wh.<name>.
+                        os.unlink(os.path.join(d, name))
+                        continue
+                    # Not a whiteout, then: no overlay keeps one beside
+                    # what it hides, for making that again would take the
+                    # mark away. Both files are the game's own; a device
+                    # here would hide the real one. Both stay as they are.
+                    sys.stderr.write(f"sandbox-uid: warning: {os.path.join(d, name)} "
+                                     f"is no whiteout: {target} exists\n")
+                    continue
+                # Not .wh.NAME.tmp: that is the whiteout of NAME.tmp.
+                temporary, made, attempt = None, False, 0
+                while True:
+                    suffix = "" if attempt == 0 else f"-{attempt}"
+                    temporary = os.path.join(
+                        d, f".sandbox-uid-adopt-{os.getpid()}{suffix}")
+                    try:
+                        os.mknod(temporary, stat.S_IFCHR | 0o000, 0)
+                    except FileExistsError:
+                        attempt += 1
+                        continue
+                    made = True
+                    break
+                try:
+                    os.rename(temporary, target)
+                except BaseException:
+                    if made:
+                        os.unlink(temporary)
+                    raise
+                os.unlink(os.path.join(d, name))
+    finally:
+        for d, orig in reversed(unlocked):
+            try:
+                os.chmod(d, orig)
+            except OSError:
+                pass
+
+
+def clear_fuse_overlay_marker(top):
+    """Remove the sticky FUSE-overlay marker only after conversion succeeds."""
+    try:
+        os.unlink(os.path.join(top, FUSE_OVERLAY_MARKER))
+    except FileNotFoundError:
+        pass
+
+
+def adopt_fuse_overlay(cap):
+    """Convert CAP/overlay/rw from fuse-overlayfs markers to kernel overlayfs
+    format and clear CAP/.overlay-fuse only once the full pass succeeds."""
+    me, top = os.getuid(), os.path.realpath(cap)
+    if not os.path.isdir(top):
+        return
+    rw = capture_layer(top, "rw")
+    try:
+        layer = collect_overlay_layer(rw)
+        convert_overlay_layer(layer, me)
+    except OSError as e:
+        fail(f"cannot convert fuse-overlayfs capture {cap} for kernel overlayfs: {e}")
+    clear_fuse_overlay_marker(top)
+
+
 def managed_adopt(cap):
     """CAP/overlay/rw as the kernel's overlayfs reads it. fuse-overlayfs -- the
     subordinate-uid backend's, or this script's fallback -- marks a folder
@@ -2022,7 +2186,7 @@ def managed_adopt(cap):
         todo = [(top, os.lstat(top).st_dev)]
         while todo:
             d, dev = todo.pop()
-            in_rw, whiteouts = d == rw or d.startswith(rw + "/"), []
+            in_rw, whiteouts, stale_tmps = d == rw or d.startswith(rw + "/"), [], []
             with os.scandir(d) as it:
                 for e in it:
                     st = os.lstat(e.path)
@@ -2031,13 +2195,15 @@ def managed_adopt(cap):
                     others += st.st_gid != me
                     if stat.S_ISDIR(st.st_mode):
                         todo.append((e.path, st.st_dev))
+                    elif in_rw and e.name.startswith(".sandbox-uid-adopt-") and is_whiteout_dev(st):
+                        stale_tmps.append(e.name)
                     elif in_rw and e.name.startswith(".wh.") \
                             and e.name[4:].strip(".") \
                             and not e.name[4:].startswith(".wh.") \
                             and stat.S_ISREG(st.st_mode):
                         whiteouts.append(e.name)
             if in_rw:
-                layer.append((d, whiteouts))
+                layer.append((d, whiteouts, stale_tmps))
     except OSError as e:
         fail(f"cannot switch {cap} to the systemd backend: {e}; every folder in it must be "
              f"yours to read:\n  chmod -R u+rwX {shlex.quote(top)}")
@@ -2046,67 +2212,10 @@ def managed_adopt(cap):
              f"({me}), the only one the systemd backend can map, and the game could not write "
              f"to them; {GROUP_HELP}\n  chgrp -R {me} {shlex.quote(top)}")
     try:
-        for d, whiteouts in layer:
-            st = os.lstat(d)
-            orig = stat.S_IMODE(st.st_mode)
-            unlocked = st.st_uid == me and (orig & 0o700) != 0o700
-            if unlocked:
-                os.chmod(d, orig | 0o700)
-            try:
-                try:
-                    opaque = os.getxattr(d, "user.fuseoverlayfs.opaque",
-                                         follow_symlinks=False) == b"y"
-                except OSError:
-                    opaque = False
-                marker = os.path.join(d, ".wh..wh..opq")
-                try:
-                    marker_st = os.lstat(marker)
-                except OSError:
-                    marker_st = None
-                is_marker = marker_st is not None and stat.S_ISREG(marker_st.st_mode)
-                if opaque or is_marker:
-                    os.setxattr(d, "user.overlay.opaque", b"y", follow_symlinks=False)
-                    if is_marker:
-                        os.unlink(marker)
-                for name in whiteouts:
-                    # A whiteout fuse-overlayfs could not make as a device.
-                    # Make the device beside it first: unlinking first would
-                    # lose the whiteout if mknod then failed, and the old file
-                    # would show.
-                    target = os.path.join(d, name[4:])
-                    if os.path.lexists(target):
-                        # Not a whiteout, then: no overlay keeps one beside
-                        # what it hides, for making that again would take the
-                        # mark away. Both files are the game's own; a device
-                        # here would hide the real one. Both stay as they are.
-                        sys.stderr.write(f"sandbox-uid: warning: {os.path.join(d, name)} "
-                                         f"is no whiteout: {target} exists\n")
-                        continue
-                    # Not .wh.NAME.tmp: that is the whiteout of NAME.tmp.
-                    temporary, made, attempt = None, False, 0
-                    while True:
-                        suffix = "" if attempt == 0 else f"-{attempt}"
-                        temporary = os.path.join(
-                            d, f".sandbox-uid-adopt-{os.getpid()}{suffix}")
-                        try:
-                            os.mknod(temporary, stat.S_IFCHR | 0o000, 0)
-                        except FileExistsError:
-                            attempt += 1
-                            continue
-                        made = True
-                        break
-                    try:
-                        os.rename(temporary, target)
-                    except BaseException:
-                        if made:
-                            os.unlink(temporary)
-                        raise
-                    os.unlink(os.path.join(d, name))
-            finally:
-                if unlocked:
-                    os.chmod(d, orig)
+        convert_overlay_layer(layer, me)
     except OSError as e:
         fail(f"cannot switch {cap} to the systemd backend: {e}")
+    clear_fuse_overlay_marker(top)
 
 
 def managed_owns(cap, pid):
@@ -2180,6 +2289,9 @@ def main():
         if not rest:
             fail("managed-enter: no command")
         managed_enter(args[1], rest)
+    if len(args) == 2 and args[0] == "adopt-overlay":
+        adopt_fuse_overlay(args[1])
+        return
     if len(args) >= 2 and args[0] in ("managed-adopt", "managed-launch"):
         cap, rest, net = args[1], args[2:], None
         if args[0] == "managed-launch" and rest[:1] == ["--net"] and len(rest) > 1:

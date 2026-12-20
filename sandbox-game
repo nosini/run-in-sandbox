@@ -190,6 +190,10 @@ if [ -n "${SANDBOX_GAME_TRACE:-}" ]; then
     set -x
 fi
 
+# Mesa's Venus driver, the only Vulkan driver the game is given in the
+# virtualized GPU mode; there is no 32-bit one, hence no i686 path here.
+VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"
+
 # Helpers -- sandbox-seccomp, sandbox-landlock, sandbox-game-lib -- are looked
 # for beside this script (a checkout of the repo), then where install.sh puts
 # them, then on PATH.
@@ -198,7 +202,9 @@ helper() {
     for d in "$(dirname "$(realpath -- "$0")")" "$HOME/.local/lib/sandbox-game"; do
         [ -e "$d/$1" ] && { printf '%s\n' "$d/$1"; return 0; }
     done
-    command -v "$1" || true
+    # Names containing / must not fall through to command -v, which resolves
+    # them relative to the current working directory instead of PATH.
+    [[ "$1" == */* ]] || command -v "$1" || true
 }
 
 # Shared with the Nautilus scripts, which have to agree with this on what a
@@ -265,31 +271,55 @@ outer_bwraps() {                      # $1 = NAME, empty for all -> "pid name"
 }
 
 stop_sandboxes() {                    # $1 = NAME, empty for all
-    local found pids=() names=() p n
+    local found vms pids=() vm_sups=() vm_vmms=() names=() p n sp vp
     found="$(outer_bwraps "$1")"
-    [ -n "$found" ] || {
+    vms="$(running_microvms "$1")"
+    [ -n "$found" ] || [ -n "$vms" ] || {
         [ -n "$1" ] && echo "no running sandbox named '$1'" >&2 \
                     || echo "no sandboxes running" >&2
         return 1; }
-    while read -r p n; do pids+=( "$p" ); names+=( "$n" ); done <<<"$found"
+    if [ -n "$found" ]; then
+        while read -r p n; do
+            [ -n "$p" ] || continue
+            pids+=( "$p" ); names+=( "$n" )
+        done <<<"$found"
+    fi
+    if [ -n "$vms" ]; then
+        while IFS=$'\t' read -r sp vp n _ _ _; do
+            [ -n "$sp" ] || continue
+            vm_sups+=( "$sp" ); vm_vmms+=( "$vp" ); names+=( "$n" )
+        done <<<"$vms"
+    fi
     # Tells the launching sandbox-game this was asked for, so it exits 0 and
     # the file manager does not report a failure. The capture dir itself is
     # not mounted in the sandbox, so the game cannot fake or clear this.
-    for n in "${names[@]}"; do : > "$HOME/game-sandboxes/$n/.stopped"; done
-    kill -TERM "${pids[@]}" 2>/dev/null || true
+    for n in "${names[@]}"; do
+        [ -d "$HOME/game-sandboxes/$n" ] && : > "$HOME/game-sandboxes/$n/.stopped"
+    done
+    [ "${#pids[@]}" -eq 0 ] || kill -TERM "${pids[@]}" 2>/dev/null || true
+    [ "${#vm_sups[@]}" -eq 0 ] || kill -TERM "${vm_sups[@]}" 2>/dev/null || true
     # Games get no say in this -- a hung one would not answer anyway -- but
-    # give bwrap a moment to go on TERM before insisting.
+    # give bwrap and sandbox-vm-supervisor a moment to go on TERM before insisting.
+    local all_wait=( ${pids[@]+"${pids[@]}"} ${vm_sups[@]+"${vm_sups[@]}"} ${vm_vmms[@]+"${vm_vmms[@]}"} )
     for _ in $(seq 50); do
-        for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && break; p=""; done
+        for p in "${all_wait[@]}"; do kill -0 "$p" 2>/dev/null && break; p=""; done
         [ -n "$p" ] || break
         sleep 0.1
     done
-    # Only the ones still there, and still those sandboxes' bwrap: a PID
+    # Only the ones still there, and still those sandboxes' processes: a PID
     # that went on TERM may already belong to some other process.
     local left=()
-    while read -r p n; do
-        [ -n "$p" ] && [[ " ${pids[*]} " == *" $p "* ]] && left+=( "$p" )
-    done <<<"$(outer_bwraps "$1")"
+    if [ "${#pids[@]}" -gt 0 ]; then
+        while read -r p n; do
+            [ -n "$p" ] && [[ " ${pids[*]} " == *" $p "* ]] && left+=( "$p" )
+        done <<<"$(outer_bwraps "$1")"
+    fi
+    if [ "${#vm_vmms[@]}" -gt 0 ]; then
+        while IFS=$'\t' read -r sp vp n _ _ _; do
+            [ -n "$vp" ] && [[ " ${vm_vmms[*]} " == *" $vp "* ]] && left+=( "$vp" )
+            [ -n "$sp" ] && [[ " ${vm_sups[*]} " == *" $sp "* ]] && left+=( "$sp" )
+        done <<<"$(running_microvms "$1")"
+    fi
     [ "${#left[@]}" -eq 0 ] || kill -KILL "${left[@]}" 2>/dev/null || true
     printf 'stopped %s\n' "${names[@]}" | sort -u
 }
@@ -337,7 +367,7 @@ lock_sandbox() {
 stopped_sandbox() {
     valid_name "$1" && [ -d "$SANDBOXES/$1" ] || {
         echo "no sandbox named '$1' (see sandbox-game --list)" >&2; return 1; }
-    [ -z "$(outer_bwraps "$1")" ] || {
+    [ -z "$(outer_bwraps "$1")" ] && [ -z "$(running_microvms "$1")" ] || {
         echo "'$1' is running; stop it first: sandbox-game --stop $1" >&2; return 1; }
     # Also covers startup, before the outer bwrap has appeared, and holds
     # launches off for the whole delete/reset operation.
@@ -429,7 +459,7 @@ played() {                            # seconds -> "3h 12m"
 
 list_sandboxes() {
     local d name running total last size state
-    running=" $(outer_bwraps "" | awk '{print $2}' | tr '\n' ' ') "
+    running=" $(outer_bwraps "" | awk '{print $2}' | tr '\n' ' ') $(running_microvms "" | cut -f3 | tr '\n' ' ') "
     printf '%-32s %7s %9s  %-16s %s\n' NAME SIZE PLAYED "LAST PLAYED" STATE
     for d in "$SANDBOXES"/*/; do
         [ -d "$d" ] || continue
@@ -451,9 +481,57 @@ list_sandboxes() {
     done
 }
 
+# Unmount a stale FUSE mountpoint (e.g. $CAP/merged left by a SIGKILLed launch)
+# before touching or deleting its directory tree. Fails if still mounted.
+unmount_if_mounted() {                # $1 = mountpoint
+    local mp="$1" i
+    # Check only the parent directory: stat() on a crashed FUSE mountpoint
+    # fails with ENOTCONN, so [ -e "$mp" ] would skip broken mounts.
+    [ -d "$(dirname -- "$mp")" ] || return 0
+    _is_mountpoint() {
+        python3 -I - "$1" <<'PY'
+import os, sys
+p = os.path.abspath(sys.argv[1])
+parent, base = os.path.dirname(p), os.path.basename(p)
+try:
+    parent = os.path.realpath(parent)
+except OSError:
+    pass
+target = os.path.join(parent, base) if base else parent
+try:
+    with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.split(" ")
+            if len(parts) < 5:
+                continue
+            mp = (parts[4].replace("\\040", " ").replace("\\011", "\t")
+                          .replace("\\012", "\n").replace("\\134", "\\"))
+            if mp == target:
+                sys.exit(0)
+except OSError:
+    pass
+sys.exit(1)
+PY
+    }
+    _is_mountpoint "$mp" || return 0
+    for i in 1 2 3 4 5; do
+        fusermount3 -u -- "$mp" 2>/dev/null || fusermount -u -- "$mp" 2>/dev/null || true
+        _is_mountpoint "$mp" || return 0
+        sleep 0.1
+    done
+    fusermount3 -uz -- "$mp" 2>/dev/null || fusermount -uz -- "$mp" 2>/dev/null || true
+    ! _is_mountpoint "$mp"
+}
+
 delete_sandbox() {                    # $1 = NAME
     stopped_sandbox "$1" || return 1
     local d="$SANDBOXES/$1"
+    unmount_if_mounted "$d/merged" || {
+        echo "sandbox-game: cannot unmount stale overlay at $d/merged; refusing to delete $d" >&2
+        return 1; }
+    unmount_if_mounted "$d/proton/merged" || {
+        echo "sandbox-game: cannot unmount stale overlay at $d/proton/merged; refusing to delete $d" >&2
+        return 1; }
     confirm "Delete $d ($(du -sh "$d" 2>/dev/null | cut -f1 || true)) -- saves, settings and Wine prefix with it?" || {
         echo "left alone"; return 1; }
     reclaim "$d" || return 1
@@ -972,7 +1050,7 @@ reset_install() {                     # $1 = NAME
 # never applied.
 probe_limits() {
     local controllers=( memory pids )
-    LIMITS=( -p MemoryMax=80% -p TasksMax=4096 )
+    LIMITS=( -p MemoryHigh=72% -p MemoryMax=80% -p TasksMax=4096 )
     CPUS="$(nproc 2>/dev/null || echo 1)"
     [ "$CPUS" -lt 2 ] || { LIMITS+=( -p "CPUQuota=$(( (CPUS - 1) * 100 ))%" ); controllers+=( cpu ); }
     SCOPE=( systemd-run --user --scope --quiet --collect )
@@ -1280,6 +1358,47 @@ check_host() {
         _check_line '!!' gpu "no render node: no GPU acceleration in games"
     fi
 
+    # The virtualized GPU (--virtual-gpu) needs Landlock's scoped signals,
+    # its server runs under its own path rules, and a private display's
+    # Xwayland has to be wrapped against DRI3.
+    _vg="$(helper virtual-gpu/xwayland-no-glamor)"
+    _venus_missing=()
+    command -v virgl_test_server >/dev/null || _venus_missing+=( "virglrenderer-test-server" )
+    [ -e "$VIRTIO_ICD" ] || _venus_missing+=( "libvulkan_virtio" )
+    [ "$abi" -ge 6 ] 2>/dev/null || _venus_missing+=( "Landlock ABI 6" )
+    { [ -n "$_vg" ] && [ -x "$_vg" ]; } || _venus_missing+=( "./install.sh for the Xwayland wrapper" )
+    if [ "${#_venus_missing[@]}" = 0 ]; then
+        _check_line ok venus "--virtual-gpu possible (virgl_test_server, libvulkan_virtio)"
+    else
+        out="$(printf '%s, ' "${_venus_missing[@]}")"
+        _check_line -- venus "--virtual-gpu unavailable: needs ${out%, }"
+    fi
+
+    _mvm_missing=()
+    { [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || _mvm_missing+=( "writable /dev/kvm" )
+    [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ] || _mvm_missing+=( "readable host kernel vmlinuz" )
+    [ -x /usr/libexec/virgl_render_server ] || _mvm_missing+=( "virgl_render_server" )
+    [ -e "$VIRTIO_ICD" ] || _mvm_missing+=( "libvulkan_virtio" )
+    command -v fuse-overlayfs >/dev/null || _mvm_missing+=( "fuse-overlayfs" )
+    [ "$abi" -ge 6 ] 2>/dev/null || _mvm_missing+=( "Landlock ABI 6" )
+    python3 -I "$(helper sandbox-landlock)" --has-unix-connect 2>/dev/null || _mvm_missing+=( "Landlock Unix-socket filtering" )
+    _mvm_sup="$(helper microvm/sandbox-vm-supervisor)"
+    _mvm_bin="$(helper microvm/sandbox-vm)"
+    _mvm_init="$(helper microvm/sandbox-vm-init)"
+    { [ -n "$_mvm_sup" ] && [ -x "$_mvm_sup" ] && [ -n "$_mvm_bin" ] && [ -x "$_mvm_bin" ] && [ -n "$_mvm_init" ] && [ -x "$_mvm_init" ]; } \
+        || _mvm_missing+=( "built microvm helpers (make -C microvm all && ./install.sh)" )
+    _mvm_som=""
+    for _c in "$HOME/.local/lib/sandbox-game/sommelier" /usr/bin/sommelier; do
+        if [ -x "$_c" ]; then _mvm_som="$_c"; break; fi
+    done
+    [ -n "$_mvm_som" ] || _mvm_missing+=( "sommelier (microvm/build-sommelier.sh)" )
+    if [ "${#_mvm_missing[@]}" = 0 ]; then
+        _check_line ok microvm "--microvm possible (/dev/kvm, virgl_render_server, sommelier)"
+    else
+        out="$(printf '%s, ' "${_mvm_missing[@]}")"
+        _check_line -- microvm "--microvm unavailable: needs ${out%, }"
+    fi
+
     if ! command -v gamescope >/dev/null; then
         _check_line '!!' gamescope "not installed: the default display needs it (--wayland does not)"
     elif python3 -I "$(helper sandbox-landlock)" --has-unix-connect 2>/dev/null; then
@@ -1354,13 +1473,13 @@ check_host() {
         [ "$filter_status" != 2 ] || continue  # a configuration error, already reported
         all="$(NAME="$name" cfg_get require "")"
         [ -n "$all" ] || continue
-        [ -z "$name" ] || [ "$own_security" = 1 ] || file_get "$file" require >/dev/null || continue
+        [ -z "$name" ] || [ "$own_security" = 1 ] || file_get "$file" require >/dev/null || file_get "$file" isolation >/dev/null || continue
         if ! parse_requirements "$all" 2>/dev/null; then
             _check_line '!!' preferences "${name:-defaults}: unknown requirement in '$all'"
         else
             # Only stdout lists unmet protections. Helpers' warnings remain on
             # stderr and do not turn a satisfied requirement into a refusal.
-            out="$(NAME="$name"; security_prefs && requirement_failures $R_REQUIRE)"
+            out="$(NAME="$name"; MICROVM=0; [ "$(cfg_isolation)" != microvm ] || MICROVM=1; security_prefs && requirement_failures $R_REQUIRE)"
             if [ "$filter_status" != 0 ] && [[ " $R_REQUIRE " == *" seccomp "* ]]; then
                 out+="${out:+$'\n'}seccomp: the selected filter cannot be built"
             fi
@@ -1409,11 +1528,12 @@ requirement_failures() {
                          "(README: \"Memory, CPU and task limits\")"
                 fi ;;
             audio)
-                # A uid of its own gets no sound at all without that server.
+                # A uid of its own or --microvm gets no sound at all without that server.
                 # Only the values a launch would take count as one: a launch
                 # refuses an invalid SANDBOX_SEPARATE_UID, so the check fails
                 # on it rather than pass as a separate uid of its own.
                 [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/sandbox-pulse/native" ] \
+                    || [ "${MICROVM:-0}" = 1 ] \
                     || case "${SEPARATE_UID:-${SANDBOX_SEPARATE_UID:-0}}" in
                            1|systemd) ;;
                            0|"") echo "audio: no playback-only sound server (./install.sh --restrict-audio sets one up)" ;;
@@ -1518,6 +1638,19 @@ Other
                         for the game's own Rich Presence)
   --discord-app-id ID   with detect or full: the application ID to report,
                         17 to 20 digits; without it the game is detected
+  --virtual-gpu         reach the GPU only through a render server of the
+                        launch's own, never its device nodes: Vulkan only
+                        (OpenGL draws on the CPU, 32-bit programs too); not
+                        with --host-x11, SANDBOX_SEPARATE_UID=systemd or
+                        SANDBOX_GPU_CARD=1
+  --microvm             run inside a KVM microVM (libkrun) with virtio-gpu
+                        Venus through an independently confined render server;
+                        not with --virtual-gpu, --host-x11, --wayland-x11,
+                        SANDBOX_GPU_CARD=1 or SANDBOX_SEPARATE_UID=1|systemd
+  --vm-memory SIZE      with --microvm: guest RAM (e.g. 16G or 8192M; default:
+                        half of host RAM)
+  --vm-cpus N           with --microvm: guest vCPU count (1..255; default:
+                        logical CPUs minus 2)
 
 Managing sandboxes
   --list                every sandbox: size, time played, last played, running
@@ -1559,7 +1692,7 @@ EOF
 # Shared by both spellings of --env, so "--env FOO" is rejected as loudly as
 # "--env=FOO" instead of quietly setting FOO to itself.
 add_env() {                           # reads $_e as KEY=VALUE
-    [[ "$_e" = *=* && -n "${_e%%=*}" ]] \
+    [[ "$_e" = *=* && -n "${_e%%=*}" && "${_e%%=*}" != -* ]] \
         || { echo "--env wants KEY=VALUE with a non-empty key, got '$_e'" >&2; exit 1; }
     ENV_ARGS+=( --setenv "${_e%%=*}" "${_e#*=}" )
 }
@@ -1582,6 +1715,8 @@ DOTNET_SPEC=""; WITH_PROTON_SPEC=""; LAN_ALLOW=(); LAN_ALL=0; HOSTS=0; HOSTS_RW=
 RO_FOLDERS=()
 REQUIRE_CLI=""
 DISCORD="off"; DISCORD_APP_ID=""; DISCORD_APP_ID_SET=0
+VENUS=0                                   # --virtual-gpu
+MICROVM=0; VM_MEMORY=""; VM_CPUS=""       # --microvm / --vm-memory / --vm-cpus
 [ "${MANGOHUD:-0}" = 1 ] && MHUD=1        # an inherited MANGOHUD=1 opts in too
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1600,6 +1735,16 @@ while [ "$#" -gt 0 ]; do
         --net)       NET=1; shift ;;
         --mangohud)  MHUD=1; shift ;;
         --hdr)       HDR=1; shift ;;
+        --virtual-gpu) VENUS=1; shift ;;
+        --microvm)   MICROVM=1; shift ;;
+        --vm-memory) need_args "$#" 2 "--vm-memory needs a size (e.g. 16G or 8192M)"
+                     need_value "$2" "--vm-memory needs a size (e.g. 16G or 8192M)"
+                     VM_MEMORY="$2"; shift 2 ;;
+        --vm-memory=*) VM_MEMORY="${1#--vm-memory=}"; shift ;;
+        --vm-cpus)   need_args "$#" 2 "--vm-cpus needs a number between 1 and 255"
+                     need_value "$2" "--vm-cpus needs a number between 1 and 255"
+                     VM_CPUS="$2"; shift 2 ;;
+        --vm-cpus=*) VM_CPUS="${1#--vm-cpus=}"; shift ;;
         --gamescope) GS=1; GS_SET=1; shift ;;
         --gamescope=*) GS=1; GS_SET=1; read -r -a GS_ARGS <<<"${1#--gamescope=}"; shift ;;
         --print-name) PRINT_NAME=1; shift ;;
@@ -1700,8 +1845,41 @@ case "$X11_BACKEND" in gamescope|satellite) ;; *)
     echo "--x11-backend needs --wayland-x11" >&2; exit 1; }
 [ "$X11_BACKEND" != satellite ] || [ "$GS_SET" = 0 ] || {
     echo "--gamescope cannot be used with --x11-backend=satellite" >&2; exit 1; }
+[ "$MICROVM" = 0 ] || [ "$WAYLAND_X11" = 0 ] || {
+    echo "--microvm does not support --wayland-x11 split display" >&2; exit 1; }
 [ "$WAYLAND_X11" = 0 ] || [ -n "$PROTON_SPEC" ] || {
     echo "--wayland-x11 needs --proton and a runner with per-process graphics selection" >&2; exit 1; }
+[ "$VENUS" = 0 ] || [ "$MICROVM" = 0 ] || {
+    echo "--microvm cannot be combined with --virtual-gpu" >&2; exit 1; }
+if [ -n "$VM_MEMORY" ]; then
+    if [[ "$VM_MEMORY" =~ ^([1-9][0-9]*)([MGmg])?$ ]]; then
+        _vm_amt="${BASH_REMATCH[1]}"; _vm_unit="${BASH_REMATCH[2]:-M}"
+        if [ "${#_vm_amt}" -gt 7 ]; then
+            echo "--vm-memory must be at most 1024G (got: $VM_MEMORY)" >&2; exit 1
+        fi
+        case "$_vm_unit" in
+            G|g) VM_MEMORY_MIB=$(( _vm_amt * 1024 )) ;;
+            *)   VM_MEMORY_MIB=$_vm_amt ;;
+        esac
+        [ "$VM_MEMORY_MIB" -ge 512 ] || {
+            echo "--vm-memory must be at least 512M (got: $VM_MEMORY)" >&2; exit 1; }
+        [ "$VM_MEMORY_MIB" -le 1048576 ] || {
+            echo "--vm-memory must be at most 1024G (got: $VM_MEMORY)" >&2; exit 1; }
+    else
+        echo "--vm-memory must be a size such as 16G or 8192M (got: $VM_MEMORY)" >&2; exit 1
+    fi
+else
+    VM_MEMORY_MIB=""
+fi
+if [ -n "$VM_CPUS" ]; then
+    if [[ ! "$VM_CPUS" =~ ^[1-9][0-9]*$ ]] || [ "$VM_CPUS" -lt 1 ] || [ "$VM_CPUS" -gt 255 ]; then
+        echo "--vm-cpus must be an integer between 1 and 255 (got: $VM_CPUS)" >&2; exit 1
+    fi
+fi
+[ "$MICROVM" = 0 ] || [ "$HOST_X11" = 0 ] || {
+    echo "--microvm cannot be combined with --host-x11" >&2; exit 1; }
+[ "$MICROVM" = 0 ] || [ "$HOSTS_RW" = 0 ] || {
+    echo "--microvm does not support --hosts-writable" >&2; exit 1; }
 # Split display is private X11 with the desktop's Wayland for the game, set
 # up in "landlock" alone. WAYLAND stays 0: everything --wayland asks of
 # gamescope (its own Wayland socket, Proton's Wayland setting) is not wanted.
@@ -2176,6 +2354,62 @@ case "${SANDBOX_SEPARATE_UID:-}" in
     *) echo "sandbox-game: invalid SANDBOX_SEPARATE_UID='${SANDBOX_SEPARATE_UID}' (use 0, 1 or systemd)" >&2
        exit 1 ;;
 esac
+# The virtualized GPU mode's own refusals, before a capture is switched to
+# the systemd backend or anything is mounted: the host X server would answer
+# DRI3 with a render node outside the game's domain, the systemd backend's
+# transient uid cannot connect to the render server's socket, and the card
+# nodes are what the mode exists to keep from the game.
+if [ "$VENUS" = 1 ]; then
+    [ "$HOST_X11" = 0 ] || {
+        echo "--virtual-gpu cannot be combined with --host-x11: the host X" >&2
+        echo "server would answer DRI3 with a render node outside the game's domain" >&2
+        exit 1; }
+    [ "$SEPARATE_UID" != systemd ] || {
+        echo "--virtual-gpu does not work under SANDBOX_SEPARATE_UID=systemd:" >&2
+        echo "the sandbox's transient uid cannot connect to the render server's socket" >&2
+        exit 1; }
+    [ "${SANDBOX_GPU_CARD:-0}" != 1 ] || {
+        echo "--virtual-gpu cannot be combined with SANDBOX_GPU_CARD=1: the" >&2
+        echo "game would have the card nodes the mode exists to keep from it" >&2; exit 1; }
+    _venus_abi="$(python3 -I "$(helper sandbox-landlock)" --abi 2>/dev/null || echo 0)"
+    [[ "$_venus_abi" =~ ^[0-9]+$ ]] || _venus_abi=0
+    [ "$_venus_abi" -ge 6 ] || {
+        echo "--virtual-gpu needs Landlock ABI 6 (Linux 6.12) for scoped signals; this kernel has $_venus_abi" >&2
+        exit 1; }
+fi
+if [ "$MICROVM" = 1 ]; then
+    [ "$HOST_X11" = 0 ] || {
+        echo "--microvm cannot be combined with --host-x11" >&2; exit 1; }
+    [ "$WAYLAND_X11" = 0 ] || {
+        echo "--microvm does not support --wayland-x11 split display" >&2; exit 1; }
+    [ "$SEPARATE_UID" = 0 ] || {
+        echo "--microvm does not yet support SANDBOX_SEPARATE_UID=$SEPARATE_UID (or captures with $CAP/uid or $CAP/managed-uid)" >&2
+        exit 1; }
+    [ "${SANDBOX_GPU_CARD:-0}" != 1 ] || {
+        echo "--microvm cannot be combined with SANDBOX_GPU_CARD=1" >&2; exit 1; }
+    _mvm_abi="$(python3 -I "$(helper sandbox-landlock)" --abi 2>/dev/null || echo 0)"
+    [[ "$_mvm_abi" =~ ^[0-9]+$ ]] || _mvm_abi=0
+    [ "$_mvm_abi" -ge 6 ] || {
+        echo "--microvm needs Landlock ABI 6 (Linux 6.12) for scoped signals; this kernel has $_mvm_abi" >&2
+        exit 1; }
+    python3 -I "$(helper sandbox-landlock)" --has-unix-connect 2>/dev/null || {
+        echo "--microvm needs Landlock Unix-socket filtering (sandbox-landlock --unix-connect-only)" >&2
+        exit 1; }
+    if [ ! -c /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+        echo "--microvm needs a readable and writable /dev/kvm" >&2; exit 1
+    fi
+    if [ ! -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then
+        echo "--microvm needs a readable host kernel image at /usr/lib/modules/$(uname -r)/vmlinuz" >&2; exit 1
+    fi
+    if [ ! -x /usr/libexec/virgl_render_server ]; then
+        echo "--microvm needs /usr/libexec/virgl_render_server (libvirglrenderer)" >&2; exit 1
+    fi
+    if [ ! -e "$VIRTIO_ICD" ]; then
+        echo "--microvm needs Mesa Venus ($VIRTIO_ICD / libvulkan_virtio)" >&2; exit 1
+    fi
+    command -v fuse-overlayfs >/dev/null || {
+        echo "--microvm needs fuse-overlayfs" >&2; exit 1; }
+fi
 if [ "$SEPARATE_UID" = systemd ] || { [ "$SEPARATE_UID" != 1 ] && [ -f "$CAP/uid" ]; }; then
     UIDHELPER="$(helper sandbox-uid)"
     [ -n "$UIDHELPER" ] || { echo "sandbox-uid not found; run install.sh" >&2; exit 1; }
@@ -2423,6 +2657,7 @@ CHDIR=/game
 # that can create it: the EXIT trap is already active when the runtime sockets,
 # the security context and the fuse overlays are made.
 OVERLAY_ARGS=(); CLEANUP=(); PROTON_LAYER=""; PASTA_PID=""; PASTA_BIN=""; DISCORD_PID=""
+VENUS_BASE=""; VENUS_DIR=""; VENUS_SOCK_DIR=""; VENUS_HOST_SOCK=""
 PLAY_START=""; FIFOS=""; BW=""; CHILD=""; NET_FAILED=""
 WL_CONTEXT_HELPER=""; WL_CONTEXT_FD=""
 HOSTS_TMP=""; CLEANED=0
@@ -2504,7 +2739,9 @@ cleanup() {
         w="$BW"; BW=""
         kill -TERM "$w" 2>/dev/null || true
         n=0
-        while [ "$n" -lt 40 ] && kill -0 "$w" 2>/dev/null; do
+        local max_wait=40
+        [ "${MICROVM:-0}" != 1 ] || max_wait=100
+        while [ "$n" -lt "$max_wait" ] && kill -0 "$w" 2>/dev/null; do
             sleep 0.05; n=$((n + 1))
         done
         pkill -KILL -P "$w" 2>/dev/null || true
@@ -2512,7 +2749,8 @@ cleanup() {
         wait "$w" 2>/dev/null || true
     fi
     for m in "${CLEANUP[@]}"; do
-        fusermount3 -u "$m" 2>/dev/null || fusermount -u "$m" 2>/dev/null || true
+        fusermount3 -u "$m" 2>/dev/null || fusermount -u "$m" 2>/dev/null \
+            || fusermount3 -uz "$m" 2>/dev/null || fusermount -uz "$m" 2>/dev/null || true
     done
     CLEANUP=()
     unwork
@@ -2540,6 +2778,15 @@ cleanup() {
             fi
         fi
         rm -f "$PASTA_PID"; PASTA_PID=""
+    fi
+    # The virtualized GPU's render server and its socket: one per launch. The
+    # server dies with bwrap (see "the render server"), so what is left here
+    # is its folder -- a socket a killed earlier launch left behind would
+    # keep the next server from binding its place.
+    if [ -n "$VENUS_DIR" ]; then
+        rm -rf -- "$VENUS_DIR"
+        rmdir -- "${VENUS_DIR%/*}" 2>/dev/null || true
+        VENUS_DIR=""; VENUS_SOCK_DIR=""; VENUS_HOST_SOCK=""
     fi
     # Under a uid of its own, what the game changed in its own folder, copied
     # up with that folder's permissions, is opened to you again: see share in
@@ -3600,8 +3847,8 @@ if [ "$MHUD" = 1 ]; then
     # gamescope_args, and mangoapp breaks on the socket however it got there.
     # In split display the game draws on the desktop, out of mangoapp's sight:
     # the wrapper then covers the whole Proton command, X11 launchers included.
-    [ "$GS" = 1 ] && [ "$GS_EXPOSE" = 0 ] && [ "$WAYLAND_X11" = 0 ] && MHUD_VIA_APP=1
-    [ "$MHUD_VIA_APP" = 1 ] || command -v mangohud >/dev/null || {
+    [ "$MICROVM" = 0 ] && [ "$GS" = 1 ] && [ "$GS_EXPOSE" = 0 ] && [ "$WAYLAND_X11" = 0 ] && MHUD_VIA_APP=1
+    [ "$MHUD_VIA_APP" = 1 ] || [ "$MICROVM" = 1 ] || command -v mangohud >/dev/null || {
         echo "mangohud not found (openSUSE: zypper in mangohud)" >&2; exit 1; }
     CFG="${XDG_CONFIG_HOME:-$HOME/.config}/MangoHud"
     if [ -d "$CFG" ]; then
@@ -3628,7 +3875,11 @@ if [ "$MHUD" = 1 ]; then
         done
         echo "sandbox-game: MangoHud shortcuts disabled in split mode so closing gamescope can leave the game running" >&2
     fi
-    [ "$MHUD_VIA_APP" = 1 ] || set -- mangohud "$@"
+    if [ "$MICROVM" = 1 ]; then
+        MANGOHUD_ARGS+=( --setenv MANGOHUD 1 )
+    elif [ "$MHUD_VIA_APP" = 0 ]; then
+        set -- mangohud "$@"
+    fi
 fi
 
 # ---- gamescope -------------------------------------------------------------
@@ -3786,6 +4037,16 @@ if [ "$GS" = 1 ]; then
     if [ "$MHUD_VIA_APP" = 1 ]; then
         if command -v mangoapp >/dev/null; then
             GS_CMD+=( --mangoapp )
+            # User --env variables stay in the inner game domain, so forward
+            # only MANGOHUD_CONFIG to gamescope's mangoapp when set.
+            _mh_cfg=""; _mh_has_cfg=0
+            for ((i = 0; i < ${#ENV_ARGS[@]}; i += 3)); do
+                if [ "${ENV_ARGS[i + 1]}" = MANGOHUD_CONFIG ]; then
+                    _mh_cfg="${ENV_ARGS[i + 2]}"
+                    _mh_has_cfg=1
+                fi
+            done
+            [ "$_mh_has_cfg" = 0 ] || GS_CMD=( env "MANGOHUD_CONFIG=$_mh_cfg" "${GS_CMD[@]}" )
         else
             # Not fatal: losing the overlay beats refusing to start the game.
             echo "sandbox-game: warning: --mangohud under gamescope needs the mangoapp package;" >&2
@@ -3989,19 +4250,23 @@ if [ -S "$SANDBOX_PULSE" ]; then
     AUDIO_ARGS=( --ro-bind "$SANDBOX_PULSE" "$RT/pulse/native"
         --setenv PULSE_SERVER "unix:$RT/pulse/native" )
 else
-    [ "$SEPARATE_UID" != 0 ] || ! required audio || {
+    [ "$SEPARATE_UID" != 0 ] || [ "$MICROVM" = 1 ] || ! required audio || {
         echo "sandbox-game: not starting $NAME: it requires playback-only sound, and there is no sandbox sound server" >&2
         exit 1; }
-    [ "$SEPARATE_UID" != 0 ] || {     # it gets none of these then
+    [ "$SEPARATE_UID" != 0 ] || [ "$MICROVM" = 1 ] || {     # it gets none of these then
     echo "sandbox-game: warning: no playback-only sound server; the game can record and load sound server modules" >&2
     echo "                       (./install.sh --restrict-audio sets one up)" >&2; }
-    runtime_socket "$RT/pipewire-0" || exit 1
-    PIPEWIRE_BIND="$SOCKET_BIND"
-    runtime_socket "$RT/pulse" || exit 1
-    PULSE_BIND="$SOCKET_BIND"
-    AUDIO_ARGS=( --ro-bind-try "$PIPEWIRE_BIND" "$RT/pipewire-0"
-        --ro-bind-try "$PULSE_BIND" "$RT/pulse"
-        --setenv PULSE_SERVER "unix:$RT/pulse/native" )
+    if [ "$MICROVM" = 0 ]; then
+        runtime_socket "$RT/pipewire-0" || exit 1
+        PIPEWIRE_BIND="$SOCKET_BIND"
+        runtime_socket "$RT/pulse" || exit 1
+        PULSE_BIND="$SOCKET_BIND"
+        AUDIO_ARGS=( --ro-bind-try "$PIPEWIRE_BIND" "$RT/pipewire-0"
+            --ro-bind-try "$PULSE_BIND" "$RT/pulse"
+            --setenv PULSE_SERVER "unix:$RT/pulse/native" )
+    else
+        AUDIO_ARGS=()
+    fi
 fi
 
 # ---- Discord ------------------------------------------------------------------
@@ -4141,6 +4406,127 @@ if [ "$DISCORD" = full ]; then
     fi
 fi
 
+# ---- virtualized GPU (Venus) ------------------------------------------------
+# --virtual-gpu: the game's Vulkan goes to Mesa's Venus driver, which
+# talks to a virglrenderer render server over a Unix socket; the server opens
+# the render nodes, the game never does. One server per launch, as the mode
+# would have it: without --no-fork --multi-clients it forks a child for every
+# connection, so each game's contexts live and die with the game.
+#
+# What this sets up is mounts, environment and the script that starts the
+# server; that script runs once the launch can no longer be refused for
+# anything else (see "landlock" and "the render server" below), so one refused
+# here leaves nothing running. Under a private display server the game's
+# Landlock domain gets no render nodes at all, only this socket; gamescope
+# keeps them in the outer domain, where the display is drawn. Under it,
+# gamescope's or satellite's Xwayland is replaced by
+# virtual-gpu/xwayland-no-glamor: without glamor it offers no DRI3, whose Open
+# answer would hand X11 clients a render node descriptor opened outside the
+# game's domain, past Landlock's path rules (virtual-gpu/dri3_open_probe.py).
+VENUS_BWRAP=(); VENUS_ENV=(); VENUS_LAUNCH=()
+if [ "$VENUS" = 1 ]; then
+    [ -e "$VIRTIO_ICD" ] || {
+        echo "--virtual-gpu needs Mesa's Venus driver (openSUSE: zypper in libvulkan_virtio)" >&2
+        exit 1; }
+    VENUS_SERVER="$(command -v virgl_test_server)" || {
+        echo "--virtual-gpu needs the render server" >&2
+        echo "(openSUSE: zypper in virglrenderer-test-server)" >&2; exit 1; }
+    VENUS_ENV=( VK_DRIVER_FILES="$VIRTIO_ICD"
+                VN_DEBUG=vtest VTEST_SOCKET_NAME=/run/sandbox-venus/venus.sock )
+    # Keep vtest enabled if the user overrides VN_DEBUG (for example to turn on
+    # VK_EXT_memory_budget with VN_DEBUG=mem_budget or VN_DEBUG=vtest,mem_budget).
+    for ((i = 0; i < ${#ENV_ARGS[@]}; i += 3)); do
+        if [ "${ENV_ARGS[i + 1]}" = VN_DEBUG ]; then
+            case ",${ENV_ARGS[i + 2]}," in
+                *,vtest,*) ;;
+                *) ENV_ARGS[i + 2]="vtest${ENV_ARGS[i + 2]:+,${ENV_ARGS[i + 2]}}" ;;
+            esac
+        fi
+    done
+    # A folder of this launch's own, apart from sandbox-game/ (which --net
+    # delegates whole under the systemd backend). The socket lives in a
+    # subfolder so the render server can bind it without ever seeing server.py
+    # or server.json. The socket path must fit in sun_path (108 bytes with the
+    # terminating NUL); literal and hashed names use distinct prefixes so they
+    # cannot collide.
+    VENUS_BASE="$RT/sandbox-venus"
+    VENUS_DIR="$VENUS_BASE/n-$NAME"
+    if [ "$(printf '%s' "$VENUS_DIR/sock/venus.sock" | wc -c)" -gt 107 ]; then
+        VENUS_DIR="$VENUS_BASE/h-$(printf '%s' "$NAME" | sha256sum | cut -c1-16)"
+    fi
+    [ "$(printf '%s' "$VENUS_DIR/sock/venus.sock" | wc -c)" -le 107 ] || {
+        echo "--virtual-gpu: this runtime directory's path is too long for a Unix socket" >&2
+        exit 1; }
+    VENUS_SOCK_DIR="$VENUS_DIR/sock"
+    VENUS_HOST_SOCK="$VENUS_SOCK_DIR/venus.sock"
+    VENUS_BWRAP+=( --perms 0700 --dir /run/sandbox-venus
+                   --ro-bind "$VENUS_HOST_SOCK" /run/sandbox-venus/venus.sock )
+    # The host driver compiles every pipeline the game asks for; its cache
+    # keeps that from being redone each launch. One per game, in the
+    # sandbox's folder but not in anything bound into it, so a game cannot
+    # plant entries for the server to load. Created below after all refusals.
+    VENUS_CACHE="$CAP/venus-cache"
+    if [ "$OUTER_DISPLAY" = 1 ]; then
+        # The variables must reach the game only: gamescope, which draws on
+        # the GPU itself, would read them as its own -- so they are set for
+        # the game's domain, at "landlock". Here only its Landlock rules
+        # change, and the DRI3 hole in its Xwayland is closed.
+        _vg="$(helper virtual-gpu/xwayland-no-glamor)"
+        if [ "$X11_BACKEND" = satellite ]; then
+            _xw="$XWAYLAND_BIN"
+        else
+            _xw="$(command -v Xwayland 2>/dev/null || true)"
+        fi
+        [ -n "$_xw" ] && [ -n "$_vg" ] && [ -x "$_vg" ] || {
+            echo "--virtual-gpu needs Xwayland and virtual-gpu/xwayland-no-glamor," >&2
+            echo "installed with this script (./install.sh): without it the private X" >&2
+            echo "server answers DRI3 with a render node opened outside the game's domain" >&2
+            exit 1; }
+        # The wrapper execs the real Xwayland, which this makes reachable at
+        # the fixed path the wrapper names, with -shm (no glamor/DRI3). After
+        # SATELLITE_ARGS above, so it wins over satellite's own bind too.
+        if [ "$X11_BACKEND" = satellite ]; then
+            VENUS_BWRAP+=( --ro-bind "$(realpath "$_xw")" /run/xwayland-real
+                           --ro-bind "$_vg" /run/sandbox-x11-bin/Xwayland )
+        else
+            VENUS_BWRAP+=( --ro-bind "$(realpath "$_xw")" /run/xwayland-real )
+            case "$_xw" in
+                /usr/*)
+                    VENUS_BWRAP+=( --ro-bind "$_vg" "$_xw" )
+                    if [ "$_xw" != /usr/bin/Xwayland ] && [ -e /usr/bin/Xwayland ]; then
+                        VENUS_BWRAP+=( --ro-bind "$_vg" /usr/bin/Xwayland )
+                    fi ;;
+                *)
+                    VENUS_BWRAP+=( --ro-bind "$_vg" /usr/bin/Xwayland ) ;;
+            esac
+        fi
+    else
+        # No private display server, one Landlock domain: the variables go
+        # into the sandbox's environment like any other, still beaten by
+        # --env, which is applied last.
+        for _v in "${VENUS_ENV[@]}"; do
+            VIDEO_ENV+=( --setenv "${_v%%=*}" "${_v#*=}" )
+        done
+    fi
+    if [ "$GS" = 0 ]; then
+        # Neither single-domain Wayland/headless nor xwayland-satellite with
+        # Xwayland -shm uses GPU device nodes, so keep them out of the mount
+        # namespace altogether.
+        _dev=()
+        for ((i = 0; i < ${#DEVICE_ARGS[@]}; i++)); do
+            case "${DEVICE_ARGS[i]}" in
+                --dev-bind|--dev-bind-try)
+                    case "${DEVICE_ARGS[i+1]}" in
+                        /dev/dri/renderD*|/dev/nvidia*) i=$((i + 2)); continue ;;
+                    esac ;;
+            esac
+            _dev+=( "${DEVICE_ARGS[i]}" )
+        done
+        if [ "${#_dev[@]}" -gt 0 ]; then DEVICE_ARGS=( "${_dev[@]}" ); else DEVICE_ARGS=(); fi
+    fi
+    echo "sandbox-game: 32-bit programs get no GPU this way; there is no 32-bit Venus driver" >&2
+fi
+
 # ---- desktop settings ------------------------------------------------------
 # GTK takes a title bar's buttons from GNOME's button-layout setting, which it
 # reads through the settings portal or dconf -- neither is in here -- so every
@@ -4160,6 +4546,13 @@ if [ "$HEADLESS" = 0 ] && command -v gsettings >/dev/null \
 fi
 
 # ---- overlay for the game's own install dir --------------------------------
+# The render server's folder; a killed earlier launch may have left one.
+if [ -n "$VENUS_DIR" ]; then
+    [ -d "$VENUS_CACHE" ] || mkdir -m 0700 -- "$VENUS_CACHE"
+    [ -d "$VENUS_BASE" ] || mkdir -m 0700 -- "$VENUS_BASE"
+    rm -rf -- "$VENUS_DIR"
+    mkdir -m 0700 -- "$VENUS_DIR" "$VENUS_SOCK_DIR"
+fi
 # Prefer bwrap's built-in --overlay; many distro builds compile it out, so fall
 # back to a pre-mounted fuse-overlayfs that we bind into the sandbox.
 # Proton gets one too, whose writes are thrown away: Valve's builds lock
@@ -4175,13 +4568,36 @@ fuse_overlay() {                     # lower, upper, work, mountpoint
 }
 # Under a uid of its own, sandbox-uid mounts these itself (see there), from
 # the same options, whatever this bwrap supports.
-if [ "$SEPARATE_UID" != 0 ] || [[ "$(bwrap --help 2>&1)" == *--overlay* ]]; then     # no grep -q: see probe_limits
+if [ "$MICROVM" = 1 ]; then
+    # sandbox-vm-supervisor mounts host fuse-overlayfs for /game (and /proton)
+    # and writes $CAP/.overlay-fuse before mounting. Register $CAP/merged here
+    # too so cleanup() unmounts it if the supervisor is SIGKILLed.
+    CLEANUP+=( "$CAP/merged" )
+    OVERLAY_ARGS=()
+elif [ "$SEPARATE_UID" != 0 ] || [[ "$(bwrap --help 2>&1)" == *--overlay* ]]; then     # no grep -q: see probe_limits
+    # A prior launch (e.g. --microvm or bwrap without --overlay) may have
+    # mounted overlay/rw through fuse-overlayfs, whose .wh..wh..opq markers
+    # kernel overlayfs ignores. Unmount any stale FUSE mount before converting.
+    if [ "$SEPARATE_UID" = 0 ]; then
+        unmount_if_mounted "$CAP/merged" || {
+            echo "sandbox-game: cannot unmount stale overlay at $CAP/merged" >&2
+            exit 1; }
+        if [ -e "$CAP/.overlay-fuse" ]; then
+            "$(helper sandbox-uid)" adopt-overlay "$CAP" 18>&- || exit 1
+        fi
+    fi
     OVERLAY_ARGS=( --overlay-src "$GAMEDIR" --overlay "$CAP/overlay/rw" "$CAP/overlay/work" /game )
     [ -z "$PROTON" ] || OVERLAY_ARGS+=( --overlay-src "$PROTON" --tmp-overlay /proton )
 else
     command -v fuse-overlayfs >/dev/null || {
         echo "bwrap lacks --overlay and fuse-overlayfs is not installed" >&2
         echo "install fuse-overlayfs (openSUSE: zypper in fuse-overlayfs)" >&2; exit 1; }
+    unmount_if_mounted "$CAP/merged" || {
+        echo "sandbox-game: cannot unmount stale overlay at $CAP/merged" >&2
+        exit 1; }
+    # Mark before mounting so even a SIGKILL-interrupted launch triggers
+    # conversion before returning to kernel overlayfs.
+    : > "$CAP/.overlay-fuse"
     fuse_overlay "$GAMEDIR" "$CAP/overlay/rw" "$CAP/overlay/work" "$CAP/merged"
     CLEANUP+=( "$CAP/merged" )
     OVERLAY_ARGS=( --bind "$CAP/merged" /game )
@@ -4674,16 +5090,21 @@ EOF
 # bwrap reads the filter from an fd, so it is unlinked as soon as that is open.
 SECCOMP="$(helper sandbox-seccomp)"
 [ -n "$SECCOMP" ] || { echo "sandbox-seccomp not found; run install.sh" >&2; exit 1; }
-SECCOMP_BPF="$(mktemp)"
-"$SECCOMP" > "$SECCOMP_BPF" || { rm -f "$SECCOMP_BPF"
-    echo "could not build the seccomp filter; not starting unconfined" >&2; exit 1; }
-exec 9< "$SECCOMP_BPF"; rm -f "$SECCOMP_BPF"
+LANDLOCK="$(helper sandbox-landlock)"
+[ -n "$LANDLOCK" ] || { echo "sandbox-landlock not found; run install.sh" >&2; exit 1; }
+if [ "$MICROVM" = 0 ]; then
+    SECCOMP_BPF="$(mktemp)"
+    "$SECCOMP" > "$SECCOMP_BPF" || { rm -f "$SECCOMP_BPF"
+        echo "could not build the seccomp filter; not starting unconfined" >&2; exit 1; }
+    exec 9< "$SECCOMP_BPF"; rm -f "$SECCOMP_BPF"
+fi
 
 # ---- resource limits -------------------------------------------------------
 # See probe_limits. Without a user manager to ask -- a bare TTY, some
 # containers -- say so and go on: this guards the desktop's responsiveness,
-# not the game's reach. systemd-run execs bwrap in place, so --die-with-parent
-# still means this shell.
+# not the game's reach. systemd-run execs its command in place, so
+# --die-with-parent still means this shell -- or, with the virtualized GPU,
+# the wrapper started from here, which is tied to this shell the same way.
 if probe_limits; then
     # Asked once more, now that they are applied: required, they must hold.
     if [ -n "$UNLIMITED" ] && required limits; then
@@ -4701,6 +5122,235 @@ else
     echo "sandbox-game: warning: no systemd user manager; running without memory, CPU or task limits" >&2
 fi
 
+# ---- KVM microVM backend (--microvm) ---------------------------------------
+if [ "$MICROVM" = 1 ]; then
+    if [ "$NET" = 1 ]; then
+        command -v passt >/dev/null || {
+            echo "--microvm --net needs passt (openSUSE: zypper in passt)" >&2
+            exit 1
+        }
+    fi
+    MVM_SUP="$(helper microvm/sandbox-vm-supervisor)"
+    [ -n "$MVM_SUP" ] && [ -x "$MVM_SUP" ] || {
+        echo "--microvm needs built microvm helpers (run 'make -C microvm all' and './install.sh')" >&2
+        exit 1
+    }
+    # Validate read-only binds inside persistent RW shares against guest-planted symlinks.
+    HOME_N="$(realpath -ms -- "$HOME")"
+    for ((i = 0; i + 2 < ${#EXTRA_RO[@]} + ${#RO_FOLDER_ARGS[@]}; i += 3)); do
+        if [ "$i" -lt "${#EXTRA_RO[@]}" ]; then
+            ro_dest="$(realpath -ms -- "${EXTRA_RO[i+2]}")"; ro_opt=--ro
+        else
+            ro_dest="${RO_FOLDER_ARGS[i - ${#EXTRA_RO[@]} + 2]}"; ro_opt=--ro-folder
+        fi
+        if [[ "$ro_dest/" == "$HOME_N"/?* ]]; then
+            bind_target_safe "${ro_dest#"$HOME_N"/}" "$CAP/home" || {
+                echo "$ro_opt: not binding $ro_dest: a symbolic link is on the way there in the sandbox's home" >&2
+                exit 1; }
+        elif [[ "$ro_dest/" == /game/?* ]]; then
+            bind_target_safe "${ro_dest#/game/}" "$CAP/overlay/rw" "$GAMEDIR" || {
+                echo "$ro_opt: not binding $ro_dest: a symbolic link is on the way there in /game" >&2
+                exit 1; }
+        elif [[ "$ro_dest/" == /compat/?* ]]; then
+            bind_target_safe "${ro_dest#/compat/}" "$CAP/compat" || {
+                echo "$ro_opt: not binding $ro_dest: a symbolic link is on the way there in /compat" >&2
+                exit 1; }
+        fi
+    done
+
+    if [ -n "$VM_CPUS" ]; then
+        MVM_VCPUS="$VM_CPUS"
+    else
+        _ncpu="$(nproc)"
+        MVM_VCPUS=$(( _ncpu > 2 ? _ncpu - 2 : 1 ))
+    fi
+    if [ -n "$VM_MEMORY_MIB" ]; then
+        MVM_RAM_MIB="$VM_MEMORY_MIB"
+    else
+        _mem_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+        MVM_RAM_MIB=$(( _mem_kb / 1024 / 2 ))
+        [ "$MVM_RAM_MIB" -ge 1024 ] || MVM_RAM_MIB=1024
+    fi
+
+    MVM_CMD=(
+        "$MVM_SUP"
+        --name "$NAME"
+        --vcpus "$MVM_VCPUS"
+        --ram-mib "$MVM_RAM_MIB"
+        --gpu-shm-mib 8192
+        --game-dir "$GAMEDIR"
+        --capture-dir "$CAP"
+        --home-dir "$CAP/home"
+        --guest-home "$HOME"
+        --guest-user "$(id -un)"
+        --uid "$(id -u)"
+        --gid "$(id -g)"
+        --workdir "$CHDIR"
+    )
+    if [ -S "$SANDBOX_PULSE" ]; then
+        MVM_CMD+=( --pulse-socket "$SANDBOX_PULSE" )
+    else
+        echo "sandbox-game: warning: no playback-only sound server, so no sound under --microvm" >&2
+        echo "                       (./install.sh --restrict-audio sets one up)" >&2
+    fi
+    if [ -n "${DISCORD_LISTEN:-}" ] && [ -S "$DISCORD_LISTEN" ]; then
+        MVM_CMD+=( --discord-socket "$DISCORD_LISTEN" )
+    fi
+    if [ "$NET" = 1 ]; then
+        MVM_CMD+=(
+            --net
+            --net-mac "$MAC"
+            --net-pasta-bin "$PASTA_BIN"
+            --net-pasta-pidfile "$PASTA_PID"
+            --net-dns-addr "$DNS_ADDR"
+            --net-allow-lan "$LAN_RULES"
+        )
+        [ "$LAN_ALL" = 0 ] || MVM_CMD+=( --net-lan )
+    fi
+    [ ! -s "$CAP/machine-id" ] || MVM_CMD+=( --machine-id-file "$CAP/machine-id" )
+    if [ "$HOSTS" = 1 ]; then
+        HOSTS_TMP="$(mktemp)" || exit 1
+        cat <&5 > "$HOSTS_TMP" 2>/dev/null || true
+        MVM_CMD+=( --hosts-file "$HOSTS_TMP" )
+    fi
+    if [ -n "$PROTON" ]; then
+        MVM_CMD+=( --proton-dir "$PROTON" --prefix-dir "$CAP/compat" --prefix-mount /compat )
+    fi
+
+    # Translate bwrap mount/env arrays from all runtimes into microvm shares/env.
+    MVM_TAG_IDX=0
+    mvm_add_bwrap_args() {
+        local is_user_env="$1"; shift
+        local i=0 op src dst key val
+        local -a a=( "$@" )
+        while [ "$i" -lt "${#a[@]}" ]; do
+            op="${a[i]}"
+            case "$op" in
+                --clearenv) i=$((i + 1)) ;;
+                --setenv)
+                    key="${a[i+1]}"; val="${a[i+2]}"; i=$((i + 3))
+                    case "$key" in
+                        XDG_RUNTIME_DIR|WAYLAND_DISPLAY|DISPLAY) continue ;;
+                        # Proton's winewayland driver does not map windows over Sommelier;
+                        # keep Xwayland unless the user explicitly requested it via --env.
+                        PROTON_ENABLE_WAYLAND) [ "$is_user_env" = 1 ] || continue ;;
+                        STEAM_COMPAT_CONFIG)
+                            [ "$is_user_env" = 1 ] || [ "$val" != wayland ] || continue ;;
+                    esac
+                    MVM_CMD+=( --env "$key=$val" ) ;;
+                --ro-bind|--ro-bind-try)
+                    src="${a[i+1]}"; dst="${a[i+2]}"; i=$((i + 3))
+                    [ -e "$src" ] || continue
+                    case "$dst" in /game|/proton|/compat|"$HOME") continue ;; esac
+                    if [ -d "$src" ]; then
+                        [[ "$src" != *:* && "$dst" != *:* ]] || {
+                            echo "--microvm: path with ':' cannot be shared via virtiofs: $src -> $dst" >&2
+                            exit 1; }
+                        MVM_TAG_IDX=$((MVM_TAG_IDX + 1))
+                        MVM_CMD+=( --share-ro "ro$MVM_TAG_IDX:$src:$dst" )
+                    elif [ -f "$src" ]; then
+                        [[ "$src" != *:* && "$dst" != *:* ]] || {
+                            echo "--microvm: path with ':' cannot be bound read-only: $src -> $dst" >&2
+                            exit 1; }
+                        MVM_CMD+=( --bind-file-ro "$src:$dst" )
+                    fi ;;
+                --bind|--bind-try)
+                    src="${a[i+1]}"; dst="${a[i+2]}"; i=$((i + 3))
+                    [ -e "$src" ] || continue
+                    case "$dst" in /game|/proton|/compat|"$HOME") continue ;; esac
+                    if [ -d "$src" ]; then
+                        [[ "$src" != *:* && "$dst" != *:* ]] || {
+                            echo "--microvm: path with ':' cannot be shared via virtiofs: $src -> $dst" >&2
+                            exit 1; }
+                        MVM_TAG_IDX=$((MVM_TAG_IDX + 1))
+                        MVM_CMD+=( --share-rw "rw$MVM_TAG_IDX:$src:$dst" )
+                    elif [ -f "$src" ]; then
+                        echo "sandbox-game: warning: --microvm does not support single-file writable bind: $src -> $dst" >&2
+                    fi ;;
+                --dir|--perms|--tmpfs) i=$((i + 2)) ;;
+                --symlink|--ro-bind-data) i=$((i + 3)) ;;
+                *) i=$((i + 1)) ;;
+            esac
+        done
+    }
+    mvm_add_bwrap_args 0 \
+        "${BASE_ENV[@]}" \
+        "${VIDEO_ENV[@]}" \
+        "${TOOLS_ARGS[@]}" \
+        "${EXTRA_RO[@]}" \
+        "${RO_FOLDER_ARGS[@]}" \
+        "${PROTON_ARGS[@]}" \
+        "${MKXP_ARGS[@]}" \
+        "${PGMMV_ARGS[@]}" \
+        "${RENPY_ARGS[@]}" \
+        "${GODOT_ARGS[@]}" \
+        "${KIRI_ARGS[@]}" \
+        "${SAVES_ARGS[@]}" \
+        "${DOTNET_ARGS[@]}" \
+        "${WITH_PROTON_ARGS[@]}" \
+        "${WINE_ENV_ARGS[@]}" \
+        "${MANGOHUD_ARGS[@]}"
+    # Apply user --env last so it wins inside the guest only.
+    mvm_add_bwrap_args 1 "${ENV_ARGS[@]}"
+
+    if [ -n "${SANDBOX_WARNING_BOUNDARY:-}" ]; then
+        boundary_size="$(stat -L -c %s /proc/self/fd/3 3>&2 2>/dev/null)" || boundary_size=0
+        printf '%s\n' "${boundary_size:-0}" > "$SANDBOX_WARNING_BOUNDARY" 2>/dev/null || true
+    fi
+    if [ "$DISCORD" != off ] && [ -z "$DISCORD_PID" ]; then
+        start_discord_helper detect || true
+    fi
+    _mvm_close_fds() {
+        exec 4<&- 5<&- 6<&- 7<&- 8<&- 9<&- 14<&- 18>&- 19<&- 20<&- 21<&-
+        if [[ "${WL_CONTEXT_FD:-}" =~ ^[0-9]+$ ]]; then
+            eval "exec ${WL_CONTEXT_FD}<&-"
+        fi
+        if [[ "${WL_CONTEXT[0]:-}" =~ ^[0-9]+$ ]]; then
+            eval "exec ${WL_CONTEXT[0]}<&-"
+        fi
+    }
+    PLAY_START="$(date +%s)"
+    if [ "$HEADLESS" = 1 ]; then
+        ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_CMD[@]}" -- "$@" ) &
+        BW=$!
+        wait "$BW" && rc=0 || rc=$?
+        BW=""
+    elif [ "$GS" = 1 ]; then
+        MVM_GS=( env WAYLAND_DISPLAY="$WL_HOST" gamescope "${GS_ARGS[@]}" )
+        [[ " ${GS_ARGS[*]} " == *" --expose-wayland "* ]] || MVM_GS+=( --expose-wayland )
+        [ "$HDR" != 1 ] || [[ " ${GS_ARGS[*]} " == *" --hdr-enabled "* ]] || MVM_GS+=( --hdr-enabled )
+        ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_GS[@]}" -- /bin/sh -c '
+            set -eu
+            if [ -z "${WAYLAND_DISPLAY:-}" ] || [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+                echo "sandbox-game: gamescope did not expose a Wayland socket for --microvm" >&2
+                exit 1
+            fi
+            sock="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+            i=0
+            while [ ! -S "$sock" ] && [ "$i" -lt 100 ]; do
+                i=$((i + 1))
+                sleep 0.05
+            done
+            [ -S "$sock" ] || { echo "sandbox-game: gamescope socket missing: $sock" >&2; exit 1; }
+            sup="$1"; shift
+            exec "$sup" --wayland-socket "$sock" --xwayland --glamor "$@"
+        ' _ "${MVM_CMD[@]}" -- "$@" ) &
+        BW=$!
+        wait "$BW" && rc=0 || rc=$?
+        BW=""
+    else
+        ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_CMD[@]}" \
+            --wayland-socket "$WL_HOST" --xwayland --glamor -- "$@" ) &
+        BW=$!
+        wait "$BW" && rc=0 || rc=$?
+        BW=""
+    fi
+    cleanup; trap - EXIT INT TERM HUP
+    if [ -n "$PROTON" ]; then keep_registry || true; fi
+    if [ -e "$CAP/.stopped" ]; then rm -f "$CAP/.stopped"; rc=0; fi
+    exit "$rc"
+fi
+
 # ---- a uid of its own ------------------------------------------------------
 # SANDBOX_SEPARATE_UID=1: the game runs as a subordinate uid of its own rather
 # than as you, so a slip in any layer above meets permissions that are not
@@ -4713,6 +5363,7 @@ if [ "$SEPARATE_UID" = 1 ]; then
     [ -n "$UIDHELPER" ] || { echo "sandbox-uid not found; run install.sh" >&2; exit 1; }
     command -v setfacl >/dev/null || { echo "SANDBOX_SEPARATE_UID needs setfacl (the acl package)" >&2; exit 1; }
     IDS="$("$UIDHELPER" ids "$CAP")" || exit 1
+    SB_UID="${IDS%% *}"
     SB_CLIENTS="${IDS#* }"
     for s in "${WL_HOST:-}" "$SANDBOX_PULSE" "${DISCORD_LISTEN:-}"; do
         [ -S "$s" ] || continue
@@ -4803,6 +5454,465 @@ elif [ "$SEPARATE_UID" = systemd ]; then
                "$(command -v python3)" -I "$UIDHELPER" managed-launch "$CAP" "${MANAGED_NET[@]}" -- )
 fi
 
+# ---- the virtualized GPU's render server ------------------------------------
+# The scope, or this shell, starts the wrapper below before bwrap: it starts
+# the server confined to the GPU and its own folder, waits until it listens,
+# and then runs bwrap under it. Server and game share the scope's memory, CPU
+# and task limits, and the wrapper ends the server when bwrap exits -- and
+# bwrap when the server dies, so a game never runs on without the GPU it was
+# started with. A launcher that is killed, crashes or is OOM-killed takes the
+# wrapper with it, and through it the rest, instead of leaving the server
+# behind. The server's environment is built from nothing, its inherited
+# descriptors are closed, and it runs under the launch's seccomp policy and a
+# Landlock rule set of its own: no $HOME, no /tmp, no display or sound socket.
+# Around those, a bwrap of its own gives it a pid namespace with its own
+# /proc, so the rule for /proc covers the server and the workers it forks and
+# nothing else; its own /dev/shm; and no network. When the server goes, the
+# pid namespace takes every worker with it.
+if [ "$VENUS" = 1 ]; then
+    VENUS_ACL=""
+    [ "$SEPARATE_UID" != 1 ] || VENUS_ACL="$SB_UID"
+    VENUS_ETC_KEEP=(
+        ld.so.cache ld.so.conf ld.so.conf.d
+        alternatives
+        os-release localtime
+        vulkan glvnd egl drirc nvidia
+    )
+    VENUS_ETC_LIST="$(python3 -I -c "$ETC_HELPER" "${VENUS_ETC_KEEP[@]}" -- 18>&-)" || {
+        echo "could not work out the render server's /etc; not starting the game" >&2; exit 1; }
+    VENUS_ETC_ARGS=()
+    [ -z "$VENUS_ETC_LIST" ] || mapfile -t VENUS_ETC_ARGS <<<"$VENUS_ETC_LIST"
+    VENUS_ETC_ARGS=( --perms 0755 --tmpfs /etc "${VENUS_ETC_ARGS[@]}" --remount-ro /etc )
+    VENUS_SECCOMP_BPF="$VENUS_DIR/seccomp.bpf"
+    ( umask 077; "$SECCOMP" --venus > "$VENUS_SECCOMP_BPF" ) || {
+        rm -f -- "$VENUS_SECCOMP_BPF"
+        echo "could not build the render server's seccomp filter; not starting unconfined" >&2
+        exit 1; }
+    # A minimal rootfs for the render server: only its libraries, driver
+    # configs, GPU sysfs/device nodes, socket subfolder and shader cache. No
+    # host /home, /tmp, /run, desktop sockets, or server.py/server.json exist
+    # in its mount namespace; bwrap loads the pre-compiled --venus seccomp BPF
+    # directly, and Landlock enforces the same paths plus Unix connect
+    # restriction and signal/abstract-socket scoping from inside.
+    VENUS_SERVER_REAL="$(realpath -- "$VENUS_SERVER")"
+    VENUS_SERVER_BWRAP=(
+        --unshare-all --unshare-user --disable-userns --seccomp 9
+        --die-with-parent --new-session
+        --ro-bind /usr /usr
+        --symlink usr/lib   /lib
+        --symlink usr/lib64 /lib64
+        --symlink usr/bin   /bin
+        --symlink usr/sbin  /sbin
+        "${VENUS_ETC_ARGS[@]}"
+        --ro-bind-try /sys/bus /sys/bus
+        --ro-bind-try /sys/class/drm /sys/class/drm
+        --ro-bind-try /sys/dev/char /sys/dev/char
+        --ro-bind-try /sys/devices /sys/devices
+        --proc /proc
+        --dev /dev
+        --tmpfs /dev/shm
+        --ro-bind "$LANDLOCK" /run/sandbox-landlock
+        --bind "$VENUS_SOCK_DIR" /run/venus-sock
+        --bind "$VENUS_CACHE" /run/venus-cache
+    )
+    case "$VENUS_SERVER_REAL" in
+        /usr/*) VENUS_SERVER_EXEC="$VENUS_SERVER_REAL" ;;
+        *)
+            VENUS_SERVER_BWRAP+=( --ro-bind "$VENUS_SERVER_REAL" /run/virgl_test_server )
+            VENUS_SERVER_EXEC="/run/virgl_test_server" ;;
+    esac
+    VENUS_RULES=( --ls / --ls /dev --ls /dev/dri
+                  --ro /usr --ro /etc --ro /proc
+                  --ro /sys/bus --ro /sys/class/drm --ro /sys/dev/char --ro /sys/devices
+                  --ro /run/sandbox-landlock
+                  --rw /dev/null --rw /dev/urandom --rw /dev/random --rw /dev/zero
+                  --rw /dev/shm --rw /run/venus-sock --rw /run/venus-cache )
+    [ "$VENUS_SERVER_EXEC" != /run/virgl_test_server ] || VENUS_RULES+=( --ro /run/virgl_test_server )
+    for _d in /dev/dri/renderD* /dev/nvidia[0-9]* /dev/nvidiactl \
+              /dev/nvidia-modeset /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+        [ ! -c "$_d" ] || {
+            VENUS_SERVER_BWRAP+=( --dev-bind "$_d" "$_d" )
+            VENUS_RULES+=( --rw "$_d" )
+        }
+    done
+    VENUS_SERVER_BWRAP+=( --chdir / )
+    python3 -I - "$VENUS_DIR/server.json" "$VENUS_HOST_SOCK" /run/venus-sock/venus.sock \
+        /run/venus-cache "$CAP/venus-server.log" "$(command -v bwrap)" "$VENUS_SERVER_EXEC" \
+        "$VENUS_ACL" "$VENUS_SECCOMP_BPF" "${#VENUS_SERVER_BWRAP[@]}" \
+        "${VENUS_SERVER_BWRAP[@]}" "${VENUS_RULES[@]}" 18>&- <<'PY'
+import json, os, sys
+path, sock, server_sock, server_cache, log, bwrap, server_exec, acl, seccomp_bpf, n = sys.argv[1:11]
+n = int(n)
+bwrap_args = sys.argv[11:11 + n]
+rules = sys.argv[11 + n:]
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as stream:
+    json.dump({"socket": sock, "server_socket": server_sock,
+               "server_cache": server_cache, "log": log, "bwrap": bwrap,
+               "bwrap_args": bwrap_args, "server_exec": server_exec,
+               "acl": acl, "seccomp_bpf": seccomp_bpf, "rules": rules}, stream)
+PY
+    cat > "$VENUS_DIR/server.py" 18>&- <<'PY'
+#!/usr/bin/python3
+# Written by sandbox-game for one launch: the virtualized GPU's render server,
+# started in this launch's scope, and then the sandbox under it. Not run by hand.
+import ctypes
+import json
+import os
+import resource
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PR_SET_PDEATHSIG = 1
+HANDLED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
+STOP_SIGNAL = None
+WAKE_W = None
+
+
+def on_signal(signum, _frame):
+    global STOP_SIGNAL
+    if STOP_SIGNAL is None:
+        STOP_SIGNAL = signum
+    if WAKE_W is not None:
+        try:
+            os.write(WAKE_W, b"x")
+        except OSError:
+            pass
+
+
+def restore_signals():
+    # Python ignores SIGPIPE/SIGXFSZ and this wrapper traps termination
+    # signals; reset all of them before exec so children keep default behaviour.
+    for sig in (*HANDLED_SIGNALS, signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(sig, signal.SIG_DFL)
+
+
+def prctl(option, value=0):
+    return ctypes.CDLL(None, use_errno=True).prctl(option, value, 0, 0, 0)
+
+
+def die_with(parent):
+    # A fork cleared the setting, so each new process sets it again: SIGKILL
+    # when the process that should outlive it dies.
+    if prctl(PR_SET_PDEATHSIG, signal.SIGKILL) != 0:
+        os._exit(1)
+    if os.getppid() != parent:      # it died before the setting took
+        os._exit(0)
+
+
+def open_pidfd(pid):
+    try:
+        return os.pidfd_open(pid, 0)
+    except (AttributeError, OSError):
+        return None
+
+
+def kill_child(child, sig):
+    # Never signal a child after waitpid has reaped it: the PID could be reused.
+    if not child["alive"]:
+        return
+    if child["group"]:
+        try:
+            os.killpg(child["pid"], sig)
+        except OSError:
+            pass
+    if child["pidfd"] is not None:
+        try:
+            signal.pidfd_send_signal(child["pidfd"], sig)
+            return
+        except (AttributeError, OSError):
+            pass
+    try:
+        os.kill(child["pid"], sig)
+    except OSError:
+        pass
+
+
+def reap_child(child, block=True):
+    if not child["alive"]:
+        return None
+    try:
+        done, status = os.waitpid(child["pid"], 0 if block else os.WNOHANG)
+    except ChildProcessError:
+        done, status = child["pid"], 1 << 8
+    if done == child["pid"]:
+        child["alive"] = False
+        if child["pidfd"] is not None:
+            try:
+                os.close(child["pidfd"])
+            except OSError:
+                pass
+            child["pidfd"] = None
+        return status
+    return None
+
+
+def terminate_and_reap(child, grace=0.0):
+    # The server's bwrap is in the group set in start(); its workers are in a
+    # pid namespace of their own, which ends with it. Reap before returning so
+    # cleanup() never races exiting children.
+    if not child["alive"]:
+        return None
+    if grace > 0:
+        kill_child(child, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while child["alive"] and STOP_SIGNAL is None:
+            status = reap_child(child, block=False)
+            if status is not None:
+                return status
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            if child["pidfd"] is not None:
+                poller = select.poll()
+                poller.register(child["pidfd"], select.POLLIN)
+                try:
+                    poller.poll(int(left * 1000) + 1)
+                except InterruptedError:
+                    pass
+            else:
+                time.sleep(min(0.02, left))
+    kill_child(child, signal.SIGKILL)
+    return reap_child(child, block=True)
+
+
+def start(config, parent):
+    restore_signals()
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, HANDLED_SIGNALS)
+    die_with(parent)                # the wrapper, which stays above bwrap
+    os.umask(0o077)
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except OSError:
+        pass
+    os.chdir("/")
+    log = os.open(config["log"],
+                  os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    os.dup2(log, 1)
+    os.dup2(log, 2)
+    if log > 2:
+        os.close(log)
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    if null > 2:
+        os.close(null)
+    try:
+        os.setpgid(0, 0)            # a group of its own: children too go at once
+    except OSError:
+        os._exit(1)
+    os.closerange(3, 0x7fffffff)    # bwrap's seccomp fd, the X authority, pipes
+    if config.get("seccomp_bpf"):
+        bpf = os.open(config["seccomp_bpf"], os.O_RDONLY | os.O_NOFOLLOW)
+        if bpf != 9:
+            os.dup2(bpf, 9)
+            os.close(bpf)
+        os.set_inheritable(9, True)
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TMPDIR": "/dev/shm",
+           "XDG_CACHE_HOME": config["server_cache"],
+           "VK_LOADER_DRIVERS_DISABLE": "*lvp*,*virtio*",
+           "VK_LOADER_LAYERS_DISABLE": "~implicit~",
+           "VK_LOADER_LAYERS_ALLOW": "VK_LAYER_MESA_device_select",
+           "MESA_SHADER_CACHE_DIR": config["server_cache"],
+           "MESA_SHADER_CACHE_MAX_SIZE": "4G",
+           "__GL_SHADER_DISK_CACHE_PATH": config["server_cache"]}
+    argv = [config["bwrap"], *config["bwrap_args"], "--",
+            "/run/sandbox-landlock",
+            "--require", "fs,scope", "--unix-connect-where-writable",
+            *config["rules"], "--", config["server_exec"],
+            "--venus", "--no-virgl", "--socket-path", config["server_socket"]]
+    os.execve(config["bwrap"], argv, env)
+
+
+def exit_code(status):
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+
+def supervise(bwrap, server, launcher, log):
+    # bwrap outlives neither this wrapper nor the game, and the server
+    # outlives neither bwrap nor the game: a dead server ends the game rather
+    # than leave it running without the GPU it was started with.
+    global WAKE_W
+    wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    WAKE_W = wake_w
+    bwrap["pidfd"] = open_pidfd(bwrap["pid"])
+    server["pidfd"] = open_pidfd(server["pid"])
+    launcher_fd = open_pidfd(launcher)
+    if launcher_fd is not None and os.getppid() != launcher:
+        os.close(launcher_fd)
+        launcher_fd = None
+    poller = select.poll()
+    poller.register(wake_r, select.POLLIN)
+    for fd in (bwrap["pidfd"], server["pidfd"], launcher_fd):
+        if fd is not None:
+            poller.register(fd, select.POLLIN)
+    timeout = None if (bwrap["pidfd"] is not None
+                       and server["pidfd"] is not None
+                       and launcher_fd is not None) else 200
+    server_died = False
+    status = 1 << 8
+    try:
+        while True:
+            if STOP_SIGNAL is not None:
+                terminate_and_reap(bwrap)
+                terminate_and_reap(server)
+                return 128 + STOP_SIGNAL
+            got = reap_child(bwrap, block=False)
+            if got is not None:
+                status = got
+                break
+            if reap_child(server, block=False) is not None:
+                server_died = True
+                sys.stderr.write("--virtual-gpu: the render server stopped; "
+                                 f"see {log}\n")
+                got = terminate_and_reap(bwrap, grace=2.5)
+                if got is not None:
+                    status = got
+                break
+            if os.getppid() != launcher:  # best effort: PDEATHSIG may be unavailable
+                got = terminate_and_reap(bwrap)
+                if got is not None:
+                    status = got
+                break
+            try:
+                poller.poll(timeout)
+            except InterruptedError:
+                pass
+            try:
+                os.read(wake_r, 64)
+            except OSError:
+                pass
+    finally:
+        WAKE_W = None
+        for fd in (wake_r, wake_w, launcher_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        terminate_and_reap(server)
+    code = exit_code(status)
+    if server_died and code == 0:
+        return 1
+    return code
+
+
+def main():
+    config = json.loads((Path(__file__).resolve().parent / "server.json").read_text())
+    launcher = os.getppid()
+    die_with(launcher)
+    for sig in HANDLED_SIGNALS:
+        signal.signal(sig, on_signal)
+    parent = os.getpid()
+    signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
+    pid = os.fork()
+    if pid == 0:
+        start(config, parent)
+        os._exit(127)
+    server = {"pid": pid, "group": True, "pidfd": None, "alive": True}
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, HANDLED_SIGNALS)
+    if STOP_SIGNAL is not None:
+        terminate_and_reap(server)
+        return 128 + STOP_SIGNAL
+    # Poll lstat() for S_ISSOCK rather than calling connect(): virgl_test_server
+    # forks a child and execs virgl_render_server on every accepted connection,
+    # and calls listen() immediately after bind().
+    ready = False
+    delay = 0.005
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and STOP_SIGNAL is None:
+        if reap_child(server, block=False) is not None:
+            break
+        try:
+            if stat.S_ISSOCK(os.lstat(config["socket"]).st_mode):
+                ready = True
+                break
+        except OSError:
+            pass
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+        delay = min(delay * 1.5, 0.02)
+    if STOP_SIGNAL is not None:
+        terminate_and_reap(server)
+        return 128 + STOP_SIGNAL
+    if not ready:
+        sys.stderr.write("--virtual-gpu: the render server did not start; "
+                         f"see {config['log']}\n")
+        terminate_and_reap(server)
+        return 1
+    try:
+        if not stat.S_ISSOCK(os.lstat(config["socket"]).st_mode):
+            raise OSError("not a socket")
+        os.chmod(config["socket"], 0o600)   # the ACL, if any, is all that opens it
+    except OSError:
+        sys.stderr.write("could not secure the render server's socket\n")
+        terminate_and_reap(server)
+        return 1
+    if config["acl"]:
+        # Connecting takes write permission on the socket, which is yours; this
+        # sandbox's own subordinate uid gets it alone.
+        setfacl = shutil.which("setfacl")
+        if not setfacl or subprocess.run(
+                [setfacl, "-P", "-m", f"u:{config['acl']}:rw", "--", config["socket"]],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            sys.stderr.write("could not let the sandbox's uid connect to the"
+                             " render server's socket\n")
+            terminate_and_reap(server)
+            return 1
+    if STOP_SIGNAL is not None:
+        terminate_and_reap(server)
+        return 128 + STOP_SIGNAL
+    parent = os.getpid()
+    signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
+    bwrap_pid = os.fork()
+    if bwrap_pid == 0:
+        restore_signals()
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, HANDLED_SIGNALS)
+        die_with(parent)
+        # Prefer the game over the render server under cgroup OOM pressure.
+        try:
+            adj_path = Path("/proc/self/oom_score_adj")
+            cur = int(adj_path.read_text().strip())
+            if cur < 1000:
+                adj_path.write_text(f"{min(cur + 100, 1000)}\n")
+        except (OSError, ValueError):
+            pass
+        try:
+            os.execvp(sys.argv[1], sys.argv[1:])
+        except OSError as e:
+            sys.stderr.write(f"sandbox-game: cannot start the sandbox: {e}\n")
+        os._exit(127)
+    bwrap = {"pid": bwrap_pid, "group": False, "pidfd": None, "alive": True}
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, HANDLED_SIGNALS)
+    # The launcher hands this wrapper the descriptors bwrap works through: its
+    # seccomp policy, the resolver's data, and the --info-fd/--block-fd pipes.
+    # Only the sandbox may keep them -- the bwrap fork above has its own
+    # copies now. An extra writer on the info pipe would keep the launcher's
+    # reader from ever seeing end-of-file, and it waits for that before it
+    # sets up the network and lets the game go.
+    os.closerange(3, 0x7fffffff)
+    if STOP_SIGNAL is not None:
+        terminate_and_reap(bwrap)
+        terminate_and_reap(server)
+        return 128 + STOP_SIGNAL
+    return supervise(bwrap, server, launcher, config["log"])
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
+    chmod 700 "$VENUS_DIR/server.py"
+    VENUS_LAUNCH=( "$(command -v python3)" -I "$VENUS_DIR/server.py" )
+fi
+
 # Of /sys only what describes devices -- drivers, Mesa, udev, SDL and Wine find
 # GPUs, CPUs, input and sensors there -- as Flatpak does. The rest is about the
 # machine rather than its hardware: /sys/fs/cgroup names every app and service
@@ -4826,7 +5936,13 @@ if [ "${#UID_WRAP[@]}" -gt 0 ]; then
     [ -z "${PATH:-}" ] || UID_ENV+=( "PATH=$PATH" )
     [ -z "${XDG_RUNTIME_DIR:-}" ] || UID_ENV+=( "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" )
 fi
-BWRAP=( "${SCOPE[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwrap)"
+# In two-domain launches (OUTER_DISPLAY=1), user --env variables are applied in
+# INNER_DISPLAY_ENV after gamescope/satellite so per-game loader/layer/WSI
+# settings never reach the outer display domain (which holds direct GPU and
+# host Wayland access).
+BWRAP_ENV_ARGS=()
+[ "$OUTER_DISPLAY" = 1 ] || BWRAP_ENV_ARGS=( "${ENV_ARGS[@]}" )
+BWRAP=( "${SCOPE[@]}" ${VENUS_LAUNCH[@]+"${VENUS_LAUNCH[@]}"} env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwrap)"
     --unshare-all --unshare-user --disable-userns --seccomp 9
     --die-with-parent --new-session
     "${BASE_ENV[@]}"
@@ -4847,6 +5963,9 @@ BWRAP=( "${SCOPE[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwra
     --perms 0700 --tmpfs "$RT"
     "${DISPLAY_ARGS[@]}"
     "${SATELLITE_ARGS[@]}"
+    "${VENUS_BWRAP[@]}"               # the virtual GPU's socket, and the
+                                      # no-glamor Xwayland; after the private
+                                      # display server's own binds, so it wins
     "${AUDIO_ARGS[@]}"
     "${DISCORD_ARGS[@]}"
     "${TOOLS_ARGS[@]}"
@@ -4870,7 +5989,7 @@ BWRAP=( "${SCOPE[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwra
     "${WINE_ENV_ARGS[@]}"
     "${MANGOHUD_ARGS[@]}"
     "${NET_ARGS[@]}"
-    "${ENV_ARGS[@]}"                  # last, so these win over the above
+    "${BWRAP_ENV_ARGS[@]}"            # last in single-domain mode
     --chdir "$CHDIR"
 )
 # Last, once everything bound into /etc has its place there.
@@ -4905,13 +6024,13 @@ done
 # anything that reaches past the mounts anyway: a file descriptor inherited
 # from outside, reopened through /proc/self/fd -- the file manager hands the
 # game its log file like that -- or a slip in the mount plan.
-LANDLOCK="$(helper sandbox-landlock)"
-[ -n "$LANDLOCK" ] || { echo "sandbox-landlock not found; run install.sh" >&2; exit 1; }
 LL_ARGS=( --ls / --ro /run/sandbox-landlock )
+LL_GPU=()                             # the render nodes: the display server's
+                                      # domain alone, in the virtualized GPU mode
 # Required (see "required protections"), they stop the game from starting.
 LL_REQUIRE=()
-required landlock && LL_REQUIRE+=( fs )
-required scoped && LL_REQUIRE+=( scope )
+{ required landlock || [ "$VENUS" = 1 ]; } && LL_REQUIRE+=( fs )
+{ required scoped || [ "$VENUS" = 1 ]; } && LL_REQUIRE+=( scope )
 [ "${#LL_REQUIRE[@]}" = 0 ] || LL_ARGS+=( --require "$(IFS=,; echo "${LL_REQUIRE[*]}")" )
 # A tmpfs made read-only once filled -- /etc -- is read-only to Landlock too.
 REMOUNTED_RO=" "
@@ -4924,8 +6043,17 @@ while [ "$i" -lt "${#BWRAP[@]}" ]; do
         --bind|--bind-try|--dev-bind|--dev-bind-try)
             # A card node bound on its own is there for gamescope to see, not
             # to be opened. (SANDBOX_GPU_CARD=1 binds /dev/dri whole instead.)
+            # In the virtualized GPU mode the render nodes join the card
+            # nodes: the display server's rules only, where the drawing is
+            # done. The game reaches the GPU through its socket instead.
             case "${BWRAP[i+2]}" in
                 /dev/dri/card*) ;;
+                /dev/dri/renderD*|/dev/nvidia*)
+                    if [ "$VENUS" = 1 ]; then
+                        LL_GPU+=( --rw "${BWRAP[i+2]}" )
+                    else
+                        LL_ARGS+=( --rw "${BWRAP[i+2]}" )
+                    fi ;;
                 *) LL_ARGS+=( --rw "${BWRAP[i+2]}" ) ;;
             esac
             i=$((i + 3)) ;;
@@ -4958,6 +6086,7 @@ while [ "$i" -lt "${#BWRAP[@]}" ]; do
         *)                      i=$((i + 1)) ;;
     esac
 done
+
 # sandbox-landlock also stays behind as the starter for what sandbox-attach
 # brings in (see --attach there), listening in /run/sandbox-attach: on the
 # sandbox's root, which no rule lets the game change, so it can neither
@@ -5003,7 +6132,34 @@ if [ "$OUTER_DISPLAY" = 1 ]; then
     if [ "${#DISCORD_ARGS[@]}" -gt 0 ]; then
         INNER_DISPLAY_RULES+=( --unix-connect "$RT/discord-ipc-0" )
     fi
-    set -- /run/sandbox-landlock "${LL_ARGS[@]}" --rw /run/sandbox-attach "${GS_START[@]}" \
+    # The virtualized GPU mode: the game's domain connects to the render
+    # server's socket, and the variables that send it there go in with it --
+    # for the game and what sandbox-attach starts, never for gamescope, which
+    # draws on the GPU itself (see the Venus section above).
+    if [ "$VENUS" = 1 ]; then
+        INNER_DISPLAY_RULES+=( --unix-connect /run/sandbox-venus/venus.sock )
+        # The private X server has no glamor, and so no DRI3 (see the Venus
+        # section): an X11 Vulkan client there cannot present dma-bufs. Mesa's
+        # software WSI (MESA_VK_WSI_DEBUG=sw) can, but set here it would take
+        # the Wayland game in split display off dma-bufs as well; the
+        # runner's X11 driver chooses it for its own processes instead.
+        if [ "${#INNER_DISPLAY_ENV[@]}" -gt 0 ]; then
+            INNER_DISPLAY_ENV+=( "${VENUS_ENV[@]}" )
+        else
+            INNER_DISPLAY_ENV=( env "${VENUS_ENV[@]}" )
+        fi
+    fi
+    # Apply user --env variables in the inner game domain, after WAYLAND_DISPLAY
+    # and VENUS_ENV so they still win for the game without ever reaching the
+    # outer display domain.
+    if [ "${#ENV_ARGS[@]}" -gt 0 ]; then
+        [ "${#INNER_DISPLAY_ENV[@]}" -gt 0 ] || INNER_DISPLAY_ENV=( env )
+        for ((i = 0; i < ${#ENV_ARGS[@]}; i += 3)); do
+            INNER_DISPLAY_ENV+=( "${ENV_ARGS[i + 1]}=${ENV_ARGS[i + 2]}" )
+        done
+    fi
+    set -- /run/sandbox-landlock "${LL_ARGS[@]}" ${LL_GPU[@]+"${LL_GPU[@]}"} \
+        --rw /run/sandbox-attach "${GS_START[@]}" \
         "${INNER_DISPLAY_ENV[@]}" /run/sandbox-landlock "${LL_ARGS[@]}" "${INNER_DISPLAY_RULES[@]}" \
         --unix-connect-where-writable --no-abstract-scope \
         ${INNER_REQUIRE[@]+"${INNER_REQUIRE[@]}"} --attach /run/sandbox-attach -- "$@"
@@ -5072,9 +6228,14 @@ else
     exec 12<&-
     if [ -n "$CHILD" ] && python3 -I -c "$NET_HELPER" "$CHILD" "$DNS_ADDR" "$PASTA_PID" "$PASTA_BIN" \
                                     "$MAC" "$LAN_ALL" "$LAN_RULES" 18>&-; then
-        # A subshell, so a bwrap that has already gone lets SIGPIPE end only
-        # that write: the launcher goes on to its cleanup and exit status.
-        if ! ( printf x >&13 ) 2>/dev/null; then
+        # Verify $BW (bwrap or server.py) is still alive and not a zombie
+        # before unblocking $CHILD: if the render server died during network
+        # setup, server.py may have exited while $CHILD still holds fd 11.
+        # A subshell lets SIGPIPE end only the write if $CHILD already went.
+        if ! kill -0 "$BW" 2>/dev/null \
+           || ! [ -r "/proc/$BW/status" ] \
+           || grep -q '^State:[[:space:]]*[ZX]' "/proc/$BW/status" 2>/dev/null \
+           || ! ( printf x >&13 ) 2>/dev/null; then
             echo "could not set up the sandbox's network; not starting the game" >&2
             kill -KILL "$CHILD" 2>/dev/null || true
             pkill -KILL -P "$BW" 2>/dev/null || true

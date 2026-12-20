@@ -28,6 +28,58 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+VIRTIO_ICD = f"/usr/share/vulkan/icd.d/virtio_icd.{os.uname().machine}.json"
+# Stands in for bwrap: prints the game's arguments for the test to read. The
+# virtualized GPU's render server has a bwrap of its own, which no container
+# can be relied on to make a pid namespace and /proc for; its arguments are
+# logged beside this script and its command run as is.
+RECORDING_BWRAP = r'''#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+if sys.argv[1:] == ["--help"]:
+    print("--overlay")
+elif "--socket-path" in sys.argv:
+    import ctypes
+    with open(Path(__file__).with_name("server-bwrap.log"), "a") as log:
+        log.write(json.dumps(sys.argv[1:]) + "\n")
+    opts = sys.argv[1:sys.argv.index("--")]
+    binds = {}
+    seccomp_fd = None
+    i = 0
+    while i < len(opts):
+        if opts[i] in ("--bind", "--ro-bind", "--dev-bind",
+                       "--bind-try", "--ro-bind-try", "--dev-bind-try") and i + 2 < len(opts):
+            binds[opts[i + 2]] = opts[i + 1]
+            i += 3
+        elif opts[i] == "--seccomp" and i + 1 < len(opts):
+            seccomp_fd = int(opts[i + 1])
+            i += 2
+        else:
+            i += 1
+    if seccomp_fd is not None:
+        prog_bytes = os.read(seccomp_fd, 65536)
+        os.close(seccomp_fd)
+        class SockFprog(ctypes.Structure):
+            _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p,
+                               ctypes.c_ulong, ctypes.c_ulong]
+        buf = ctypes.create_string_buffer(prog_bytes, len(prog_bytes))
+        prog = SockFprog(len(prog_bytes) // 8, ctypes.addressof(buf))
+        if libc.prctl(38, 1, None, 0, 0) < 0 or libc.prctl(22, 2, ctypes.addressof(prog), 0, 0) < 0:
+            sys.exit(126)
+    def remap(arg):
+        if arg in binds:
+            return binds[arg]
+        for dst, src in binds.items():
+            if arg.startswith(dst + "/"):
+                return src + arg[len(dst):]
+        return arg
+    command = [remap(a) for a in sys.argv[sys.argv.index("--") + 1:]]
+    os.execv(command[0], command)
+else:
+    print(json.dumps(sys.argv[1:]))
+'''
 
 
 def godot_pack(version="4.2.2", files=()):
@@ -736,6 +788,8 @@ class SecurityTests(unittest.TestCase):
                     "SANDBOX_DIALOG", "XDG_DATA_HOME",
                     "SANDBOX_GPU_CARD", "DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64"):
             self.env.pop(key, None)
+        self.sandbox_game = ROOT / "sandbox-game"
+        self.virtio_icd = VIRTIO_ICD
         # A tools folder of the test's own, never the real one.
         self.tools = self.base / "tools"
         self.env["SANDBOX_TOOLS_DIR"] = str(self.tools)
@@ -752,7 +806,7 @@ class SecurityTests(unittest.TestCase):
     def cli(self, *args, check=True, cwd=None):
         # No terminal on stdin, or anything that asks first (--delete,
         # --reset-install) would wait for an answer that never comes.
-        result = subprocess.run([str(ROOT / "sandbox-game"), *map(str, args)],
+        result = subprocess.run([str(self.sandbox_game), *map(str, args)],
                                 env=self.env, capture_output=True, text=True,
                                 stdin=subprocess.DEVNULL, timeout=15, cwd=cwd)
         # A failed launch says why: CalledProcessError would keep stderr to itself.
@@ -3797,8 +3851,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         mods = "winhttp,version,winmm,dinput8,dsound,dwmapi=n,b"
         def overrides(*options):
             args = self.recorded_args("--proton=" + str(proton), *options)
-            return [args[i + 2] for i, a in enumerate(args)
-                    if a == "--setenv" and args[i + 1] == "WINEDLLOVERRIDES"]
+            return self.env_values(args, "WINEDLLOVERRIDES")
         self.assertEqual(overrides(), [])
         self.assertEqual(overrides("--mod-loaders"), [mods])
         self.assertEqual(overrides("--mod-loaders", "--env", "WINEDLLOVERRIDES=winhttp=b"),
@@ -3818,8 +3871,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         (proton / "proton").chmod(0o755)
         def umu_ids(*options):
             args = self.recorded_args("--proton=" + str(proton), *options)
-            return [args[i + 2] for i, a in enumerate(args)
-                    if a == "--setenv" and args[i + 1] == "UMU_ID"]
+            return self.env_values(args, "UMU_ID")
         self.assertEqual(umu_ids(), ["umu-default"])
         self.assertEqual(umu_ids("--steam"), [])
         self.assertEqual(umu_ids("--env", "UMU_ID=umu-123"), ["umu-default", "umu-123"])
@@ -3834,8 +3886,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         (proton / "proton").chmod(0o755)
         def classes(*options):
             args = self.recorded_args("--proton=" + str(proton), "--name", "named", *options)
-            return [args[i + 2] for i, a in enumerate(args)
-                    if a == "--setenv" and args[i + 1] == "WINE_WMCLASS"]
+            return self.env_values(args, "WINE_WMCLASS")
         self.assertEqual(classes(), ["named"])
         self.assertEqual(classes("--env", "WINE_WMCLASS=mine"), ["named", "mine"])
         self.assertNotIn("WINE_WMCLASS", self.recorded_args())
@@ -3933,8 +3984,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
                           if a == "--setenv" and args[i + 1] == "GST_PLUGIN_PATH_1_0"]
                 self.assertEqual(values, [":".join(found)] if found else [])
                 args = self.recorded_args(mode + str(proton), "--env", "GST_PLUGIN_PATH_1_0=/game/plugins")
-                values = [args[i + 2] for i, a in enumerate(args)
-                          if a == "--setenv" and args[i + 1] == "GST_PLUGIN_PATH_1_0"]
+                values = self.env_values(args, "GST_PLUGIN_PATH_1_0")
                 self.assertEqual(values[-1], "/game/plugins")
         self.assertNotIn("GST_PLUGIN_PATH_1_0", self.recorded_args())
         result = self.cli("--headless", "--steam", self.game, "/bin/true", check=False)
@@ -4175,7 +4225,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         # pasta's SELinux domain is reported only where SELinux is on.
         selinux = ["pasta-domain"] if os.access("/sys/fs/selinux/context", os.W_OK) else []
         self.assertEqual(list(marks), ["flock", "sandbox", "seccomp", "landlock", "limits", "sound",
-                                       "pipewire", "gpu", "gamescope", "wayland", "satellite",
+                                       "pipewire", "gpu", "venus", "gamescope", "wayland", "satellite",
                                        "network", *selinux, "ntsync", "32-bit"], result.stdout)
         self.assertTrue(set(marks.values()) <= {"ok", "--", "!!"}, result.stdout)
         # Exit status 1 exactly when something a sandbox should have is missing:
@@ -4336,15 +4386,12 @@ main().catch((error) => { console.error(error); process.exit(1); });
 
     def test_appimages_unpack_instead_of_mounting(self):
         # No FUSE in the sandbox: an AppImage's runtime is told to unpack itself.
-        def setenv(args, key):
-            return [args[i + 2] for i, a in enumerate(args) if a == "--setenv" and args[i + 1] == key]
-
         for display in ([], ["--headless"], ["--wayland"]):
             with self.subTest(display=display):
-                self.assertEqual(setenv(self.recorded_args(*display), "APPIMAGE_EXTRACT_AND_RUN"), ["1"])
+                self.assertEqual(self.env_values(self.recorded_args(*display), "APPIMAGE_EXTRACT_AND_RUN"), ["1"])
         # A game's own --env still wins.
         args = self.recorded_args("--env=APPIMAGE_EXTRACT_AND_RUN=0")
-        self.assertEqual(setenv(args, "APPIMAGE_EXTRACT_AND_RUN"), ["1", "0"])
+        self.assertEqual(self.env_values(args, "APPIMAGE_EXTRACT_AND_RUN"), ["1", "0"])
 
     def test_hdr_reaches_dxvk_and_gamescope(self):
         proton = self.base / "proton"
@@ -4352,8 +4399,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
         (proton / "proton").chmod(0o755)
 
-        def setenv(args, key):
-            return [args[i + 2] for i, a in enumerate(args) if a == "--setenv" and args[i + 1] == key]
+        setenv = self.env_values
 
         def gamescope(args):
             gs = args.index("gamescope")
@@ -4395,8 +4441,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
 
         def game_ids(*options):
             args = self.recorded_args(use, *options)
-            return [args[i + 2] for i, a in enumerate(args)
-                    if a == "--setenv" and args[i + 1] == "SteamGameId"]
+            return self.env_values(args, "SteamGameId")
 
         self.assertEqual(game_ids("--gamescope-frames"), ["613830"])
         self.assertEqual(game_ids("--gamescope-frames", "--gamescope=-f -W 1920 -H 1080"), ["613830"])
@@ -4807,11 +4852,11 @@ sys.exit(int(sys.argv[2]))
 
         def settings(*options):
             args = self.recorded_args("--proton=" + str(proton), *options)
-            values = {args[i + 1]: args[i + 2] for i, a in enumerate(args) if a == "--setenv"}
             if "--mangohud" in options:
                 self.assertIn("mangohud", args)
                 self.assertIn(str(config), args)
-            return values.get("MANGOHUD_CONFIG")
+            vals = self.env_values(args, "MANGOHUD_CONFIG")
+            return vals[-1] if vals else None
 
         bindings = {"toggle_hud", "toggle_hud_position", "toggle_preset", "reset_fps_metrics",
                     "toggle_fps_limit", "toggle_logging", "reload_cfg", "upload_log", "upload_logs"}
@@ -4875,9 +4920,8 @@ sys.exit(int(sys.argv[2]))
         args = self.recorded_args("--wayland-x11", "--x11-backend=satellite", "--mangohud", "--hdr",
                                   "--env=MANGOHUD_CONFIG=read_cfg,toggle_hud=F12",
                                   "--proton=" + str(proton))
-        values = {args[i + 1]: args[i + 2] for i, a in enumerate(args) if a == "--setenv"}
-        self.assertEqual(values["MANGOHUD_CONFIG"], "read_cfg,toggle_hud=F12")
-        self.assertEqual(values["DXVK_HDR"], "1")
+        self.assertEqual(self.env_values(args, "MANGOHUD_CONFIG")[-1], "read_cfg,toggle_hud=F12")
+        self.assertEqual(self.env_values(args, "DXVK_HDR")[-1], "1")
         self.assertNotIn("--hdr-enabled", args)
 
         # A locally built helper is mounted read-only, ahead of the system
@@ -7288,14 +7332,28 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
                          ("Match exactly", "Vulkan"))
         self.assertEqual((saved["casefold"], saved["webgl"]), ("0", "vulkan"))  # kept
 
+    def env_values(self, args, key):
+        """Values assigned to KEY for the game in order: bwrap --setenv first,
+        then any inner-domain env KEY=VALUE assignments right before the inner
+        sandbox-landlock."""
+        vals = [args[i + 2] for i, a in enumerate(args)
+                if a == "--setenv" and args[i + 1] == key]
+        layers = [i for i, a in enumerate(args)
+                  if a == "/run/sandbox-landlock" and args[i + 1:i + 2] == ["--ls"]]
+        if len(layers) == 2:
+            sep = max(i for i in range(layers[0], layers[1]) if args[i] == "--")
+            inner_env = args[sep + 1:layers[1]]
+            if inner_env[:1] == ["env"]:
+                prefix = key + "="
+                vals.extend(a[len(prefix):] for a in inner_env[1:] if a.startswith(prefix))
+        return vals
+
     def recorded_args(self, *options):
         """Record the final bwrap invocation; no display/audio service is used."""
         bindir = self.base / "bin"
         bindir.mkdir(exist_ok=True)
         recorder = bindir / "bwrap"
-        recorder.write_text('#!/usr/bin/python3\nimport json,sys\n'
-                            'if sys.argv[1:] == ["--help"]: print("--overlay")\n'
-                            'else: print(json.dumps(sys.argv[1:]))\n')
+        recorder.write_text(RECORDING_BWRAP)
         recorder.chmod(0o755)
         gs = bindir / "gamescope"
         gs.write_text("#!/bin/sh\nexit 99\n")
@@ -7937,6 +7995,1390 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.env["SANDBOX_GPU_CARD"] = "1"
         if Path("/dev/dri").is_dir():
             self.assertIn("/dev/dri", self.recorded_args())
+
+    def test_virtualized_gpu_refuses_the_host_x_server(self):
+        # The host X server answers DRI3Open with a render node of its own,
+        # opened outside the game's Landlock domain; only a private display
+        # can be used, so --host-x11 is refused before anything starts.
+        self.env["DISPLAY"] = ":123"
+        result = self.cli("--virtual-gpu", "--host-x11", self.game, "/bin/true", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot be combined with --host-x11", result.stderr)
+
+    def test_virtualized_gpu_refuses_the_systemd_backend(self):
+        # Its transient uid cannot connect to the render server's socket, and
+        # the refusal comes before the capture is switched to that backend.
+        self.env["SANDBOX_SEPARATE_UID"] = "systemd"
+        self.addCleanup(self.env.pop, "SANDBOX_SEPARATE_UID", None)
+        result = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not work under SANDBOX_SEPARATE_UID=systemd", result.stderr)
+        self.assertFalse((self.home / "game-sandboxes" / "game" / "managed-uid").exists())
+
+    def test_virtualized_gpu_refuses_the_card_nodes(self):
+        # The mode exists to keep the game off the GPU's nodes; asking for
+        # both makes no sense and is refused before anything starts.
+        self.env["SANDBOX_GPU_CARD"] = "1"
+        self.addCleanup(self.env.pop, "SANDBOX_GPU_CARD", None)
+        result = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot be combined with SANDBOX_GPU_CARD=1", result.stderr)
+
+    def test_virtualized_gpu_server_starts_inside_the_scope(self):
+        # Server and game share the scope's memory, CPU and task limits: the
+        # wrapper, which starts the server and then bwrap, is the command the
+        # scope runs -- not something started beside it.
+        bindir = self.venus_stub()
+        scope_log = self.base / "scope.log"
+        systemd_run = bindir / "systemd-run"
+        systemd_run.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = --help ]; then printf -- "--expand-environment=BOOL\\n"; exit 0; fi\n'
+            f'printf "%s\\n" "$@" >> {str(scope_log)!r}\n'
+            'while [ "$1" != -- ]; do shift; done; shift; exec "$@"\n')
+        systemd_run.chmod(0o755)
+        self.recorded_args("--virtual-gpu")
+        lines = scope_log.read_text().splitlines()
+        at = max(i for i, line in enumerate(lines) if line == "--unit")
+        scope_opts = lines[at:lines.index("--", at)]
+        self.assertIn("MemoryHigh=72%", scope_opts)
+        self.assertIn("MemoryMax=80%", scope_opts)
+        command = lines[lines.index("--", at) + 1:]
+        self.assertEqual(Path(command[0]).name, "python3")
+        self.assertEqual(command[1], "-I")
+        self.assertEqual(Path(command[2]).name, "server.py")
+        env_at = command.index("env")
+        self.assertEqual(command[env_at + 1], "-i")
+        self.assertTrue(any(Path(arg).name == "bwrap" for arg in command[env_at:]),
+                        f"bwrap is not in the scope's command: {command}")
+
+    def venus_stub(self, fail=False):
+        """A virgl_test_server on PATH, the Xwayland the mode wraps, and a
+        stub virtio ICD when libvulkan_virtio is not installed on the host."""
+        if not Path(VIRTIO_ICD).exists():
+            scripts = self.base / "venus-scripts"
+            scripts.mkdir(exist_ok=True)
+            for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock",
+                         "sandbox-attach", "sandbox-uid"):
+                shutil.copy2(ROOT / name, scripts / name)
+            (scripts / "virtual-gpu").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                         scripts / "virtual-gpu/xwayland-no-glamor")
+            icd = scripts / "virtio_icd.json"
+            icd.write_text("{}\n")
+            src = (ROOT / "sandbox-game").read_text()
+            old = 'VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"'
+            self.assertIn(old, src)
+            sg = scripts / "sandbox-game"
+            sg.write_text(src.replace(old, f'VIRTIO_ICD="{icd}"', 1))
+            sg.chmod(0o755)
+            self.sandbox_game = sg
+            self.virtio_icd = str(icd)
+        bindir = self.base / "bin"
+        bindir.mkdir(exist_ok=True)
+        server = bindir / "virgl_test_server"
+        if fail:
+            server.write_text("#!/bin/sh\nexit 1\n")
+        else:
+            # Reports how the wrapper started it -- environment, descriptors,
+            # cwd, seccomp and no_new_privs -- on the log, then binds its
+            # socket and listens, as the real server does.
+            server.write_text(r'''#!/usr/bin/python3
+import json, os, socket, sys, time
+path = sys.argv[sys.argv.index("--socket-path") + 1]
+status = open("/proc/self/status").read()
+print("DUMP " + json.dumps({
+    "env": dict(os.environ),
+    "fds": sorted(int(f) for f in os.listdir("/proc/self/fd")),
+    "cwd": os.getcwd(),
+    "noprivs": "NoNewPrivs:\t1\n" in status,
+    "seccomp": next(line.split()[1] for line in status.splitlines()
+                    if line.startswith("Seccomp:")),
+}), flush=True)
+try:
+    os.unlink(path)
+except OSError:
+    pass
+sock = socket.socket(socket.AF_UNIX)
+sock.bind(path)
+sock.listen(8)
+time.sleep(600)
+''')
+        server.chmod(0o755)
+        xwayland = bindir / "Xwayland"
+        xwayland.write_text("#!/bin/sh\nexit 0\n")
+        xwayland.chmod(0o755)
+        self.env["PATH"] = str(bindir) + ":/usr/bin:/bin"
+        return bindir
+
+    def test_virtualized_gpu_serves_the_game_through_a_socket(self):
+        # --virtual-gpu: the game's Vulkan goes to a render server of
+        # the launch's own over a Unix socket, so its Landlock domain gets no
+        # render node rules, and the variables that send it there reach the
+        # game's domain alone -- never gamescope, which draws on the GPU
+        # itself. Under it, its Xwayland is started without glamor, so DRI3
+        # cannot hand X11 clients a render node opened outside the game's
+        # domain. See virtual-gpu/dri3_open_probe.py.
+        bindir = self.venus_stub()
+        args = self.recorded_args("--virtual-gpu")
+
+        sock = "/run/sandbox-venus/venus.sock"
+        triples = list(zip(args, args[1:], args[2:]))
+        bound = [t for t in triples if t[0] == "--ro-bind" and t[2] == sock]
+        self.assertEqual(len(bound), 1, "the render server's socket is not read-only bound into the game")
+        self.assertFalse([t for t in triples if t[0] == "--bind" and t[2] == sock],
+                         "the render server's socket must not be bound read-write")
+        host_sock = Path(bound[0][1])
+        self.assertEqual(host_sock.name, "venus.sock")
+        self.assertEqual(host_sock.parent.name, "sock")
+        self.assertEqual(host_sock.parent.parent.parent, self.runtime / "sandbox-venus",
+                         "the socket must live outside sandbox-game/ in sandbox-venus/")
+        self.assertIn(("--ro-bind", str(self.sandbox_game.parent / "virtual-gpu/xwayland-no-glamor"),
+                       "/usr/bin/Xwayland"), triples)
+        self.assertIn(("--ro-bind", str(bindir / "Xwayland"), "/run/xwayland-real"), triples)
+
+        # The game's domain is the second Landlock starter, after gamescope's;
+        # its variables are set for gamescope's child, just before it.
+        gs = args.index("gamescope")
+        game_at = args.index("--", gs) + 1
+        inner = args.index("/run/sandbox-landlock", gs)
+        outer, game = args[:game_at], args[game_at:inner]
+        for env in ("VK_DRIVER_FILES=" + self.virtio_icd, "VN_DEBUG=vtest",
+                    "VTEST_SOCKET_NAME=" + sock):
+            self.assertIn(env, game)
+        self.assertFalse([a for a in outer
+                          if any(a == k or a.startswith(k + "=")
+                                 for k in ("VK_DRIVER_FILES", "VN_DEBUG",
+                                           "VTEST_SOCKET_NAME"))],
+                         f"the render server's variables reached gamescope's domain: {outer}")
+
+        # Render nodes are gamescope's rules, never the game's; the game gets
+        # one rule for the socket instead. Both layers' rules, not the bwrap
+        # arguments, so the assertion is about Landlock.
+        def rules_at(start):
+            tokens = args[start + 1:args.index("--", start)]
+            out = []
+            i = 0
+            while i < len(tokens):
+                if tokens[i] in ("--unix-connect-where-writable", "--no-abstract-scope",
+                                 "--gamescope-on-demand"):
+                    out.append((tokens[i], ""))
+                    i += 1
+                else:
+                    out.append((tokens[i], tokens[i + 1]))
+                    i += 2
+            return out
+        layers = [i for i, a in enumerate(args)
+                  if a == "/run/sandbox-landlock" and args[i + 1:i + 2] == ["--ls"]]
+        self.assertEqual(len(layers), 2)
+        outer_rules = rules_at(layers[0])
+        inner_rules = rules_at(layers[1])
+        self.assertIn(("--ro", sock), outer_rules)
+        self.assertNotIn(("--rw", sock), outer_rules)
+        self.assertIn(("--unix-connect", sock), inner_rules)
+        nodes = [*Path("/dev").glob("dri/renderD*"), *Path("/dev").glob("nvidia*")]
+        for node in nodes:
+            self.assertIn(("--rw", str(node)), outer_rules)
+            self.assertNotIn(("--rw", str(node)), inner_rules)
+
+        # How the server itself was started: a clean environment, only the
+        # three standard descriptors, no new privileges, the launch's seccomp
+        # filter, and none of the launcher's own environment.
+        log = self.home / "game-sandboxes/game/venus-server.log"
+        dumps = [json.loads(line[len("DUMP "):]) for line in log.read_text().splitlines()
+                 if line.startswith("DUMP ")]
+        self.assertEqual(len(dumps), 1)
+        seen = dumps[0]
+        self.assertLessEqual(max(seen["fds"]), 3,
+                             f"the server kept descriptors from the launcher: {seen['fds']}")
+        self.assertEqual(seen["cwd"], "/")
+        self.assertTrue(seen["noprivs"], "the server runs without no_new_privs")
+        self.assertEqual(seen["seccomp"], "2", "the server runs without a seccomp filter")
+        self.assertEqual(seen["env"].get("VK_LOADER_DRIVERS_DISABLE"), "*lvp*,*virtio*")
+        self.assertEqual(seen["env"].get("VK_LOADER_LAYERS_DISABLE"), "~implicit~")
+        self.assertEqual(seen["env"].get("VK_LOADER_LAYERS_ALLOW"), "VK_LAYER_MESA_device_select")
+        self.assertEqual(seen["env"].get("XDG_CACHE_HOME"), "/run/venus-cache")
+        self.assertEqual(seen["env"].get("MESA_SHADER_CACHE_MAX_SIZE"), "4G")
+        for leaked in ("HOME", "VK_DRIVER_FILES", "VTEST_SOCKET_NAME", "VN_DEBUG",
+                       "DISPLAY", "WAYLAND_DISPLAY", "MANGOHUD", "REVIEW_SECRET",
+                       "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS"):
+            self.assertNotIn(leaked, seen["env"], f"the server inherited {leaked}")
+
+        # Its shader cache: one per game, outside everything bound into the
+        # game, so the game cannot plant entries for the host driver.
+        cache = self.home / "game-sandboxes/game/venus-cache"
+        self.assertTrue(cache.is_dir())
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(seen["env"].get("MESA_SHADER_CACHE_DIR"), "/run/venus-cache")
+        self.assertNotIn("MESA_SHADER_CACHE_DISABLE", seen["env"])
+        self.assertFalse([a for a in args if a.startswith(str(cache))],
+                         "the server's shader cache is bound into the game")
+
+        # A minimal bwrap rootfs of its own: never --dev-bind / / or $HOME,
+        # filtered read-only /etc, only the socket subfolder (not server.py/
+        # server.json) and shader cache, pre-compiled --seccomp 9 BPF, plus
+        # Landlock fs,scope and --unix-connect-where-writable.
+        server_bwraps = [json.loads(line) for line in
+                         (self.base / "bin/server-bwrap.log").read_text().splitlines()]
+        self.assertEqual(len(server_bwraps), 1)
+        sb = server_bwraps[0]
+        sb_options = sb[:sb.index("--")]
+        sb_triples = list(zip(sb_options, sb_options[1:], sb_options[2:]))
+        self.assertNotIn(("--dev-bind", "/", "/"), sb_triples)
+        self.assertNotIn(("--bind", "/", "/"), sb_triples)
+        self.assertFalse([t for t in sb_triples
+                          if t[0] in ("--bind", "--ro-bind", "--dev-bind")
+                          and (t[1] == str(self.home) or t[1] == str(host_sock.parent.parent))],
+                         f"the server bwrap mounted $HOME or VENUS_DIR: {sb_options}")
+        for flag in ("--unshare-all", "--unshare-user", "--disable-userns",
+                     "--die-with-parent", "--new-session"):
+            self.assertIn(flag, sb_options)
+        sb_pairs = list(zip(sb_options, sb_options[1:]))
+        self.assertIn(("--seccomp", "9"), sb_pairs)
+        self.assertIn(("--ro-bind", "/usr", "/usr"), sb_triples)
+        self.assertIn(("--tmpfs", "/etc"), sb_pairs)
+        self.assertIn(("--remount-ro", "/etc"), sb_pairs)
+        self.assertIn(("--proc", "/proc"), sb_pairs)
+        self.assertIn(("--dev", "/dev"), sb_pairs)
+        self.assertIn(("--tmpfs", "/dev/shm"), sb_pairs)
+        self.assertIn(("--bind", str(host_sock.parent), "/run/venus-sock"), sb_triples)
+        self.assertIn(("--bind", str(cache), "/run/venus-cache"), sb_triples)
+        self.assertIn(("--chdir", "/"), sb_pairs)
+        command = sb[sb.index("--") + 1:]
+        self.assertEqual(command[0], "/run/sandbox-landlock",
+                         "the server's bwrap should load seccomp via --seccomp and exec sandbox-landlock directly")
+        req_at = command.index("--require")
+        self.assertEqual(command[req_at + 1], "fs,scope")
+        ll_opts = command[command.index("/run/sandbox-landlock") + 1:command.index("--", 1)]
+        self.assertIn("--unix-connect-where-writable", ll_opts)
+        server_rules = []
+        i = 0
+        while i < len(ll_opts):
+            if ll_opts[i] == "--unix-connect-where-writable":
+                i += 1
+            else:
+                server_rules.append((ll_opts[i], ll_opts[i + 1]))
+                i += 2
+        self.assertIn(("--ro", "/proc"), server_rules)
+        self.assertIn(("--rw", "/run/venus-sock"), server_rules)
+        self.assertIn(("--rw", "/run/venus-cache"), server_rules)
+        self.assertFalse([r for r in server_rules if str(self.home) in r[1]],
+                         f"the server may reach the home folder: {server_rules}")
+
+        # The render server is ended with the launch, however it ends.
+        time.sleep(0.5)
+        self.assertEqual(self.venus_servers(), [])
+
+    def test_virtualized_gpu_render_server_blocks_host_sockets_and_home(self):
+        # Verify empirically with real bwrap and real sandbox-landlock that a
+        # compromised render server cannot connect to a host Unix socket or
+        # stat/chmod files in $HOME.
+        bindir = self.venus_stub()
+        self.recorded_args("--virtual-gpu")
+        sb = json.loads((self.base / "bin/server-bwrap.log").read_text().splitlines()[0])
+        sb_options = sb[:sb.index("--")]
+
+        # A host Unix socket and a secret file in $HOME that must be unreachable.
+        host_sock = self.runtime / "bus"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(host_sock))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        secret = self.home / "secret"
+        secret.write_text("top-secret")
+        secret.chmod(0o600)
+
+        # 1. Real sandbox-landlock with --unix-connect-where-writable blocks
+        # connecting to an unallowed host Unix socket even on a shared rootfs.
+        ll = subprocess.run(
+            [str(ROOT / "sandbox-landlock"), "--require", "fs,scope",
+             "--unix-connect-where-writable", "--ls", "/", "--ro", "/usr",
+             "--ro", "/etc", "--", sys.executable, "-c",
+             "import errno, socket, sys\n"
+             "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+             "try:\n"
+             "    s.connect(sys.argv[1])\n"
+             "    sys.exit(99)\n"
+             "except OSError as e:\n"
+             "    sys.exit(0 if e.errno in (errno.EACCES, errno.ENOENT) else 98)\n",
+             str(host_sock)],
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(ll.returncode, 0, ll.stderr)
+
+        # 2. Real bwrap with the render server's minimal rootfs (dropping
+        # --proc/--unshare-pid/--unshare-all where rootless containers disallow
+        # mounting a fresh /proc, while keeping every filesystem mount intact)
+        # makes both $HOME and host sockets absent (ENOENT) so stat/chmod fail.
+        bwrap_opts = []
+        i = 0
+        while i < len(sb_options):
+            tok = sb_options[i]
+            if tok in ("--proc", "--seccomp"):
+                i += 2
+            elif tok in ("--unshare-all", "--unshare-user", "--disable-userns",
+                         "--die-with-parent", "--new-session"):
+                i += 1
+            elif tok == "--bind" and sb_options[i + 2] == "/run/venus-sock":
+                # VENUS_SOCK_DIR was cleaned up after launch; recreate for check.
+                Path(sb_options[i + 1]).mkdir(parents=True, exist_ok=True)
+                bwrap_opts.extend(sb_options[i:i + 3])
+                i += 3
+            else:
+                bwrap_opts.append(tok)
+                i += 1
+        bw = subprocess.run(
+            ["bwrap", *bwrap_opts, "--", sys.executable, "-c",
+             "import errno, os, socket, sys\n"
+             "secret, sock_path = sys.argv[1], sys.argv[2]\n"
+             "for fn in (lambda: os.stat(secret), lambda: os.chmod(secret, 0o777)):\n"
+             "    try:\n"
+             "        fn()\n"
+             "        sys.exit(90)\n"
+             "    except FileNotFoundError:\n"
+             "        pass\n"
+             "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+             "try:\n"
+             "    s.connect(sock_path)\n"
+             "    sys.exit(91)\n"
+             "except FileNotFoundError:\n"
+             "    pass\n",
+             str(secret), str(host_sock)],
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(bw.returncode, 0, bw.stderr)
+        self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+
+    def test_virtualized_gpu_separate_uid_grants_only_sandbox_uid_acl(self):
+        # Under SANDBOX_SEPARATE_UID=1, server.py must grant ACL access to this
+        # sandbox's own subordinate UID (u:<SB_UID>:rw) with setfacl -P, never
+        # to the shared clients group (g:<SB_CLIENTS>:rw), and fail closed if
+        # chmod or setfacl fails or the socket path is not a socket.
+        bindir = self.venus_stub()
+        if self.sandbox_game == ROOT / "sandbox-game":
+            scripts = self.base / "venus-uid-scripts"
+            scripts.mkdir(exist_ok=True)
+            for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
+                         "sandbox-landlock", "sandbox-attach"):
+                shutil.copy2(ROOT / name, scripts / name)
+            (scripts / "virtual-gpu").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                         scripts / "virtual-gpu/xwayland-no-glamor")
+            self.sandbox_game = scripts / "sandbox-game"
+        uid_helper = self.sandbox_game.parent / "sandbox-uid"
+        uid_helper.write_text(
+            '#!/usr/bin/python3\n'
+            'import os, sys\n'
+            'if sys.argv[1] == "ids":\n'
+            '    print("150007 199999")\n'
+            'elif sys.argv[1] == "launch":\n'
+            '    cmd = sys.argv[sys.argv.index("--") + 1:]\n'
+            '    os.execvp(cmd[0], cmd)\n')
+        uid_helper.chmod(0o755)
+        acl_log = self.base / "setfacl.log"
+        setfacl = bindir / "setfacl"
+        setfacl.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {str(acl_log)!r}\nexit 0\n')
+        setfacl.chmod(0o755)
+        self.env["SANDBOX_SEPARATE_UID"] = "1"
+        self.addCleanup(self.env.pop, "SANDBOX_SEPARATE_UID", None)
+        self.recorded_args("--virtual-gpu", "--headless")
+        lines = acl_log.read_text().splitlines()
+        venus_acls = [line for line in lines if "venus.sock" in line]
+        self.assertEqual(len(venus_acls), 1, lines)
+        self.assertIn("-P -m u:150007:rw --", venus_acls[0])
+        self.assertNotIn("199999", venus_acls[0])
+
+        # Failing setfacl must abort the launch rather than proceed.
+        setfacl.write_text("#!/bin/sh\nexit 1\n")
+        setfacl.chmod(0o755)
+        res = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("could not let the sandbox's uid connect", res.stderr)
+
+    def test_virtualized_gpu_hashed_dir_does_not_collide_with_literal_hex_name(self):
+        # A long sandbox name hashes to h-<16hex>, while a short sandbox named
+        # after that exact 16-hex string uses n-<16hex>, so the two never collide.
+        import hashlib
+        self.venus_stub()
+        long_name = "g" * 90
+        hex_name = hashlib.sha256(long_name.encode()).hexdigest()[:16]
+        dest = "/run/sandbox-venus/venus.sock"
+        def host_sock_for(name):
+            args = self.recorded_args("--virtual-gpu", "--headless", "--name", name)
+            triples = list(zip(args, args[1:], args[2:]))
+            return next(b for a, b, c in triples if a == "--ro-bind" and c == dest)
+        long_sock = Path(host_sock_for(long_name))
+        hex_sock = Path(host_sock_for(hex_name))
+        self.assertNotEqual(long_sock.parent.parent, hex_sock.parent.parent)
+        self.assertTrue(long_sock.parent.parent.name.startswith("h-"))
+        self.assertTrue(hex_sock.parent.parent.name.startswith("n-"))
+
+    def test_virtualized_gpu_split_display_leaves_presentation_to_the_runner(self):
+        # Split display's own Xwayland has no glamor and so no DRI3 (see the
+        # Venus section): an X11 Vulkan client cannot present dma-bufs there.
+        # The runner's X11 driver picks Mesa's software WSI for its own
+        # processes; set for the game's domain, it would take the Wayland
+        # game off dma-bufs too. --env still sets it for the whole game.
+        self.venus_stub()
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        options = ("--virtual-gpu", "--wayland-x11", "--proton=" + str(proton))
+        args = self.recorded_args(*options)
+        self.assertFalse([a for a in args if "MESA_VK_WSI_DEBUG" in a],
+                         "the sandbox chose a WSI for the whole game")
+        over = self.recorded_args(*options, "--env=MESA_VK_WSI_DEBUG=sw")
+        self.assertEqual(self.env_values(over, "MESA_VK_WSI_DEBUG"), ["sw"])
+        # User --env must not reach gamescope in the outer domain.
+        gs_end = over.index("--", over.index("gamescope"))
+        self.assertFalse([a for a in over[:gs_end] if "MESA_VK_WSI_DEBUG" in a],
+                         f"MESA_VK_WSI_DEBUG leaked to gamescope: {over[:gs_end]}")
+
+    def test_virtualized_gpu_user_env_stays_in_inner_domain_and_merges_vn_debug(self):
+        # In two-domain launches (default gamescope and --wayland-x11), user
+        # --env variables must never appear before gamescope/satellite (which
+        # hold direct GPU/Wayland access), and must appear after VENUS_ENV in
+        # the inner env with VN_DEBUG preserving vtest.
+        bindir = self.venus_stub()
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        for mode in (("--virtual-gpu",),
+                     ("--virtual-gpu", "--wayland-x11", "--proton=" + str(proton))):
+            with self.subTest(mode=mode):
+                args = self.recorded_args(
+                    *mode,
+                    "--env=LD_PRELOAD=/game/x.so",
+                    "--env=MESA_VK_WSI_DEBUG=sw",
+                    "--env=VN_DEBUG=mem_budget")
+                gs = args.index("gamescope")
+                game_at = args.index("--", gs) + 1
+                inner = args.index("/run/sandbox-landlock", gs)
+                outer, game = args[:game_at], args[game_at:inner]
+                for key in ("LD_PRELOAD", "MESA_VK_WSI_DEBUG", "VN_DEBUG",
+                            "VK_DRIVER_FILES", "VTEST_SOCKET_NAME"):
+                    self.assertFalse(
+                        [a for a in outer if a == key or a.startswith(key + "=")],
+                        f"{key} leaked into outer display domain: {outer}")
+                self.assertIn("LD_PRELOAD=/game/x.so", game)
+                self.assertIn("MESA_VK_WSI_DEBUG=sw", game)
+                self.assertEqual(self.env_values(args, "VN_DEBUG")[-1], "vtest,mem_budget")
+                self.assertGreater(game.index("VN_DEBUG=vtest,mem_budget"),
+                                   game.index("VN_DEBUG=vtest"))
+
+        # Single-domain --wayland mode also merges vtest into VN_DEBUG.
+        wl = self.recorded_args("--virtual-gpu", "--wayland", "--env=VN_DEBUG=mem_budget")
+        self.assertEqual(self.env_values(wl, "VN_DEBUG"), ["vtest", "vtest,mem_budget"])
+
+        # Under MHUD_VIA_APP=1, only MANGOHUD_CONFIG is forwarded to GS_CMD;
+        # loader variables stay strictly in the inner domain.
+        mangoapp = bindir / "mangoapp"
+        mangoapp.write_text("#!/bin/sh\nexit 0\n")
+        mangoapp.chmod(0o755)
+        mh = self.recorded_args("--virtual-gpu", "--mangohud",
+                                "--env=MANGOHUD_CONFIG=fps_limit=60",
+                                "--env=LD_PRELOAD=/game/evil.so")
+        gs = mh.index("gamescope")
+        game_at = mh.index("--", gs) + 1
+        outer_cmd = mh[mh.index("/run/sandbox-landlock"):game_at]
+        self.assertIn("MANGOHUD_CONFIG=fps_limit=60", outer_cmd)
+        self.assertFalse([a for a in mh[:game_at] if "LD_PRELOAD" in a])
+        self.assertEqual(self.env_values(mh, "LD_PRELOAD"), ["/game/evil.so"])
+
+    def test_virtualized_gpu_satellite_strips_gpu_nodes_and_wraps_xwayland(self):
+        # Under --virtual-gpu --wayland-x11 --x11-backend=satellite, neither
+        # xwayland-satellite nor Xwayland -shm needs GPU nodes, so render and
+        # NVIDIA nodes must be stripped from bwrap and Landlock, while
+        # xwayland-no-glamor binds over /run/sandbox-x11-bin/Xwayland after
+        # SATELLITE_ARGS.
+        bindir = self.venus_stub()
+        sat = bindir / "xwayland-satellite"
+        sat.write_text("#!/bin/sh\nexit 99\n")
+        sat.chmod(0o755)
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        args = self.recorded_args("--virtual-gpu", "--wayland-x11",
+                                  "--x11-backend=satellite", "--proton=" + str(proton))
+        self.assertFalse(
+            [a for a in args if a.startswith(("/dev/dri/renderD", "/dev/nvidia"))],
+            f"GPU device nodes leaked into satellite sandbox: {args}")
+        triples = list(zip(args, args[1:], args[2:]))
+        xw_binds = [i for i, t in enumerate(triples)
+                    if t[0] == "--ro-bind" and t[2] == "/run/sandbox-x11-bin/Xwayland"]
+        self.assertGreaterEqual(len(xw_binds), 2)
+        self.assertEqual(
+            triples[xw_binds[-1]][1],
+            str(self.sandbox_game.parent / "virtual-gpu/xwayland-no-glamor"))
+
+    def test_xwayland_no_glamor_strips_glamor_and_passes_shm(self):
+        # virtual-gpu/xwayland-no-glamor must strip any -glamor <arg> and
+        # -eglstream flags and append -shm (portable across Xwayland 1.16..25+).
+        stub = self.base / "xwayland-real"
+        out = self.base / "xw-args.json"
+        stub.write_text(
+            '#!/usr/bin/python3\n'
+            'import json, sys\n'
+            f'open({str(out)!r}, "w").write(json.dumps(sys.argv[1:]))\n')
+        stub.chmod(0o755)
+        res = subprocess.run(
+            ["bwrap", "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+             "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+             "--ro-bind", str(stub), "/run/xwayland-real",
+             "--ro-bind", str(ROOT / "virtual-gpu/xwayland-no-glamor"), "/run/xw-wrap",
+             "--bind", str(self.base), str(self.base),
+             "--", "/run/xw-wrap", ":0", "-glamor", "gl", "-eglstream",
+             "-listenfd", "5", "with space"],
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out.read_text()),
+                         [":0", "-listenfd", "5", "with space", "-shm"])
+
+    def test_virtualized_gpu_fails_fast_on_old_landlock_and_deduplicates_require(self):
+        # On Landlock ABI < 6, --virtual-gpu must fail before creating
+        # venus-cache or starting virgl_test_server.
+        bindir = self.venus_stub()
+        if self.sandbox_game == ROOT / "sandbox-game":
+            scripts = self.base / "venus-ll-scripts"
+            scripts.mkdir(exist_ok=True)
+            for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
+                         "sandbox-attach", "sandbox-uid"):
+                shutil.copy2(ROOT / name, scripts / name)
+            (scripts / "virtual-gpu").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                         scripts / "virtual-gpu/xwayland-no-glamor")
+            self.sandbox_game = scripts / "sandbox-game"
+        ll_stub = self.sandbox_game.parent / "sandbox-landlock"
+        ll_stub.write_text('#!/usr/bin/python3\nprint(5)\n')
+        ll_stub.chmod(0o755)
+        res = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Landlock ABI 6", res.stderr)
+        self.assertFalse((self.home / "game-sandboxes/game/venus-cache").exists())
+        self.assertEqual(self.venus_servers(), [])
+
+        # Restore real sandbox-landlock and verify --require landlock,scoped
+        # does not produce duplicate fs,scope,fs,scope.
+        shutil.copy2(ROOT / "sandbox-landlock", ll_stub)
+        args = self.recorded_args("--virtual-gpu", "--require", "landlock,scoped", "--headless")
+        req_vals = [args[i + 1] for i, a in enumerate(args) if a == "--require"]
+        self.assertEqual(req_vals, ["fs,scope"])
+
+    def test_helper_does_not_resolve_slash_names_from_cwd(self):
+        # helper virtual-gpu/xwayland-no-glamor must never fall through to
+        # command -v, which resolves slash-containing names relative to CWD.
+        bindir = self.venus_stub()
+        scripts = self.base / "no-vg-scripts"
+        scripts.mkdir(exist_ok=True)
+        for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock"):
+            shutil.copy2(ROOT / name, scripts / name)
+        icd = scripts / "virtio_icd.json"
+        icd.write_text("{}\n")
+        src = (ROOT / "sandbox-game").read_text()
+        old = 'VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"'
+        sg = scripts / "sandbox-game"
+        sg.write_text(src.replace(old, f'VIRTIO_ICD="{icd}"', 1))
+        sg.chmod(0o755)
+        self.sandbox_game = sg
+
+        evil_cwd = self.base / "untrusted-cwd"
+        (evil_cwd / "virtual-gpu").mkdir(parents=True)
+        evil = evil_cwd / "virtual-gpu/xwayland-no-glamor"
+        evil.write_text("#!/bin/sh\necho PWNED\n")
+        evil.chmod(0o755)
+
+        gs = bindir / "gamescope"
+        gs.write_text("#!/bin/sh\nexit 99\n")
+        gs.chmod(0o755)
+        if not (self.runtime / "wayland-0").exists():
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(str(self.runtime / "wayland-0"))
+            self.addCleanup(sock.close)
+        self.env["WAYLAND_DISPLAY"] = "wayland-0"
+
+        chk = self.cli("--check", cwd=evil_cwd, check=False)
+        venus_line = next(l for l in chk.stdout.splitlines() if " venus " in l)
+        self.assertIn("unavailable", venus_line)
+
+        res = self.cli("--virtual-gpu", self.game, "/bin/true", check=False, cwd=evil_cwd)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("xwayland-no-glamor", res.stderr)
+        # D-06: refused launch must not leave an empty venus-cache behind.
+        self.assertFalse((self.home / "game-sandboxes/game/venus-cache").exists())
+
+    def test_check_reports_venus_ok_and_specific_missing_prerequisites(self):
+        # sandbox-game --check marks venus 'ok' when all prerequisites are
+        # present, and '--' listing only the missing ones otherwise.
+        bindir = self.venus_stub()
+        if self.sandbox_game == ROOT / "sandbox-game":
+            scripts = self.base / "venus-check-scripts"
+            scripts.mkdir(exist_ok=True)
+            for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock"):
+                shutil.copy2(ROOT / name, scripts / name)
+            (scripts / "virtual-gpu").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                         scripts / "virtual-gpu/xwayland-no-glamor")
+            icd = scripts / "virtio_icd.json"
+            icd.write_text("{}\n")
+            src = (ROOT / "sandbox-game").read_text()
+            old = 'VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"'
+            sg = scripts / "sandbox-game"
+            sg.write_text(src.replace(old, f'VIRTIO_ICD="{icd}"', 1))
+            sg.chmod(0o755)
+            self.sandbox_game = sg
+            self.virtio_icd = str(icd)
+
+        def venus_line():
+            res = self.cli("--check", check=False)
+            return next(l for l in res.stdout.splitlines() if " venus " in l)
+
+        ok_line = venus_line()
+        self.assertTrue(ok_line.lstrip().startswith("ok "), ok_line)
+        self.assertIn("--virtual-gpu possible", ok_line)
+
+        # Remove only the ICD: only libvulkan_virtio should be named.
+        Path(self.virtio_icd).unlink()
+        no_icd = venus_line()
+        self.assertTrue(no_icd.lstrip().startswith("-- "), no_icd)
+        self.assertIn("libvulkan_virtio", no_icd)
+        self.assertNotIn("virglrenderer-test-server", no_icd)
+        self.assertNotIn("Landlock ABI 6", no_icd)
+        self.assertNotIn("Xwayland wrapper", no_icd)
+
+        # Restore ICD, remove virgl_test_server: only virglrenderer-test-server named.
+        Path(self.virtio_icd).write_text("{}\n")
+        (bindir / "virgl_test_server").unlink()
+        no_srv = venus_line()
+        self.assertIn("virglrenderer-test-server", no_srv)
+        self.assertNotIn("libvulkan_virtio", no_srv)
+
+    def test_virtualized_gpu_launch_emits_no_unconditional_note_line(self):
+        # The 32-bit info line must not carry 'sandbox-game: note:' so Nautilus
+        # does not pop a notification on every clean --virtual-gpu launch.
+        bindir = self.venus_stub()
+        recorder = bindir / "bwrap"
+        recorder.write_text(RECORDING_BWRAP)
+        recorder.chmod(0o755)
+        res = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true")
+        self.assertNotIn("sandbox-game: note: 32-bit programs", res.stderr)
+        self.assertIn("sandbox-game: 32-bit programs get no GPU this way", res.stderr)
+
+    def test_virtualized_gpu_single_domain_keeps_the_nodes_out(self):
+        # Without a private display server there is no domain to keep the
+        # nodes for: they are not bound at all, so not even a slip in the
+        # game's Landlock rules can reach one. The socket and its variables
+        # are the whole GPU access.
+        self.venus_stub()
+        args = self.recorded_args("--virtual-gpu", "--wayland")
+        nodes = [*Path("/dev").glob("dri/renderD*"), *Path("/dev").glob("nvidia*")]
+        for node in nodes:
+            self.assertNotIn(str(node), args)
+        triples = list(zip(args, args[1:], args[2:]))
+        self.assertIn(("--setenv", "VK_DRIVER_FILES", self.virtio_icd), triples)
+        self.assertIn(("--setenv", "VTEST_SOCKET_NAME", "/run/sandbox-venus/venus.sock"), triples)
+        # A Wayland game keeps its dma-buf path.
+        self.assertFalse([a for a in args if "MESA_VK_WSI_DEBUG" in a],
+                         "the sandbox chose a WSI for the game")
+
+    def test_virtualized_gpu_render_node_separation_with_synthetic_devices(self):
+        # Even on containers/VMs without real /dev/dri/renderD* nodes, verify
+        # that gamescope keeps render nodes in the outer Landlock domain only,
+        # while --wayland and --x11-backend=satellite strip them from bwrap.
+        bindir = self.venus_stub()
+        scripts = self.base / "venus-synth-dev"
+        scripts.mkdir(exist_ok=True)
+        for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock",
+                     "sandbox-attach", "sandbox-uid"):
+            shutil.copy2(ROOT / name, scripts / name)
+        (scripts / "virtual-gpu").mkdir(exist_ok=True)
+        shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                     scripts / "virtual-gpu/xwayland-no-glamor")
+        icd = scripts / "virtio_icd.json"
+        icd.write_text("{}\n")
+        src = (ROOT / "sandbox-game").read_text()
+        old_icd = 'VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"'
+        old_dev = 'for device in /dev/dri/renderD*; do\n            [ ! -c "$device" ] || DEVICE_ARGS+=( --dev-bind "$device" "$device" )\n        done'
+        self.assertIn(old_icd, src)
+        self.assertIn(old_dev, src)
+        src = src.replace(old_icd, f'VIRTIO_ICD="{icd}"', 1)
+        src = src.replace(old_dev, 'DEVICE_ARGS+=( --dev-bind /dev/dri/renderD128 /dev/dri/renderD128 )', 1)
+        sg = scripts / "sandbox-game"
+        sg.write_text(src)
+        sg.chmod(0o755)
+        self.sandbox_game = sg
+
+        def parse_rules(args, start):
+            tokens = args[start + 1:args.index("--", start)]
+            out, i = [], 0
+            while i < len(tokens):
+                if tokens[i] in ("--unix-connect-where-writable", "--no-abstract-scope",
+                                 "--gamescope-on-demand"):
+                    out.append((tokens[i], ""))
+                    i += 1
+                else:
+                    out.append((tokens[i], tokens[i + 1]))
+                    i += 2
+            return out
+
+        gs_args = self.recorded_args("--virtual-gpu")
+        layers = [i for i, a in enumerate(gs_args)
+                  if a == "/run/sandbox-landlock" and gs_args[i + 1:i + 2] == ["--ls"]]
+        self.assertEqual(len(layers), 2)
+        self.assertIn(("--rw", "/dev/dri/renderD128"), parse_rules(gs_args, layers[0]))
+        self.assertNotIn(("--rw", "/dev/dri/renderD128"), parse_rules(gs_args, layers[1]))
+
+        wl_args = self.recorded_args("--virtual-gpu", "--wayland")
+        self.assertNotIn("/dev/dri/renderD128", wl_args)
+
+        sat = bindir / "xwayland-satellite"
+        sat.write_text("#!/bin/sh\nexit 99\n")
+        sat.chmod(0o755)
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        sat_args = self.recorded_args("--virtual-gpu", "--wayland-x11",
+                                      "--x11-backend=satellite", "--proton=" + str(proton))
+        self.assertNotIn("/dev/dri/renderD128", sat_args)
+
+    def test_virtualized_gpu_refuses_managed_uid_capture_and_saved_systemd_pref(self):
+        # --virtual-gpu must refuse both an existing $CAP/managed-uid capture
+        # (with SANDBOX_SEPARATE_UID unset) and a saved separate_uid=systemd
+        # preference before starting anything.
+        self.env.pop("SANDBOX_SEPARATE_UID", None)
+        cap = self.home / "game-sandboxes/game"
+        cap.mkdir(parents=True)
+        (cap / "managed-uid").write_text("1\n")
+        res = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("does not work under SANDBOX_SEPARATE_UID=systemd", res.stderr)
+        (cap / "managed-uid").unlink()
+
+        prefs = self.home / ".config/sandbox-game/games/game"
+        prefs.parent.mkdir(parents=True, exist_ok=True)
+        prefs.write_text("separate_uid=systemd\n")
+        res2 = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("does not work under SANDBOX_SEPARATE_UID=systemd", res2.stderr)
+
+    def test_virtualized_gpu_with_discord_full(self):
+        # Combining --virtual-gpu with --discord full grants inner-domain
+        # --unix-connect for both /run/sandbox-venus/venus.sock and
+        # $RT/discord-ipc-0 without interfering with each other.
+        self.venus_stub()
+        if self.sandbox_game == ROOT / "sandbox-game":
+            scripts = self.base / "venus-discord-scripts"
+            scripts.mkdir(exist_ok=True)
+            for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
+                         "sandbox-landlock", "sandbox-attach", "sandbox-uid"):
+                shutil.copy2(ROOT / name, scripts / name)
+            (scripts / "virtual-gpu").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                         scripts / "virtual-gpu/xwayland-no-glamor")
+            self.sandbox_game = scripts / "sandbox-game"
+        bridge = self.sandbox_game.parent / "sandbox-discord-bridge"
+        bridge.write_text(
+            '#!/usr/bin/python3\n'
+            'import os, socket, sys, time\n'
+            'args = sys.argv[1:]\n'
+            'if "--listen" in args:\n'
+            '    sock = socket.socket(socket.AF_UNIX)\n'
+            '    sock.bind(args[args.index("--listen") + 1])\n'
+            '    sock.listen(1)\n'
+            'if "--ready-fd" in args:\n'
+            '    fd = int(args[args.index("--ready-fd") + 1])\n'
+            '    os.write(fd, b"ready\\n")\n'
+            '    os.close(fd)\n'
+            'time.sleep(60)\n')
+        bridge.chmod(0o755)
+        args = self.recorded_args("--virtual-gpu", "--discord", "full")
+        layers = [i for i, a in enumerate(args)
+                  if a == "/run/sandbox-landlock" and args[i + 1:i + 2] == ["--ls"]]
+        self.assertEqual(len(layers), 2)
+        inner_tokens = args[layers[1] + 1:args.index("--", layers[1])]
+        inner_pairs = list(zip(inner_tokens, inner_tokens[1:]))
+        self.assertIn(("--unix-connect", "/run/sandbox-venus/venus.sock"), inner_pairs)
+        self.assertIn(("--unix-connect", f"{self.runtime}/discord-ipc-0"), inner_pairs)
+
+    def test_virtualized_gpu_socket_path_fits_sun_path(self):
+        # sun_path holds 108 bytes including its NUL; a long sandbox name
+        # must not make the launch fail with a path the kernel cannot take.
+        self.venus_stub()
+        long = "g" * 90
+        args = self.recorded_args("--virtual-gpu", "--headless", "--name", long)
+        dest = "/run/sandbox-venus/venus.sock"
+        triples = list(zip(args, args[1:], args[2:]))
+        source = next((b for a, b, c in triples if a == "--ro-bind" and c == dest), None)
+        self.assertIsNotNone(source)
+        self.assertLessEqual(len(source.encode()), 107)
+
+    def test_virtualized_gpu_refuses_without_its_server(self):
+        # A launch that would run without the GPU it asked for is not started
+        # at all, and a server that dies at once leaves its log to say why.
+        bindir = self.venus_stub(fail=True)
+        # The recorder's bwrap, so the launch gets past the mounts on machines
+        # whose real one cannot make overlays.
+        recorder = bindir / "bwrap"
+        recorder.write_text(RECORDING_BWRAP)
+        recorder.chmod(0o755)
+        result = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the render server did not start", result.stderr)
+        self.assertTrue((self.home / "game-sandboxes/game/venus-server.log").exists())
+        self.assertEqual(self.venus_servers(), [])
+
+    def test_virtualized_gpu_wrapper_releases_the_launchers_descriptors(self):
+        # With --net the launcher gives its background command bwrap's info
+        # pipe and go pipe, and reads the game's pid from the info pipe until
+        # end-of-file. --virtual-gpu puts the render server's wrapper in
+        # between: it hands those descriptors on to bwrap, but must not keep
+        # copies of its own, or the launcher waits forever for an end-of-file
+        # that only the wrapper could give -- the game never starts. The
+        # wrapper is run here as the launcher runs it, with stubs for the
+        # server, its bwrap and the game's.
+        import fcntl
+        import select
+        wrapper = self.venus_wrapper(self.base / "wrapper")
+        work = wrapper.parent
+        server_bwrap = work / "server-bwrap"
+        server_bwrap.write_text(
+            '#!/usr/bin/python3\n'
+            'import os, sys\n'
+            'at = len(sys.argv) - 1 - sys.argv[::-1].index("--")\n'
+            'command = sys.argv[at + 1:]\n'
+            'os.execv(command[0], command)\n')
+        server_bwrap.chmod(0o755)
+        server = work / "virgl_test_server"
+        server.write_text(
+            '#!/usr/bin/python3\n'
+            'import os, socket, sys, time\n'
+            'path = sys.argv[sys.argv.index("--socket-path") + 1]\n'
+            'open(sys.argv[0] + ".pid", "w").write(str(os.getpid()))\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(path)\n'
+            'sock.listen(8)\n'
+            'time.sleep(600)\n')
+        server.chmod(0o755)
+        # The game's bwrap: report the pid down the info descriptor as bwrap
+        # does, close it, then wait for the go-ahead.
+        game_bwrap = work / "game-bwrap"
+        game_bwrap.write_text(
+            '#!/usr/bin/python3\n'
+            'import json, os\n'
+            'os.write(10, json.dumps({"child-pid": os.getpid()}).encode() + b"\\n")\n'
+            'os.close(10)\n'
+            'os.read(11, 1)\n')
+        game_bwrap.chmod(0o755)
+        (work / "cache").mkdir()
+        (work / "server.json").write_text(json.dumps({
+            "socket": str(work / "venus.sock"),
+            "server_socket": str(work / "venus.sock"),
+            "server_cache": str(work / "cache"),
+            "log": str(work / "venus-server.log"),
+            "bwrap": str(server_bwrap),
+            "bwrap_args": [],
+            "server_exec": str(server),
+            "acl": "", "policy": "", "rules": []}))
+
+        info_r, info_w = os.pipe()
+        go_r, go_w = os.pipe()
+        for fd in (info_r, info_w, go_r, go_w):
+            self.addCleanup(self.close_quietly, fd)
+        # Above 10, so the shell below can move them there without colliding.
+        high_w = fcntl.fcntl(info_w, fcntl.F_DUPFD_CLOEXEC, 20)
+        high_r = fcntl.fcntl(go_r, fcntl.F_DUPFD_CLOEXEC, 20)
+        os.close(info_w)
+        os.close(go_r)
+        info_w, go_r = high_w, high_r
+        self.addCleanup(self.close_quietly, info_w)
+        self.addCleanup(self.close_quietly, go_r)
+        # Also duplicate an extra inheritable pipe fd above 65536 (when
+        # RLIMIT_NOFILE permits) to verify closerange(3, 0x7fffffff) closes
+        # high descriptors in both server.py and the render server.
+        import resource
+        soft_nofile, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        high_pipe_r = high_pipe_w = None
+        if soft_nofile > 70000:
+            high_pipe_r, high_pipe_w = os.pipe()
+            self.addCleanup(self.close_quietly, high_pipe_r)
+            self.addCleanup(self.close_quietly, high_pipe_w)
+            os.dup2(high_pipe_w, 70000, inheritable=True)
+            os.close(high_pipe_w)
+            high_pipe_w = 70000
+            self.addCleanup(self.close_quietly, high_pipe_w)
+
+        pass_fds = (info_w, go_r, high_pipe_w) if high_pipe_w is not None else (info_w, go_r)
+        proc = subprocess.Popen(
+            ["/bin/bash", "-c",
+             'exec 10>&"$1" 11<&"$2"\n'
+             'eval "exec $1>&- $2<&-"\n'
+             'shift 2\n'
+             'exec "$@"\n',
+             "bash", str(info_w), str(go_r),
+             sys.executable, "-I", str(wrapper), str(game_bwrap)],
+            pass_fds=pass_fds, env=self.env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(self.end_quietly, proc)
+        os.close(info_w)
+        os.close(go_r)
+        if high_pipe_w is not None:
+            os.close(high_pipe_w)
+        data, deadline = b"", time.monotonic() + 10
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([info_r], [], [], left)[0]:
+                self.fail("the launcher's info pipe never reached end-of-file:"
+                          " the wrapper kept its write end open")
+            chunk = os.read(info_r, 4096)
+            if not chunk:
+                break
+            data += chunk
+        self.assertIn(b'"child-pid"', data)
+        os.write(go_w, b"x")
+        os.close(go_w)
+        if high_pipe_r is not None:
+            # Close game_bwrap's inherited copy by letting it exit; server.py
+            # and virgl_test_server must not hold fd 70000 open.
+            self.assertTrue(select.select([high_pipe_r], [], [], 5)[0],
+                            "fd 70000 was not closed by server.py or the render server")
+            self.assertEqual(os.read(high_pipe_r, 1), b"")
+        code = proc.wait(timeout=10)
+        err = proc.stderr.read().decode()
+        proc.stderr.close()
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("did not start", err)
+        # The render server is ended with the launch, not left listening.
+        pid = int(Path(str(server) + ".pid").read_text())
+        deadline = time.monotonic() + 5
+        while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(Path(f"/proc/{pid}").exists(),
+                         "the render server outlived the wrapper")
+
+    def _venus_wrapper_harness(self, name, server_code, game_code, log_path=None):
+        """Set up a self-contained directory with server.py, server-bwrap,
+        stub server, stub game-bwrap, and server.json."""
+        work = self.base / name
+        wrapper = self.venus_wrapper(work)
+        server_bwrap = work / "server-bwrap"
+        server_bwrap.write_text(
+            '#!/usr/bin/python3\n'
+            'import os, sys\n'
+            'at = len(sys.argv) - 1 - sys.argv[::-1].index("--")\n'
+            'command = sys.argv[at + 1:]\n'
+            'os.execv(command[0], command)\n')
+        server_bwrap.chmod(0o755)
+        server = work / "virgl_test_server"
+        server.write_text(server_code)
+        server.chmod(0o755)
+        game = work / "game-bwrap"
+        game.write_text(game_code)
+        game.chmod(0o755)
+        (work / "cache").mkdir()
+        (work / "server.json").write_text(json.dumps({
+            "socket": str(work / "venus.sock"),
+            "server_socket": str(work / "venus.sock"),
+            "server_cache": str(work / "cache"),
+            "log": str(log_path or (work / "venus-server.log")),
+            "bwrap": str(server_bwrap),
+            "bwrap_args": [],
+            "server_exec": str(server),
+            "acl": "", "policy": "", "rules": []}))
+        return work, wrapper, game
+
+    def test_virtualized_gpu_readiness_does_not_connect_to_socket(self):
+        # Readiness polling must inspect the socket with lstat(S_ISSOCK)
+        # instead of calling connect(), which would trigger a throwaway
+        # virgl_test_server fork + virgl_render_server spawn on every launch.
+        work, wrapper, game = self._venus_wrapper_harness(
+            "no-connect",
+            '#!/usr/bin/python3\n'
+            'import select, socket, sys, time\n'
+            'path = sys.argv[sys.argv.index("--socket-path") + 1]\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(path)\n'
+            'sock.listen(8)\n'
+            'if select.select([sock], [], [], 60)[0]:\n'
+            '    open(sys.argv[0] + ".connected", "w").write("yes")\n'
+            'time.sleep(60)\n',
+            '#!/usr/bin/python3\n'
+            'import time\n'
+            'time.sleep(0.15)\n')
+        res = subprocess.run([sys.executable, "-I", str(wrapper), str(game)],
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((work / "virgl_test_server.connected").exists(),
+                         "server.py connected to venus.sock during readiness polling")
+
+    def test_virtualized_gpu_wrapper_child_pdeathsig_signals_and_rlimit_core(self):
+        # Both forked children must restore SIGPIPE/SIGXFSZ to SIG_DFL and
+        # arm PR_SET_PDEATHSIG=SIGKILL; the render server must set RLIMIT_CORE=0
+        # and refuse symlinks at venus-server.log (O_NOFOLLOW).
+        work, wrapper, game = self._venus_wrapper_harness(
+            "child-hygiene",
+            '#!/bin/sh\n'
+            'grep "^SigIgn:" /proc/self/status > "$0.sigign"\n'
+            'exec /usr/bin/python3 -c \'\n'
+            'import ctypes, json, resource, socket, sys, time\n'
+            'path = sys.argv[sys.argv.index("--socket-path") + 1]\n'
+            'sig = ctypes.c_int(0)\n'
+            'ctypes.CDLL(None).prctl(2, ctypes.byref(sig), 0, 0, 0)\n'
+            'open(sys.argv[1] + ".info", "w").write(json.dumps({\n'
+            '    "pdeathsig": sig.value,\n'
+            '    "core": list(resource.getrlimit(resource.RLIMIT_CORE)),\n'
+            '    "oom": int(open("/proc/self/oom_score_adj").read().strip()),\n'
+            '}))\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(path)\n'
+            'sock.listen(8)\n'
+            'time.sleep(60)\n'
+            '\' "$0" "$@"\n',
+            '#!/bin/sh\n'
+            'grep "^SigIgn:" /proc/self/status > "$0.sigign"\n'
+            'exec /usr/bin/python3 -c \'\n'
+            'import ctypes, json, sys\n'
+            'sig = ctypes.c_int(0)\n'
+            'ctypes.CDLL(None).prctl(2, ctypes.byref(sig), 0, 0, 0)\n'
+            'open(sys.argv[1] + ".info", "w").write(json.dumps({\n'
+            '    "pdeathsig": sig.value,\n'
+            '    "oom": int(open("/proc/self/oom_score_adj").read().strip()),\n'
+            '}))\n'
+            '\' "$0"\n')
+        # server-bwrap in this harness is also a Python script, which would
+        # re-ignore SIGPIPE/SIGXFSZ before execing server; make it a shell stub.
+        (work / "server-bwrap").write_text(
+            '#!/bin/sh\n'
+            'while [ "$1" != -- ]; do shift; done; shift\n'
+            'while [ "$1" != -- ]; do shift; done; shift\n'
+            'exec "$@"\n')
+        (work / "server-bwrap").chmod(0o755)
+        res = subprocess.run([sys.executable, "-I", str(wrapper), str(game)],
+                             capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        srv_info = json.loads((work / "virgl_test_server.info").read_text())
+        game_info = json.loads((work / "game-bwrap.info").read_text())
+        srv_sigign = int((work / "virgl_test_server.sigign").read_text().split()[1], 16)
+        game_sigign = int((work / "game-bwrap.sigign").read_text().split()[1], 16)
+        for info, sigign in ((srv_info, srv_sigign), (game_info, game_sigign)):
+            self.assertEqual(info["pdeathsig"], signal.SIGKILL)
+            self.assertEqual(sigign & (1 << (signal.SIGPIPE - 1)), 0)
+            self.assertEqual(sigign & (1 << (signal.SIGXFSZ - 1)), 0)
+        self.assertEqual(srv_info["core"], [0, 0])
+        if srv_info["oom"] < 1000:
+            self.assertEqual(game_info["oom"], min(srv_info["oom"] + 100, 1000))
+
+        # Symlink at log path must be refused via O_NOFOLLOW without modifying target.
+        target = self.base / "log-target"
+        target.write_text("untouched")
+        sym_log = self.base / "symlink-log"
+        sym_log.symlink_to(target)
+        _, wrapper2, game2 = self._venus_wrapper_harness(
+            "symlink-log-test",
+            '#!/usr/bin/python3\n'
+            'import socket, sys, time\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(sys.argv[sys.argv.index("--socket-path") + 1])\n'
+            'sock.listen(8)\n'
+            'time.sleep(60)\n',
+            '#!/bin/sh\nexit 0\n',
+            log_path=sym_log)
+        res2 = subprocess.run([sys.executable, "-I", str(wrapper2), str(game2)],
+                              capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertEqual(target.read_text(), "untouched")
+
+    def test_virtualized_gpu_render_server_seccomp_profile_and_log_mode(self):
+        # The render server runs under its narrower 64-bit --venus allowlist
+        # (blocking AF_INET and ptrace even under default denylist mode), and
+        # honors SANDBOX_SECCOMP=log when diagnosing blocked syscalls.
+        import errno
+        bindir = self.venus_stub()
+        server = bindir / "virgl_test_server"
+        server.write_text(r'''#!/usr/bin/python3
+import ctypes, errno, json, socket, sys, time
+path = sys.argv[sys.argv.index("--socket-path") + 1]
+res = {}
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.close()
+    res["af_inet"] = 0
+except OSError as e:
+    res["af_inet"] = e.errno
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.syscall(101, 0, 0, 0, 0) < 0:
+    res["ptrace"] = ctypes.get_errno()
+else:
+    res["ptrace"] = 0
+print("PROBE " + json.dumps(res), flush=True)
+sock = socket.socket(socket.AF_UNIX)
+sock.bind(path)
+sock.listen(8)
+time.sleep(60)
+''')
+        server.chmod(0o755)
+        self.env.pop("SANDBOX_SECCOMP", None)
+        self.env.pop("SANDBOX_SECCOMP_POLICY", None)
+        self.recorded_args("--virtual-gpu", "--headless")
+        log = self.home / "game-sandboxes/game/venus-server.log"
+        enforced = json.loads(next(l[6:] for l in log.read_text().splitlines()
+                                   if l.startswith("PROBE ")))
+        self.assertEqual(enforced["af_inet"], errno.EAFNOSUPPORT)
+        self.assertEqual(enforced["ptrace"], errno.ENOSYS)
+
+        self.env["SANDBOX_SECCOMP"] = "log"
+        self.addCleanup(self.env.pop, "SANDBOX_SECCOMP", None)
+        self.recorded_args("--virtual-gpu", "--headless")
+        logged = json.loads(next(l[6:] for l in log.read_text().splitlines()
+                                 if l.startswith("PROBE ")))
+        self.assertEqual(logged["af_inet"], 0)
+
+    def test_virtualized_gpu_wrapper_reaps_children_before_signal_exit(self):
+        # On SIGTERM, server.py must SIGKILL and waitpid() both children before
+        # exiting so cleanup() never races terminating processes.
+        work, wrapper, game = self._venus_wrapper_harness(
+            "reap-on-sig",
+            '#!/usr/bin/python3\n'
+            'import os, signal, socket, sys, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'open(sys.argv[0] + ".pid", "w").write(str(os.getpid()))\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(sys.argv[sys.argv.index("--socket-path") + 1])\n'
+            'sock.listen(8)\n'
+            'time.sleep(60)\n',
+            '#!/usr/bin/python3\n'
+            'import os, signal, sys, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'open(sys.argv[0] + ".pid", "w").write(str(os.getpid()))\n'
+            'time.sleep(60)\n')
+        proc = subprocess.Popen([sys.executable, "-I", str(wrapper), str(game)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(self.end_quietly, proc)
+        deadline = time.monotonic() + 5
+        while not ((work / "virgl_test_server.pid").exists()
+                   and (work / "game-bwrap.pid").exists()):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        srv_pid = int((work / "virgl_test_server.pid").read_text())
+        game_pid = int((work / "game-bwrap.pid").read_text())
+        proc.send_signal(signal.SIGTERM)
+        code = proc.wait(timeout=5)
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertFalse(Path(f"/proc/{srv_pid}").exists(),
+                         "server child was not reaped before server.py exited")
+        self.assertFalse(Path(f"/proc/{game_pid}").exists(),
+                         "bwrap child was not reaped before server.py exited")
+
+    def test_virtualized_gpu_wrapper_escalates_on_server_death_and_exits_nonzero(self):
+        # When the render server dies mid-run: (1) a bwrap ignoring SIGTERM is
+        # killed after the grace timeout; (2) a bwrap exiting 0 on SIGTERM still
+        # produces a non-zero wrapper exit code; (3) no kill/killpg is sent to
+        # the already-reaped server PID.
+        work, wrapper, game = self._venus_wrapper_harness(
+            "server-dies-ignore-term",
+            '#!/usr/bin/python3\n'
+            'import socket, sys, time\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(sys.argv[sys.argv.index("--socket-path") + 1])\n'
+            'sock.listen(8)\n'
+            'time.sleep(0.2)\n'
+            'sys.exit(1)\n',
+            '#!/usr/bin/python3\n'
+            'import signal, time\n'
+            'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+            'time.sleep(60)\n')
+        t0 = time.monotonic()
+        res = subprocess.run([sys.executable, "-I", str(wrapper), str(game)],
+                             capture_output=True, text=True, timeout=10)
+        elapsed = time.monotonic() - t0
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("the render server stopped", res.stderr)
+        self.assertLess(elapsed, 6.0, "wrapper hung instead of escalating to SIGKILL")
+
+        # Case 2: game exits 0 upon SIGTERM, and trace kill/killpg against reaped PIDs.
+        work2, wrapper2, game2 = self._venus_wrapper_harness(
+            "server-dies-exit-zero",
+            '#!/usr/bin/python3\n'
+            'import socket, sys, time\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(sys.argv[sys.argv.index("--socket-path") + 1])\n'
+            'sock.listen(8)\n'
+            'time.sleep(0.2)\n'
+            'sys.exit(1)\n',
+            '#!/usr/bin/python3\n'
+            'import signal, sys, time\n'
+            'signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n'
+            'time.sleep(60)\n')
+        trace = work2 / "trace.py"
+        trace.write_text(
+            'import json, os, runpy, sys\n'
+            'reaped = set()\n'
+            'bad = []\n'
+            'real_waitpid, real_kill, real_killpg = os.waitpid, os.kill, os.killpg\n'
+            'def wrapped_waitpid(pid, opt):\n'
+            '    done, st = real_waitpid(pid, opt)\n'
+            '    if done > 0:\n'
+            '        reaped.add(done)\n'
+            '    return done, st\n'
+            'def wrapped_kill(pid, sig):\n'
+            '    if pid in reaped:\n'
+            '        bad.append(["kill", pid, int(sig)])\n'
+            '    return real_kill(pid, sig)\n'
+            'def wrapped_killpg(pgid, sig):\n'
+            '    if pgid in reaped:\n'
+            '        bad.append(["killpg", pgid, int(sig)])\n'
+            '    return real_killpg(pgid, sig)\n'
+            'os.waitpid, os.kill, os.killpg = wrapped_waitpid, wrapped_kill, wrapped_killpg\n'
+            'sys.argv = sys.argv[1:]\n'
+            'try:\n'
+            '    runpy.run_path(sys.argv[0], run_name="__main__")\n'
+            'except SystemExit as e:\n'
+            '    open(sys.argv[0] + ".bad", "w").write(json.dumps(bad))\n'
+            '    raise\n')
+        res2 = subprocess.run([sys.executable, "-I", str(trace), str(wrapper2), str(game2)],
+                              capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(res2.returncode, 0, "server death must not exit 0")
+        self.assertEqual(json.loads((work2 / "server.py.bad").read_text()), [],
+                         "signaled an already-reaped PID")
+
+    def test_virtualized_gpu_net_startup_kills_blocked_child_if_wrapper_exits(self):
+        # If server.py exits while NET_HELPER is setting up --net (after
+        # child-pid was written and a child is blocked on fd 11), sandbox-game
+        # must kill $CHILD rather than write 'x' to fd 13 and orphan the game.
+        bindir = self.venus_stub()
+        if self.sandbox_game == ROOT / "sandbox-game":
+            scripts = self.base / "venus-net-scripts"
+            scripts.mkdir(exist_ok=True)
+            for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
+                         "sandbox-landlock", "sandbox-attach", "sandbox-uid"):
+                shutil.copy2(ROOT / name, scripts / name)
+            (scripts / "virtual-gpu").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                         scripts / "virtual-gpu/xwayland-no-glamor")
+            self.sandbox_game = scripts / "sandbox-game"
+        # Patch NET_HELPER in the temp sandbox-game copy to sleep briefly
+        # (long enough for the render server to die) and return 0.
+        sg_text = self.sandbox_game.read_text()
+        marker = "read -r -d '' NET_HELPER <<'EOF' || true\n"
+        start = sg_text.index(marker) + len(marker)
+        end = sg_text.index("\nEOF\n", start)
+        self.sandbox_game.write_text(
+            sg_text[:start] + "import time; time.sleep(0.5)\n" + sg_text[end:])
+        # Stub pasta and ip so --net passes its prerequisite checks.
+        for tool in ("pasta", "ip"):
+            p = bindir / tool
+            p.write_text("#!/bin/sh\nexit 0\n")
+            p.chmod(0o755)
+        # Render server exits shortly after binding its socket (during NET_HELPER).
+        server = bindir / "virgl_test_server"
+        server.write_text(
+            '#!/usr/bin/python3\n'
+            'import socket, sys, time\n'
+            'sock = socket.socket(socket.AF_UNIX)\n'
+            'sock.bind(sys.argv[sys.argv.index("--socket-path") + 1])\n'
+            'sock.listen(8)\n'
+            'time.sleep(0.15)\n'
+            'sys.exit(1)\n')
+        server.chmod(0o755)
+        # Fake bwrap: records server bwrap, and for game bwrap forks a child
+        # that stays blocked on fd 11 (recording if it ever got unblocked!) and
+        # writes that child's PID to fd 10.
+        child_pid_file = self.base / "net-child.pid"
+        unblocked_file = self.base / "net-child.unblocked"
+        bwrap = bindir / "bwrap"
+        bwrap.write_text(
+            '#!/usr/bin/python3\n'
+            'import json, os, sys, time\n'
+            'if sys.argv[1:] == ["--help"]:\n'
+            '    print("--overlay"); sys.exit(0)\n'
+            'if "--socket-path" in sys.argv:\n'
+            '    opts = sys.argv[1:sys.argv.index("--")]\n'
+            '    binds = {}\n'
+            '    i = 0\n'
+            '    while i < len(opts):\n'
+            '        if opts[i] in ("--bind", "--ro-bind", "--dev-bind",\n'
+            '                       "--bind-try", "--ro-bind-try", "--dev-bind-try") and i + 2 < len(opts):\n'
+            '            binds[opts[i + 2]] = opts[i + 1]; i += 3\n'
+            '        else: i += 1\n'
+            '    def remap(a):\n'
+            '        if a in binds: return binds[a]\n'
+            '        for d, s in binds.items():\n'
+            '            if a.startswith(d + "/"): return s + a[len(d):]\n'
+            '        return a\n'
+            '    cmd = [remap(a) for a in sys.argv[sys.argv.index("--") + 1:]]\n'
+            '    os.execv(cmd[0], cmd)\n'
+            'pid = os.fork()\n'
+            'if pid == 0:\n'
+            '    os.close(10)\n'
+            '    data = os.read(11, 1)\n'
+            '    if data:\n'
+            f'        open({str(unblocked_file)!r}, "w").write("ORPHANED")\n'
+            '    time.sleep(30)\n'
+            '    os._exit(0)\n'
+            f'open({str(child_pid_file)!r}, "w").write(str(pid))\n'
+            'os.write(10, json.dumps({"child-pid": pid}).encode() + b"\\n")\n'
+            'os.close(10)\n'
+            'os.close(11)\n'
+            'time.sleep(30)\n')
+        bwrap.chmod(0o755)
+        res = self.cli("--virtual-gpu", "--net", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(unblocked_file.exists(),
+                         "blocked --net child was unblocked after server.py exited")
+        if child_pid_file.exists():
+            cpid = int(child_pid_file.read_text())
+            def still_live(p):
+                try:
+                    st = Path(f"/proc/{p}/status").read_text()
+                except OSError:
+                    return False
+                return "State:\tZ" not in st
+            deadline = time.monotonic() + 3
+            while still_live(cpid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(still_live(cpid),
+                             "blocked --net child was left alive orphaned")
+
+    def venus_wrapper(self, directory):
+        # The server.py the launch writes, lifted from the heredoc: the fd
+        # inheritance it gets is the launcher's, which no container can fake
+        # through a real bwrap here.
+        source = (ROOT / "sandbox-game").read_text()
+        marker = 'cat > "$VENUS_DIR/server.py" 18>&- <<\'PY\'\n'
+        start = source.index(marker) + len(marker)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "server.py"
+        path.write_text(source[start:source.index("\nPY\n", start)] + "\n")
+        return path
+
+    def close_quietly(self, fd):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def end_quietly(self, proc):
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for stream in (proc.stdout, proc.stderr):
+            if stream:
+                stream.close()
+
+    def venus_servers(self):
+        # Any process still holding the render server's command line: the
+        # stub's, or one a launch failed to clean up.
+        marker = str(self.base)
+        found = []
+        for p in Path("/proc").glob("[0-9]*"):
+            try:
+                cmdline = (p / "cmdline").read_bytes().decode(errors="replace")
+            except OSError:
+                continue
+            if "--socket-path" in cmdline and marker in cmdline:
+                found.append(p)
+        return found
 
     def test_host_display_requires_explicit_option(self):
         args = self.recorded_args("--host-x11")
@@ -10041,6 +11483,23 @@ class InstallScriptTests(unittest.TestCase):
         calls = systemctl_log.read_text().splitlines()
         self.assertEqual(calls.count("--user restart wireplumber"), 2)
         self.assertEqual(calls.count("--user restart sandbox-pulse.service"), 1)
+
+    def test_install_and_uninstall_xwayland_no_glamor(self):
+        if os.geteuid() == 0:
+            self.skipTest("the per-user install refuses root")
+        installed = self.home / ".local/lib/sandbox-game/virtual-gpu/xwayland-no-glamor"
+        res = subprocess.run(["bash", str(ROOT / "install.sh")],
+                             text=True, env=self.env, cwd=self.base,
+                             capture_output=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(installed.is_file())
+        self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
+        un = subprocess.run(["bash", str(ROOT / "install.sh"), "--uninstall"],
+                            text=True, env=self.env, cwd=self.base,
+                            capture_output=True, timeout=30)
+        self.assertEqual(un.returncode, 0, un.stderr)
+        self.assertFalse(installed.exists())
+        self.assertFalse(installed.parent.exists())
 
 
 class SatelliteScriptTests(unittest.TestCase):

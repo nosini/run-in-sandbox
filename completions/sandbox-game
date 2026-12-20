@@ -162,7 +162,7 @@ _sandbox_game()
     for ((i = 1; i < cword; i++)); do
         if ((skip)); then ((skip--)); continue; fi
         case ${words[i]} in
-            --name | --env | --stop | --delete | --reset-install | --remove-prefix | --allow-lan | --add-host | --x11-backend | --x11-exe | --require | --nwjs-version | --ro-folder | --discord | --discord-app-id) skip=1 ;;
+            --name | --env | --stop | --delete | --reset-install | --remove-prefix | --allow-lan | --add-host | --x11-backend | --x11-exe | --require | --nwjs-version | --ro-folder | --discord | --discord-app-id | --vm-memory | --vm-cpus) skip=1 ;;
             --ro) skip=2 ;;
             --) dashdash=1; gamedir=${words[i + 1]-}; at=$((i + 1)); break ;;
             -*) ;;
@@ -242,7 +242,7 @@ _sandbox_game()
         --discord)
             _sandbox_game_value_matches "$prefix" "$value" 0 off detect full
             return ;;
-        --env | --allow-lan | --add-host | --x11-exe | --discord-app-id)
+        --env | --allow-lan | --add-host | --x11-exe | --discord-app-id | --vm-memory | --vm-cpus)
             # Values are free text (or a host path this mode cannot see).
             return ;;
         --gamescope)
@@ -292,7 +292,7 @@ _sandbox_game()
     if [[ $cur == -* ]]; then
         _sandbox_game_matches --wayland --wayland-x11 --x11-backend --x11-exe --gamescope --host-x11 --headless \
             --proton --mod-loaders --steam --hide-tray --gamescope-frames --mkxp --nwjs-version --pgmmv --renpy --godot --kiri --dotnet --with-proton --net --allow-lan \
-            --lan --mac-vendor --hosts --add-host --hosts-writable --ro --ro-folder --require --name --env --mangohud --hdr --discord --discord-app-id --list --stop \
+            --lan --mac-vendor --hosts --add-host --hosts-writable --ro --ro-folder --require --name --env --mangohud --hdr --virtual-gpu --microvm --vm-memory --vm-cpus --discord --discord-app-id --list --stop \
             --stop-all --reset-install --remove-prefix --delete --print-name --list-proton --list-nwjs --check --help
         return
     fi

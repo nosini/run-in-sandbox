@@ -7,8 +7,9 @@
 #   sandbox-get-runtime into ~/.local/bin, their helpers
 #   (sandbox-seccomp, sandbox-landlock, sandbox-game-lib, nwjs-casefold.js,
 #   nwjs-save-slots.js, nwjs-text-hook.js, sandbox-evb-unpack,
-#   sandbox-kirikiri-prep, sandbox-godot-pack, sandbox-discord-bridge) into
-#   ~/.local/lib/sandbox-game, and the Nautilus scripts, for the current user.
+#   sandbox-kirikiri-prep, sandbox-godot-pack, sandbox-discord-bridge and
+#   virtual-gpu/xwayland-no-glamor) into ~/.local/lib/sandbox-game, and the
+#   Nautilus scripts, for the current user.
 #   No root needed; nothing outside ~/.local is touched.
 #   The separate --systemd-backend mode installs administrator services and
 #   GPU grants for the given host UIDs; it does not install per-user files.
@@ -69,6 +70,11 @@ each() {
     "$@" 644 renpy-release-key.asc    "$HELPERS"
     "$@" 644 kirikiri-release-mldsa87.pub "$HELPERS"
     "$@" 644 kirikiri-release-ed448.pub   "$HELPERS"
+    "$@" 755 virtual-gpu/xwayland-no-glamor "$HELPERS"
+    "$@" 755 microvm/sandbox-vm-supervisor  "$HELPERS"
+    "$@" 755 microvm/sandbox-vm-initramfs   "$HELPERS"
+    "$@" 755 microvm/sandbox-vm-guest-agent "$HELPERS"
+    "$@" 755 microvm/build-sommelier.sh     "$HELPERS"
     "$@" 755 "Sandbox game"             "$SCRIPTS"
     "$@" 755 "Sandbox game preferences" "$SCRIPTS"
     "$@" 755 "Stop sandboxed game"      "$SCRIPTS"
@@ -200,6 +206,12 @@ if [ "$UNINSTALL" = 1 ]; then
     each_old remove_one
     remove_one - sandbox-xwayland-satellite "$HELPERS"
     remove_one - satellite-LICENSE "$HELPERS"
+    remove_one - microvm/sandbox-vm "$HELPERS"
+    remove_one - microvm/sandbox-vm-init "$HELPERS"
+    remove_one - microvm/sandbox-vm-gpu-probe "$HELPERS"
+    remove_one - sommelier "$HELPERS"
+    rmdir "$HELPERS/microvm" 2>/dev/null || true
+    rmdir "$HELPERS/virtual-gpu" 2>/dev/null || true
     rmdir "$HELPERS" 2>/dev/null || true
     each_completion remove_one
     rm -f -- "$AUDIO_MARKER"
@@ -320,6 +332,20 @@ each install_one
 if [ "$SATELLITE" = 1 ]; then
     install_one 755 sandbox-xwayland-satellite "$HELPERS"
     install -Dm644 "$SRC/satellite-LICENSE" "$HELPERS/satellite-LICENSE"
+fi
+# Optional compiled microVM helpers: build when toolchain/libkrun-devel are
+# present, or install prebuilt binaries from the checkout. Missing build deps
+# only leave --microvm unavailable rather than blocking normal installation.
+if [ -f "$SRC/microvm/Makefile" ]; then
+    if command -v make >/dev/null && command -v gcc >/dev/null; then
+        make -C "$SRC/microvm" guest >/dev/null 2>&1 || true
+        make -C "$SRC/microvm" vmm >/dev/null 2>&1 || true
+    fi
+    for _mvm_bin in microvm/sandbox-vm microvm/sandbox-vm-init microvm/sandbox-vm-gpu-probe; do
+        if [ -x "$SRC/$_mvm_bin" ]; then
+            install_one 755 "$_mvm_bin" "$HELPERS"
+        fi
+    done
 fi
 each_completion install_completion
 mkdir -p "$TOOLS"

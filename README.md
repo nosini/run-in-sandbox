@@ -1181,6 +1181,10 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--headless` | no display sockets, compositor or GPU devices; mutually exclusive with display flags |
 | `--mangohud` | the MangoHud overlay. Exporting `MANGOHUD=1` opts in identically. |
 | `--hdr` | HDR for games that offer it; see [HDR](#hdr) |
+| `--virtual-gpu` | Vulkan through a render server of the launch's own, keeping GPU device nodes out of the game's reach; see [Virtualized GPU](#virtualized-gpu) |
+| `--microvm` | run inside a KVM microVM (`libkrun`) with `virtio-gpu` Venus; see [MicroVM](#microvm) |
+| `--vm-memory SIZE` | with `--microvm`: guest RAM size (e.g. `16G`, `8192M`; default: half of host RAM) |
+| `--vm-cpus N` | with `--microvm`: guest vCPU count (`1..255`; default: host CPUs minus 2) |
 | `--gamescope[=ARGS]` | run inside gamescope's nested compositor (default for X11 games); `ARGS` is word-split, so quote the lot |
 | `--proton[=VER]` | run `CMD` as a Windows program; the sandbox cwd becomes the `.exe`'s own directory, since games routinely load assets relative to it |
 | `--mod-loaders` | with `--proton`: load the mod loader a game ships, such as BepInEx; see [Mods](#mods-bepinex-melonloader-and-other-dll-loaders) |
@@ -1372,6 +1376,143 @@ python3 -I ~/.local/lib/sandbox-game/sandbox-discord-bridge --diagnose --name <n
 ```
 
 `sandbox-attach --list` gives the name.
+
+### Virtualized GPU
+
+Normally a game opens the GPU's render node itself, and with it the whole
+kernel driver is within its reach. With **Virtualized GPU** in the game's
+preferences (`--virtual-gpu`), the game cannot open any GPU device node. Its
+Vulkan goes to Mesa's Venus driver, which hands every command to a render
+server started for this launch alone, over a Unix socket. In `--wayland` and
+`--x11-backend=satellite` launches, no GPU device nodes are mounted in the
+sandbox at all; under gamescope, gamescope keeps render-node access in its
+outer Landlock domain while the game's inner domain cannot open them. Frames
+normally reach the display as GPU buffers, without a copy through the CPU.
+
+It needs Mesa's Venus driver and virglrenderer's server (openSUSE:
+`zypper in libvulkan_virtio virglrenderer-test-server`), Landlock ABI 6, and
+`./install.sh` for the Xwayland wrapper it uses under gamescope and satellite.
+`sandbox-game --check` says whether all of that is there.
+
+What it covers:
+
+- **Vulkan only.** DXVK and vkd3d-proton games are Vulkan underneath, and can
+  run this way; see the known problems below.
+  OpenGL has no way to the GPU without a render node, so OpenGL programs —
+  many launchers, NW.js, mkxp-z, the PGMMV player — draw on the CPU instead.
+- **64-bit only.** There is no 32-bit Venus driver, so 32-bit programs draw on
+  the CPU. Under Proton, 32-bit DXVK in a WoW64 prefix goes through the 64-bit
+  driver and is not affected.
+- **Some Vulkan extensions are unavailable or opt-in.** `VK_EXT_descriptor_buffer`
+  (used by vkd3d-proton) does not come through Venus on Mesa 26.2;
+  `VK_EXT_memory_budget` (used by DXVK and vkd3d-proton) is off by default in
+  Mesa's Venus driver and can be enabled per game with `--env VN_DEBUG=mem_budget`
+  (`vtest` is preserved automatically). A game that needs an unsupported
+  extension may run slower or not start; turn the setting off for it.
+- **Direct CPU-to-VRAM BAR mappings are unavailable over vtest.** Without PCI
+  BAR / resizable BAR mappings over the socket transport, host-visible GPU
+  allocations stage through `dma-buf` exports, which can slow heavy uploads in
+  vkd3d-proton.
+
+It is refused with **host X11**, whose X server would hand the game a render
+node anyway, with the **systemd separate uid backend**, whose uid cannot reach
+the render server, and with `SANDBOX_GPU_CARD=1`. Under gamescope and
+satellite, their Xwayland runs without glamor for the same reason: X11
+programs inside then draw on the CPU, while Vulkan still reaches the GPU.
+
+In **Native Wayland + private X11 (split)**, the launcher's X11 windows use
+that same Xwayland, and without DRI3 a Vulkan program there cannot hand it
+GPU buffers: a browser-based launcher then comes up white and repaints only
+what it damages. Mesa's software presentation (`MESA_VK_WSI_DEBUG=sw`) works
+there, with a copy of each frame through the CPU, which is fine for a
+launcher. The sandbox doesn't set it, since that would take the Wayland
+game off GPU buffers as well. The runner's X11 driver has to choose it for
+its own processes, as the [split-display
+runner](https://github.com/nosini/dwproton-nikke-split) does from revision 10. With
+another runner, `--env MESA_VK_WSI_DEBUG=sw` brings the launcher back, at the
+cost of that copy for the game too.
+
+Known problems, as tested in November 2026 with Mesa 26.2 on an RX 9070 XT:
+
+- **Heavy games run badly.** The overhead is around 0.1 ms per frame in a
+  simple test, but every GPU wait is a round trip to the render server over
+  its socket. NIKKE (DXVK) played fine. Assassin's Creed Black Flag Resynced
+  (vkd3d-proton, 4K) tore and lagged, with its menus below 30 fps. Venus
+  inside a virtual machine has a faster transport for this, which the
+  sandbox can't use.
+- **vkd3d-proton games can freeze in native Wayland.** Without the shared
+  fences that a socket can't carry, Venus presents each frame from a thread
+  of its own. With vkd3d-proton, Black Flag Resynced stopped on its loading
+  screen that way, with nothing busy anywhere. The same game worked in
+  gamescope. In native Wayland, `VN_PERF=no_async_present` in the game's
+  `env` makes Venus present on the game's own thread instead, which fixed
+  the freeze. The sandbox doesn't set it, since it adds a wait to every
+  frame for games that don't need it.
+
+So this mode is for games that are light on the GPU, or ones you'd rather
+keep from the kernel driver at some cost in speed. Turn it off for a game
+that runs badly.
+
+The render server runs in the game's own memory, CPU and task limits, inside a
+minimal read-only rootfs of its own, under a dedicated 64-bit seccomp
+allowlist and Landlock rules with Unix-socket connection restriction and
+signal/abstract-socket scoping: no home folder, no `/tmp`, no desktop sockets,
+no network. It still runs under the host user's UID, so a flaw in it that a
+game could exploit would run as that account rather than inside the game's
+sandbox alone. It ends with the game, and the game with it. Its log is
+`~/game-sandboxes/NAME/venus-server.log`, and its shader cache, kept so
+pipelines are not compiled again on every launch, is
+`~/game-sandboxes/NAME/venus-cache`.
+
+### MicroVM
+
+With **MicroVM with virtual GPU** in the preferences (`isolation=microvm`, CLI
+`--microvm`), the game runs inside a KVM microVM driven by `libkrun` rather
+than directly on the host kernel. The guest boots the host's own kernel image
+(`/usr/lib/modules/$(uname -r)/vmlinuz`) with a minimal cached initramfs built
+automatically on demand under `~/.cache/sandbox-game/`.
+
+Key properties:
+
+- **Independent host confinement domains.** The VMM (`sandbox-vm`) and external
+  `virgl_render_server` run in separate host `bwrap` + `sandbox-landlock`
+  domains (`--unix-connect-only`). The VMM never sees GPU render nodes,
+  PipeWire, or desktop sockets; the render server never sees `/dev/kvm`, game
+  files, Wine prefixes, or network interfaces.
+- **Venus-only `virtio-gpu` with startup verification.** VirGL and DRM native
+  contexts are disabled, and a positive startup handshake confirms the external
+  render server actually serviced a guest Venus submission before releasing the
+  workload. OpenGL inside the guest routes through Zink over Venus.
+- **Capture compatibility.** Game files are merged on the host with
+  `fuse-overlayfs` and exposed via `virtiofs`. Switching a capture between
+  `--microvm` and `bwrap` converts FUSE whiteout/opaque markers automatically
+  under the capture lock.
+- **Display, audio, attach, and networking.** Display forwarding uses ChromiumOS
+  `sommelier` (with guest Xwayland + glamor) over a single host Wayland socket
+  (gamescope or direct Wayland security context). Sound bridges only the
+  playback-only `sandbox-pulse` server over vsock with shared memory disabled;
+  without `sandbox-pulse`, the guest runs silent with a warning. `sandbox-attach`
+  (`--list`, `--shell`, `--exec`, `--put`, and Wine tools), `sandbox-game --list`,
+  and `sandbox-game --stop` work over a dedicated vsock channel and host-side
+  launch records. With `--net`, `libkrun`'s implicit TSI networking remains
+  disabled and traffic goes through `passt` inside a host-side policy network
+  namespace enforcing the same `pasta` + `ip rule` host-address and LAN blocks
+  as `bwrap --net`.
+- **Prerequisites.** Needs readable/writable `/dev/kvm`, readable host
+  `vmlinuz`, Landlock ABI 6 with Unix-socket filtering, `libkrun1` /
+  `libkrun-devel`, `libvirglrenderer1`, `libvulkan_virtio`, `fuse-overlayfs`,
+  `passt` (for `--net`), built `microvm/` helpers (`make -C microvm all &&
+  ./install.sh`), and `sommelier` (`./microvm/build-sommelier.sh` or
+  `/usr/bin/sommelier`). `sandbox-game --check` reports readiness on its
+  `microvm` line.
+- **Current limitations and performance.** Refused with `--virtual-gpu`,
+  `--host-x11`, `--wayland-x11`, `--hosts-writable`, `SANDBOX_GPU_CARD=1`, and
+  `SANDBOX_SEPARATE_UID=1|systemd` (including captures carrying a sticky `uid`
+  or `managed-uid` backend). Heavy DX12 (`vkd3d-proton`) workloads still hit
+  Venus command-stream serialization overhead in `virgl_render_server` (roughly
+  half of direct-GPU frame rate in heavy DX12 titles), so this mode is best
+  suited for lighter-weight titles or launches where KVM and kernel-driver
+  isolation matter more than peak frame rate.
 
 ## Attaching to a running game
 
@@ -2371,6 +2512,10 @@ x11_backend=gamescope|satellite
 x11_exe=Launcher.exe
 mangohud=0|1
 hdr=0|1
+isolation=bwrap|vtest|microvm
+vm_memory=
+vm_cpus=
+virtual_gpu=0|1   # legacy alias for isolation=bwrap|vtest
 net=0|1
 mod_loaders=0|1
 steam=0|1
@@ -2435,7 +2580,12 @@ fragments may contain spaces.
 `env` explicitly adds variables to the clean sandbox environment, including
 when launching from the file manager.
 
-`hdr` does nothing with `host_x11=1`.
+`hdr` does nothing with `host_x11=1`. `isolation=vtest` (or legacy
+`virtual_gpu=1`) and `isolation=microvm` do not start with `host_x11=1`;
+`isolation=microvm` also refuses `wayland_x11=1` and `separate_uid=1|systemd`.
+`vm_memory` (e.g. `16G`, `8192M`) and `vm_cpus` (`1..255`) apply only when
+`isolation=microvm`; empty values use the defaults (half of host RAM, logical
+CPUs minus 2). See [Virtualized GPU](#virtualized-gpu) and [MicroVM](#microvm).
 `dotnet` applies only to a native program recognised as needing a .NET runtime.
 `with_proton` applies only when the game runs natively; empty means none.
 It mounts the runner at `/proton` and sets `WINEDLLPATH` so Wine can find the

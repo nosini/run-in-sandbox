@@ -28,12 +28,19 @@ SECURITY_CHOICES = {
 }
 
 
+ISOLATION_CHOICES = [
+    ("bwrap", "Bubblewrap — direct GPU"),
+    ("vtest", "Bubblewrap with virtual GPU — Vulkan render server, no GPU device"),
+    ("microvm", "MicroVM with virtual GPU — KVM guest, Vulkan render server"),
+]
+
 # Dropdowns that can leave their setting to the defaults (for a game) or to
 # the built-in value (for the defaults): the file keys each one writes.
 INHERITED = {
     "launch_with": ("launch_with",),
     "display": ("wayland", "wayland_x11", "gamescope", "host_x11"),
     "x11_backend": ("x11_backend",),
+    "isolation": ("isolation", "virtual_gpu"),
     "proton": ("proton",),
     "nwjs": ("nwjs",),
     "casefold": ("casefold",),
@@ -53,6 +60,8 @@ PLAIN = {
     "net": None,
     "mangohud": "mangohud_controls",
     "hdr": "hdr_controls",
+    "vm_memory": "microvm_controls",
+    "vm_cpus": "microvm_controls",
     "mod_loaders": "proton_controls",
     "steam": "proton_controls",
     "hide_tray": "proton_controls",
@@ -70,8 +79,17 @@ PLAIN = {
 }
 
 # The plain settings that hold text; the others' file value is 0 or 1.
-PLAIN_TEXT = ("lan_allow", "hosts", "x11_exe", "ro_folders", "discord_app_id")
+PLAIN_TEXT = ("lan_allow", "hosts", "x11_exe", "ro_folders", "discord_app_id", "vm_memory", "vm_cpus")
 PLAIN_BOOLEAN = tuple(key for key in PLAIN if key not in PLAIN_TEXT)
+
+
+def isolation_of(values):
+    iso = values.get("isolation", "")
+    if iso in ("bwrap", "vtest", "microvm"):
+        return iso
+    if values.get("virtual_gpu") == "1":
+        return "vtest"
+    return "bwrap"
 
 
 def display_of(values):
@@ -89,6 +107,8 @@ def file_choice(key, values):
     value = values.get(key, "")
     if key == "display":
         return display_of(values)
+    if key == "isolation":
+        return isolation_of(values)
     if key == "resolution":
         return gamescope_parts(values.get("gamescope_args", ""))[0]
     if key == "launch_with":
@@ -255,6 +275,34 @@ def discord_app_id_error(text):
     return None
 
 
+def vm_memory_error(text):
+    """Why a microVM memory size is not valid, or None."""
+    text = text.strip()
+    if not text:
+        return None
+    m = re.fullmatch(r"([1-9][0-9]*)([MGmg])?", text)
+    if not m:
+        return f"Not a memory size (use e.g. 8G or 4096M): {text}"
+    amount = int(m.group(1))
+    unit = (m.group(2) or "M").upper()
+    mib = amount * 1024 if unit == "G" else amount
+    if mib < 512:
+        return f"MicroVM memory must be at least 512M: {text}"
+    if mib > 1048576:
+        return f"MicroVM memory must be at most 1024G: {text}"
+    return None
+
+
+def vm_cpus_error(text):
+    """Why a microVM vCPU count is not valid, or None."""
+    text = text.strip()
+    if not text:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]*", text) or not (1 <= int(text) <= 255):
+        return f"MicroVM vCPUs must be a whole number between 1 and 255: {text}"
+    return None
+
+
 def hosts_lines(value):
     """The saved form, ADDR NAME..., ADDR NAME..., as one entry per line."""
     return "\n".join(entry.strip() for entry in value.split(",") if entry.strip())
@@ -306,7 +354,7 @@ def plain_value(key, value):
         return ", ".join(word for word in re.split(r"[\s,]+", value) if word)
     if key == "hosts":
         return hosts_value(value)
-    if key in ("x11_exe", "discord_app_id"):
+    if key in ("x11_exe", "discord_app_id", "vm_memory", "vm_cpus"):
         return value.strip()
     if key == "ro_folders":
         return folders_value(value)
@@ -345,7 +393,7 @@ class Preferences:
         self.request = request
         self.defaults_only = bool(request.get("defaults"))
         self.values = dict(request.get("values", {}))
-        for key in ("x11_backend", "proton", "nwjs", "casefold", "webgl", "save_slots", "text_hook",
+        for key in ("x11_backend", "isolation", "proton", "nwjs", "casefold", "webgl", "save_slots", "text_hook",
                     "kawariki", "with_proton", "discord"):
             self.values[key] = file_choice(key, self.values)
         self.values.update(plain_settings(self.values))
@@ -466,6 +514,10 @@ class Preferences:
     @property
     def discord_app_id_controls(self):
         return self.values.get("discord", "off") != "off"
+
+    @property
+    def microvm_controls(self):
+        return self.values.get("isolation", "bwrap") == "microvm"
 
     @property
     def security_controls(self):
@@ -685,6 +737,28 @@ class Preferences:
             return discord_app_id_error(self.values["discord_app_id"])
         if folders_error(self.values["ro_folders"]):
             return folders_error(self.values["ro_folders"])
+        iso = self.values.get("isolation", "bwrap")
+        if iso in ("vtest", "microvm"):
+            # sandbox-game refuses these; saying so here beats a game that
+            # will not start.
+            if self.display == "host-x11":
+                return ("The virtualized GPU cannot be used with host X11: the desktop's X server "
+                        "would hand the game the GPU anyway. Choose another display.")
+            uid = self.values.get("separate_uid") or self.security_default("separate_uid")[0]
+            if iso == "vtest" and uid == "systemd":
+                return ("The virtualized GPU does not work with the systemd separate uid backend: "
+                        "its uid cannot reach the render server.")
+            if iso == "microvm":
+                if self.display == "wayland-x11":
+                    return ("The microVM backend does not support split Wayland + private X11 display. "
+                            "Choose gamescope or Native Wayland.")
+                if uid in ("1", "systemd"):
+                    return ("The microVM backend does not yet support separate host uids. "
+                            "Choose None for the separate uid backend.")
+                if vm_memory_error(self.values.get("vm_memory", "")):
+                    return vm_memory_error(self.values.get("vm_memory", ""))
+                if vm_cpus_error(self.values.get("vm_cpus", "")):
+                    return vm_cpus_error(self.values.get("vm_cpus", ""))
         if "private-display" in self.values["require"].split(",") and self.display in (
                 "host-x11", "wayland", "wayland-x11"):
             return "A private display is required, which the chosen display does not give."
@@ -766,6 +840,7 @@ class Preferences:
             result["kawariki"] = self.values.get("kawariki", "1")
         if self.with_proton_controls:
             result["with_proton"] = self.values["with_proton"]
+        result["isolation"] = self.current("isolation") or "bwrap"
         result["discord"] = self.current("discord") or "off"
         # Controls shown only under another one are returned only when they
         # show; hidden, the saved values stay as they were.
@@ -1047,6 +1122,11 @@ class Dialog:
         self.switch("hdr", "HDR, for games that offer it (turn it on in the desktop's display settings too)",
                     self.state.values["hdr"] == "1",
                     lambda widget, *_: self.set_value("hdr", "1" if widget.get_active() else "0"))
+        self.choice("isolation", "Isolation", ISOLATION_CHOICES)
+        self.entry("vm_memory", "MicroVM memory (optional)", self.state.values.get("vm_memory", ""),
+                   "Default: half of host RAM (e.g. 16G or 8192M)")
+        self.entry("vm_cpus", "MicroVM vCPUs (optional)", self.state.values.get("vm_cpus", ""),
+                   "Default: logical CPUs minus 2 (e.g. 8)")
         protons = list(dict.fromkeys(["auto", *request.get("protons", [])]))
         pinned = self.state.values["proton"]
         if pinned not in protons:
@@ -1249,7 +1329,7 @@ class Dialog:
                 widget.get_buffer().set_text(hosts_lines(self.state.values[key]))
             elif key == "ro_folders":
                 widget.get_buffer().set_text(self.state.values[key])
-            elif key in ("lan_allow", "x11_exe", "discord_app_id"):
+            elif key in ("lan_allow", "x11_exe", "discord_app_id", "vm_memory", "vm_cpus"):
                 widget.set_text(self.state.values[key])
             else:
                 widget.set_active(self.state.values[key] == "1")
@@ -1265,6 +1345,8 @@ class Dialog:
         self.rows["x11_exe"].set_visible(self.state.split_controls)
         self.split_note.set_visible(self.state.split_controls)
         self.rows["hdr"].set_visible(self.state.hdr_controls)
+        self.rows["vm_memory"].set_visible(self.state.microvm_controls)
+        self.rows["vm_cpus"].set_visible(self.state.microvm_controls)
         self.rows["proton"].set_visible(self.state.proton_controls)
         self.rows["mod_loaders"].set_visible(self.state.proton_controls)
         self.rows["steam"].set_visible(self.state.proton_controls)

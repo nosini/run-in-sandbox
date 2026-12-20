@@ -1,6 +1,7 @@
 #!/usr/bin/env -S python3 -I
 """sandbox-landlock [--rw PATH | --ro PATH | --ls PATH | --unix-connect PATH]...
-                 [--unix-connect-where-writable] [--no-abstract-scope] [--require LIST]
+                 [--unix-connect-where-writable | --unix-connect-only]
+                 [--no-abstract-scope] [--require LIST]
                  [--attach DIR | --gamescope-on-demand | --x11-server[=SECONDS]] -- CMD...
    sandbox-landlock --abi     print the kernel's Landlock ABI version, 0 for none
    sandbox-landlock --has-unix-connect   exit 0 if the kernel can restrict
@@ -24,7 +25,7 @@ reopen as far as the descriptors already go (see main).
 --rw   read, write, create, remove, execute, ioctl on devices
 --ro   read and execute
 --ls   list directories only
---unix-connect-where-writable, --no-abstract-scope, --unix-connect   see below
+--unix-connect-where-writable, --unix-connect-only, --no-abstract-scope, --unix-connect   see below
 --require   fs, scope, unix, comma separated: exit before running CMD, rather
             than warn and go on, when this kernel cannot restrict files,
             scope signals and abstract sockets (ABI 6), or restrict connecting
@@ -39,8 +40,12 @@ domain -- no ptrace, no /proc/PID/fd, no pidfd_getfd -- so the game cannot
 use gamescope's connections to the desktop. With
 --unix-connect-where-writable it may also connect to a Unix socket by path
 only under a --rw rule: the desktop's Wayland socket, mounted read-only for
-gamescope, is then out of its reach. (A kernel without that right gets a
-warning.) --unix-connect PATH grants connecting to the sockets at or under
+gamescope, is then out of its reach. --unix-connect-only is stricter: it
+enables the same Unix-socket restriction without granting connect rights to
+--rw paths, so only sockets explicitly named with --unix-connect PATH are
+reachable (preventing writable shares from implicitly permitting socket
+connections). (A kernel without that right gets a warning unless --require
+unix was given.) --unix-connect PATH grants connecting to the sockets at or under
 PATH and nothing else there: how split display (sandbox-game --wayland-x11)
 hands the game that one socket back. That layer does not scope abstract sockets, --no-abstract-scope:
 gamescope's Xwayland listens on one, and X11 clients do not fall back to its
@@ -299,7 +304,7 @@ def run_attached(argv, env, stdio, terminal):
         finally:
             for fd in temporary:
                 os.close(fd)
-        os.closerange(3, 1 << 20)
+        os.closerange(3, 0x7fffffff)
         os.chdir("/")
         reset_signals()
         os.execvpe(argv[0], argv, env)
@@ -1041,7 +1046,8 @@ def main():
         os.close(fd)
     if args == ["--has-unix-connect"]:  # for sandbox-game --check
         sys.exit(0 if has_unix else 1)
-    rules, unix, abstract, attach_dir, on_demand, x11_server = [], False, True, None, False, None
+    rules, unix_mode, abstract, attach_dir, on_demand, x11_server = [], None, True, None, False, None
+    close_fds = False
     required = set()
     while args and args[0] != "--":
         if args[0] == "--require" and len(args) > 1:
@@ -1049,6 +1055,10 @@ def main():
             if not required <= {"fs", "scope", "unix"}:
                 sys.exit(__doc__.split("\n\n")[0])
             args = args[2:]
+            continue
+        if args[0] == "--close-fds":
+            close_fds = True
+            args = args[1:]
             continue
         if args[0] == "--x11-server" or args[0].startswith("--x11-server="):
             seconds = args[0].partition("=")[2] or str(X11_START_TIMEOUT)
@@ -1065,9 +1075,17 @@ def main():
             attach_dir = args[1]
             args = args[2:]
             continue
-        if args[0] in ("--unix-connect-where-writable", "--no-abstract-scope"):
-            unix = unix or args[0] == "--unix-connect-where-writable"
-            abstract = abstract and args[0] != "--no-abstract-scope"
+        if args[0] in ("--unix-connect-where-writable", "--unix-connect-only", "--no-abstract-scope"):
+            if args[0] == "--unix-connect-where-writable":
+                if unix_mode == "explicit":
+                    sys.exit(__doc__.split("\n\n")[0])
+                unix_mode = "writable"
+            elif args[0] == "--unix-connect-only":
+                if unix_mode == "writable":
+                    sys.exit(__doc__.split("\n\n")[0])
+                unix_mode = "explicit"
+            else:
+                abstract = False
             args = args[1:]
             continue
         if len(args) < 2 or args[0] not in ("--rw", "--ro", "--ls", "--unix-connect"):
@@ -1077,6 +1095,12 @@ def main():
     cmd = args[1:]
     if not cmd or sum((on_demand, x11_server is not None, attach_dir is not None)) > 1:
         sys.exit(__doc__.split("\n\n")[0])
+    if attach_dir is not None or close_fds:
+        # Close any descriptors inherited from an outer display domain (e.g.
+        # gamescope or GPU driver libraries omitting O_CLOEXEC) before opening
+        # attach sockets or starting the game: Landlock cannot restrict ioctls
+        # on already-open file descriptors.
+        os.closerange(3, 0x7fffffff)
     if attach_dir is not None:
         # Until each starter's serve() passes them on: a Ctrl-C or a SIGTERM
         # before that would otherwise end a starter -- as a KeyboardInterrupt,
@@ -1115,13 +1139,14 @@ def main():
     windows = listen(attach_dir, WINDOWS_SOCKET) if attach_dir else None
 
     handled = ABI_FS[min(abi, 5)]
-    if unix and has_unix:
-        handled |= RESOLVE_UNIX         # granted by --rw, as everything handled is
-    elif unix:
+    if unix_mode is not None and has_unix:
+        handled |= RESOLVE_UNIX
+    elif unix_mode is not None:
         print("sandbox-landlock: warning: this kernel's Landlock cannot restrict connecting to"
               " sockets; under gamescope the game can reach the desktop's compositor",
               file=sys.stderr)
-    access = {"--rw": handled, "--ro": RO & handled, "--ls": READ_DIR,
+    rw_access = (handled & ~RESOLVE_UNIX) if unix_mode == "explicit" else handled
+    access = {"--rw": rw_access, "--ro": RO & handled, "--ls": READ_DIR,
               "--unix-connect": RESOLVE_UNIX & handled}
     attr = RulesetAttr(handled_access_fs=handled)
     size = 8

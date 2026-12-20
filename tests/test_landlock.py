@@ -1038,6 +1038,140 @@ class EarlySignalTests(unittest.TestCase):
             self.assertEqual(starter.returncode, -signal.SIGINT, err)
             self.assertNotIn(b"starter for Windows programs", err)
 
+    def test_attach_closes_inherited_fds_from_outer_domain(self):
+        # Inheritable fds >= 3 from an outer display server (such as a DRM or
+        # Wayland fd left without O_CLOEXEC) must be closed by sandbox-landlock
+        # --attach before starting the game or attach starters.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            leaked_file = base / "secret-node"
+            leaked_file.write_text("render-node")
+            raw = os.open(leaked_file, os.O_RDONLY)
+            fd = 42
+            os.dup2(raw, fd, inheritable=True)
+            os.close(raw)
+            try:
+                probe = (
+                    "import json, os, sys\n"
+                    "fds = {}\n"
+                    "for f in os.listdir('/proc/self/fd'):\n"
+                    "    try: fds[int(f)] = os.readlink(f'/proc/self/fd/{f}')\n"
+                    "    except OSError: pass\n"
+                    "open(sys.argv[1], 'w').write(json.dumps(fds))\n"
+                )
+                out = base / "fds.json"
+                res = subprocess.run(
+                    [str(ROOT / "sandbox-landlock"), "--rw", "/", "--attach", str(base), "--",
+                     sys.executable, "-I", "-c", probe, str(out)],
+                    pass_fds=(fd,), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr.decode())
+                seen = json.loads(out.read_text())
+                self.assertNotIn(str(fd), seen, f"inherited fd {fd} leaked into game: {seen}")
+                self.assertNotIn(str(leaked_file), seen.values())
+            finally:
+                os.close(fd)
+
+
+def has_unix_connect():
+    res = subprocess.run(
+        [str(ROOT / "sandbox-landlock"), "--has-unix-connect"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return res.returncode == 0
+
+
+class UnixConnectOnlyTests(unittest.TestCase):
+    def test_rejects_conflicting_unix_connect_modes(self):
+        res = subprocess.run(
+            [str(ROOT / "sandbox-landlock"),
+             "--unix-connect-where-writable", "--unix-connect-only",
+             "--rw", "/", "--", "/bin/true"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(res.returncode, 0)
+
+    @unittest.skipUnless(has_unix_connect(), "needs Landlock RESOLVE_UNIX support")
+    def test_unix_connect_only_blocks_sockets_inside_writable_shares(self):
+        # Place an unpermitted disposable Unix socket INSIDE a --rw share to
+        # verify --unix-connect-only does not grant implicit connect rights to
+        # writable paths, while file writes there and explicitly allowed
+        # --unix-connect sockets continue to work.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rw_share = base / "rw-share"
+            sock_dir = base / "priv-sock"
+            rw_share.mkdir()
+            sock_dir.mkdir()
+            denied_sock_path = rw_share / "blocked.sock"
+            allowed_sock_path = sock_dir / "allowed.sock"
+            s_denied = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s_allowed = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(s_denied.close)
+            self.addCleanup(s_allowed.close)
+            s_denied.bind(str(denied_sock_path))
+            s_denied.listen(4)
+            s_allowed.bind(str(allowed_sock_path))
+            s_allowed.listen(4)
+
+            probe = (
+                "import errno, json, socket, sys\n"
+                "rw_file, denied_p, allowed_p = sys.argv[1:4]\n"
+                "res = {}\n"
+                "with open(rw_file, 'w') as f:\n"
+                "    f.write('ok')\n"
+                "res['wrote'] = True\n"
+                "for key, path in (('denied', denied_p), ('allowed', allowed_p)):\n"
+                "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "    try:\n"
+                "        s.connect(path)\n"
+                "        res[key] = 0\n"
+                "    except OSError as e:\n"
+                "        res[key] = e.errno\n"
+                "    finally:\n"
+                "        s.close()\n"
+                "print(json.dumps(res))\n"
+            )
+            rw_file = rw_share / "marker.txt"
+            res = subprocess.run(
+                [str(ROOT / "sandbox-landlock"),
+                 "--require", "fs,scope,unix",
+                 "--unix-connect-only",
+                 "--ro", "/usr", "--ro", "/lib", "--ro", "/lib64", "--ro", "/etc",
+                 "--ro", "/bin", "--ro", "/sbin",
+                 "--rw", str(rw_share),
+                 "--unix-connect", str(allowed_sock_path),
+                 "--", sys.executable, "-I", "-c", probe,
+                 str(rw_file), str(denied_sock_path), str(allowed_sock_path)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=15)
+            self.assertEqual(res.returncode, 0, res.stderr.decode())
+            seen = json.loads(res.stdout.decode())
+            self.assertTrue(seen["wrote"])
+            self.assertEqual(rw_file.read_text(), "ok")
+            self.assertEqual(seen["denied"], errno.EACCES,
+                             f"expected EACCES on socket inside --rw share, got {seen}")
+            self.assertEqual(seen["allowed"], 0,
+                             f"expected explicit --unix-connect socket to succeed, got {seen}")
+
+            # Contrast: --unix-connect-where-writable permits sockets in --rw,
+            # proving the test distinguishes the two modes.
+            res_w = subprocess.run(
+                [str(ROOT / "sandbox-landlock"),
+                 "--require", "fs,scope,unix",
+                 "--unix-connect-where-writable",
+                 "--ro", "/usr", "--ro", "/lib", "--ro", "/lib64", "--ro", "/etc",
+                 "--ro", "/bin", "--ro", "/sbin",
+                 "--rw", str(rw_share),
+                 "--", sys.executable, "-I", "-c", probe,
+                 str(rw_file), str(denied_sock_path), str(allowed_sock_path)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=15)
+            self.assertEqual(res_w.returncode, 0, res_w.stderr.decode())
+            seen_w = json.loads(res_w.stdout.decode())
+            self.assertEqual(seen_w["denied"], 0,
+                             f"expected --unix-connect-where-writable to allow --rw socket, got {seen_w}")
+            self.assertEqual(seen_w["allowed"], errno.EACCES,
+                             f"expected unpermitted external socket to fail with EACCES, got {seen_w}")
+
 
 if __name__ == "__main__":
     unittest.main()

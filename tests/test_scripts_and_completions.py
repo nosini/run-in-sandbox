@@ -232,6 +232,29 @@ class NautilusScriptTests(ScriptTestCase):
         self.assertEqual(lines[0], f"--print-name {game}")
         self.assertEqual(lines[1], "--stop derived")
 
+    def test_preferences_forwards_virtual_gpu_in_dialog_request(self):
+        home, game = self.game_home()
+        backend, _ = self.backend()
+        req_file = Path(home) / "dialog-request.json"
+        dialog = Path(home) / "capture-dialog"
+        dialog.write_text(
+            "#!/usr/bin/python3\n"
+            f"import sys; open({str(req_file)!r}, 'w').write(sys.stdin.read())\n"
+            "sys.exit(1)\n")
+        dialog.chmod(0o755)
+        prefs_dir = Path(home) / ".config/sandbox-game/games"
+        prefs_dir.mkdir(parents=True)
+        (prefs_dir / "derived").write_text("virtual_gpu=1\n")
+        res = subprocess.run(
+            [str(ROOT / "Sandbox game preferences")],
+            env=self.script_env(home, SANDBOX_BACKEND=backend,
+                                SANDBOX_DIALOG=str(dialog),
+                                NAUTILUS_SCRIPT_SELECTED_FILE_PATHS=str(game) + "\n"),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(req_file.read_text(encoding="utf-8"))
+        self.assertEqual(payload["values"].get("virtual_gpu"), "1")
+
     def test_die_prints_filenames_without_escape_processing(self):
         name = r"a\nb\tc\\d%s"
         for script in ("Sandbox game", "Sandbox game preferences",
@@ -1249,7 +1272,7 @@ class CompletionTests(ScriptTestCase):
                           "--nwjs-version", "--pgmmv", "--renpy", "--godot", "--kiri", "--dotnet", "--with-proton",
                           "--net", "--allow-lan", "--lan", "--mac-vendor", "--hosts",
                           "--add-host", "--hosts-writable", "--ro", "--ro-folder", "--require",
-                          "--name", "--env", "--mangohud", "--hdr", "--discord", "--discord-app-id", "--list", "--stop",
+                          "--name", "--env", "--mangohud", "--hdr", "--virtual-gpu", "--microvm", "--vm-memory", "--vm-cpus", "--discord", "--discord-app-id", "--list", "--stop",
                           "--stop-all", "--reset-install", "--remove-prefix", "--delete", "--print-name",
                           "--list-proton", "--list-nwjs", "--check", "--help"])
 
