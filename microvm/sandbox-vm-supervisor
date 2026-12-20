@@ -1,0 +1,731 @@
+#!/usr/bin/env -S python3 -I
+"""sandbox-vm-supervisor — Confined KVM microVM launcher and readiness supervisor (PoC).
+
+Orchestrates independent host confinement domains for:
+  1. External virgl_render_server (bwrap minimal rootfs + sandbox-landlock
+     --require fs,scope,unix --unix-connect-only + sandbox-seccomp --venus,
+     no /dev/kvm, game files, prefixes, desktop sockets, or networking).
+  2. VMM sandbox-vm (bwrap --unshare-net + sandbox-landlock
+     --require fs,scope,unix --unix-connect-only + explicit --unix-connect for
+     control socket and optional single permitted Wayland socket, sanitized env,
+     non-writable private XDG_RUNTIME_DIR so PipeWire has no reachable endpoint,
+     TSI disabled, host-enforced RO virtiofs shares).
+  3. Host-merged fuse-overlayfs for /game when --game-dir and --capture-dir are
+     provided (writing $CAP/.overlay-fuse BEFORE mounting so interrupted runs
+     trigger conversion before returning to bwrap's kernel overlayfs).
+  4. Positive GPU/render-server startup handshake: proxies only the low-volume
+     control SEQPACKET socket between sandbox-vm and virgl_render_server to
+     confirm the external render server actually serviced guest control/context
+     traffic (not merely that the process stayed alive), and requires guest
+     GPU_READY (Venus VkQueueSubmit + fence completion) before sending PROCEED.
+"""
+import argparse
+import array
+import os
+from pathlib import Path
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+CTRL_VSOCK_PORT = 4401
+HANDSHAKE_TIMEOUT_S = 20.0
+
+
+def fail(msg, code=1):
+    print(f"sandbox-vm-supervisor: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+class ControlSeqpacketBridge:
+    """Transparent AF_UNIX SOCK_SEQPACKET pass-through with SCM_RIGHTS forwarding.
+
+    Sits ONLY on virgl_render_server's low-volume control socket (INIT and
+    CREATE_RENDERER handoff) -- never on per-context worker sockets or Venus
+    shared-memory rings -- so runtime rendering has zero extra hops while the
+    supervisor directly observes whether the external render server actually
+    serviced the guest's Venus context creation.
+    """
+
+    def __init__(self, vmm_sock, rs_sock):
+        self.vmm_sock = vmm_sock
+        self.rs_sock = rs_sock
+        self.vmm_to_rs = 0
+        self.rs_to_vmm = 0
+        self.fds_forwarded = 0
+        self.closed = False
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stats(self):
+        with self._lock:
+            return self.vmm_to_rs, self.rs_to_vmm, self.fds_forwarded, self.closed
+
+    def stop(self):
+        self._stop.set()
+        for s in (self.vmm_sock, self.rs_sock):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+        self._thread.join(timeout=2.0)
+
+    def _run(self):
+        sel = selectors.DefaultSelector()
+        try:
+            self.vmm_sock.setblocking(False)
+            self.rs_sock.setblocking(False)
+            sel.register(self.vmm_sock, selectors.EVENT_READ, "vmm")
+            sel.register(self.rs_sock, selectors.EVENT_READ, "rs")
+            while not self._stop.is_set():
+                events = sel.select(timeout=0.1)
+                for key, _ in events:
+                    src = key.fileobj
+                    dst = self.rs_sock if key.data == "vmm" else self.vmm_sock
+                    if not self._forward_one(src, dst, key.data):
+                        with self._lock:
+                            self.closed = True
+                        return
+        except OSError:
+            with self._lock:
+                self.closed = True
+        finally:
+            sel.close()
+
+    def _forward_one(self, src, dst, direction):
+        fds = []
+        try:
+            data, anc, flags, _ = src.recvmsg(65536, socket.CMSG_SPACE(64 * 4),
+                                              socket.MSG_CMSG_CLOEXEC)
+            for level, ctype, raw in anc:
+                if level == socket.SOL_SOCKET and ctype == socket.SCM_RIGHTS:
+                    arr = array.array("i")
+                    arr.frombytes(raw[:len(raw) - len(raw) % arr.itemsize])
+                    fds.extend(arr)
+            if (not data and not fds) or (flags & socket.MSG_CTRUNC):
+                return False
+            out_anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))] if fds else []
+            dst.setblocking(True)
+            try:
+                dst.sendmsg([data], out_anc)
+            finally:
+                dst.setblocking(False)
+            with self._lock:
+                if direction == "vmm":
+                    self.vmm_to_rs += 1
+                else:
+                    self.rs_to_vmm += 1
+                self.fds_forwarded += len(fds)
+            return True
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        finally:
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def write_synthetic_etc(etc_dir, uid, gid):
+    etc_dir.mkdir(parents=True, exist_ok=True)
+    (etc_dir / "passwd").write_text(
+        f"root:x:0:0:root:/root:/bin/sh\n"
+        f"sandbox:x:{uid}:{gid}:sandbox:/home/sandbox:/bin/sh\n"
+    )
+    (etc_dir / "group").write_text(
+        f"root:x:0:\n"
+        f"sandbox:x:{gid}:\n"
+    )
+    (etc_dir / "hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
+    (etc_dir / "hostname").write_text("sandbox\n")
+    (etc_dir / "nsswitch.conf").write_text("passwd: files\ngroup: files\nhosts: files\n")
+    # Provide ld.so.cache if available on host so dynamic binaries find /usr/lib64 fast.
+    host_ldcache = Path("/etc/ld.so.cache")
+    if host_ldcache.is_file():
+        shutil.copy2(host_ldcache, etc_dir / "ld.so.cache")
+    host_localtime = Path("/etc/localtime")
+    if host_localtime.is_file():
+        shutil.copy2(host_localtime, etc_dir / "localtime")
+
+
+def prepare_guest_root(stage_dir, uid, gid, manifest_lines):
+    for d in ("dev", "proc", "sys", "tmp", "run", "usr", "etc", "game",
+              "home", "home/sandbox", "helpers", "var"):
+        (stage_dir / d).mkdir(parents=True, exist_ok=True)
+    # Standard merged-usr symlinks for Tumbleweed dynamic binaries.
+    for link, target in (("bin", "usr/bin"), ("sbin", "usr/sbin"),
+                         ("lib", "usr/lib"), ("lib64", "usr/lib64")):
+        lp = stage_dir / link
+        if not lp.exists() and not lp.is_symlink():
+            lp.symlink_to(target)
+    write_synthetic_etc(stage_dir / "etc", uid, gid)
+    (stage_dir / "etc" / "sandbox-vm-manifest").write_bytes(
+        b"".join(line.encode("utf-8") + b"\x00" for line in manifest_lines)
+    )
+
+
+def compile_venus_seccomp(repo_root, out_path):
+    seccomp_tool = repo_root / "sandbox-seccomp"
+    if not seccomp_tool.is_file():
+        fail(f"missing {seccomp_tool}")
+    res = subprocess.run([str(seccomp_tool), "--venus"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if res.returncode != 0:
+        fail(f"sandbox-seccomp --venus failed: {res.stderr.decode(errors='replace').strip()}")
+    out_path.write_bytes(res.stdout)
+
+
+def start_confined_render_server(repo_root, rs_sock_fd, cache_dir, seccomp_bpf,
+                                 render_node, allow_lavapipe):
+    landlock = str(repo_root / "sandbox-landlock")
+    rs_bin = "/usr/libexec/virgl_render_server"
+    if not os.path.isfile(rs_bin):
+        fail(f"missing {rs_bin} (install libvirglrenderer1)")
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cache_dir, 0o700)
+
+    # Minimal rootfs matching virtual-gpu-venus render-server confinement:
+    # NO /dev/kvm, NO game files, NO Wine prefixes, NO desktop sockets, NO net.
+    bwrap_cmd = [
+        "bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--ro-bind", "/usr", "/usr",
+        "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib64", "/lib64",
+        "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/sbin", "/sbin",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--tmpfs", "/etc",
+        "--ro-bind", landlock, "/sandbox-landlock",
+        "--bind", str(cache_dir), "/cache",
+    ]
+    for etc_ro in ("/etc/ld.so.cache", "/etc/vulkan", "/etc/glvnd", "/etc/drirc"):
+        if os.path.exists(etc_ro):
+            bwrap_cmd += ["--ro-bind", etc_ro, etc_ro]
+    if os.path.isdir("/sys/dev/char"):
+        bwrap_cmd += ["--ro-bind", "/sys/dev/char", "/sys/dev/char"]
+    if os.path.isdir("/sys/devices"):
+        bwrap_cmd += ["--ro-bind", "/sys/devices", "/sys/devices"]
+
+    ll_cmd = [
+        "/sandbox-landlock",
+        "--require", "fs,scope,unix",
+        "--unix-connect-only",
+        "--ro", "/usr",
+        "--ro", "/etc",
+        "--ro", "/proc",
+        "--ro", "/sys",
+        "--rw", "/tmp",
+        "--rw", "/cache",
+        "--rw", "/dev/null",
+        "--rw", "/dev/zero",
+        "--rw", "/dev/urandom",
+        "--rw", "/dev/shm",
+    ]
+    if render_node and os.path.exists(render_node):
+        bwrap_cmd += ["--dev-bind", render_node, render_node]
+        ll_cmd += ["--rw", render_node]
+
+    sec_fd = os.open(str(seccomp_bpf), os.O_RDONLY)
+    # Keep rs_sock_fd inheritable so virgl_render_server receives it via --socket-fd.
+    os.set_inheritable(rs_sock_fd, True)
+    os.set_inheritable(sec_fd, True)
+
+    bwrap_cmd += ["--seccomp", str(sec_fd), "--"]
+    full_cmd = bwrap_cmd + ll_cmd + ["--", rs_bin, "--socket-fd", str(rs_sock_fd)]
+
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/tmp",
+        "XDG_CACHE_HOME": "/cache",
+        "MESA_SHADER_CACHE_MAX_SIZE": "4G",
+        "VK_LOADER_LAYERS_DISABLE": "~implicit~",
+        "VK_LOADER_LAYERS_ALLOW": "VK_LAYER_MESA_device_select",
+    }
+    if allow_lavapipe:
+        env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    else:
+        env["VK_LOADER_DRIVERS_DISABLE"] = "*lvp*,*virtio*"
+
+    try:
+        proc = subprocess.Popen(
+            full_cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            pass_fds=(rs_sock_fd, sec_fd),
+        )
+    finally:
+        os.close(sec_fd)
+    return proc
+
+
+def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_root,
+                       helpers_dir, shares_ro, shares_rw, ctrl_sock, wayland_sock,
+                       vmm_xdg_dir, vcpus, ram_mib, gpu_shm_mib, rs_vmm_fd, log_level):
+    landlock = str(repo_root / "sandbox-landlock")
+    if not os.path.exists("/dev/kvm"):
+        fail("/dev/kvm is not available")
+
+    # VMM confinement domain:
+    # - --unshare-net (always offline in VMM netns; TSI disabled in sandbox-vm)
+    # - --unix-connect-only so writable virtiofs shares do NOT grant socket connect
+    # - Private non-writable XDG_RUNTIME_DIR containing ONLY the single permitted
+    #   Wayland socket (if any), so libkrun's default PipeWire channel has no
+    #   reachable endpoint.
+    # - NO GPU render nodes (/dev/dri is never bound into VMM!).
+    bwrap_cmd = [
+        "bwrap",
+        "--unshare-net",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--ro-bind", "/usr", "/usr",
+        "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib64", "/lib64",
+        "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/sbin", "/sbin",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--dev-bind", "/dev/kvm", "/dev/kvm",
+        "--tmpfs", "/tmp",
+        "--tmpfs", "/etc",
+        "--ro-bind", landlock, "/sandbox-landlock",
+        "--ro-bind", str(kernel_path), str(kernel_path),
+        "--ro-bind", str(initramfs_path), str(initramfs_path),
+        "--ro-bind", str(vmm_bin), str(vmm_bin),
+        "--ro-bind", str(stage_root), str(stage_root),
+        "--ro-bind", str(helpers_dir), str(helpers_dir),
+        "--ro-bind", str(vmm_xdg_dir), str(vmm_xdg_dir),
+        "--ro-bind", str(ctrl_sock), str(ctrl_sock),
+    ]
+    if os.path.isfile("/etc/ld.so.cache"):
+        bwrap_cmd += ["--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"]
+
+    ll_cmd = [
+        "/sandbox-landlock",
+        "--require", "fs,scope,unix",
+        "--unix-connect-only",
+        "--ro", "/usr",
+        "--ro", "/etc",
+        "--ro", "/proc",
+        "--rw", "/tmp",
+        "--rw", "/dev/null",
+        "--rw", "/dev/zero",
+        "--rw", "/dev/urandom",
+        "--rw", "/dev/kvm",
+        "--ro", str(kernel_path),
+        "--ro", str(initramfs_path),
+        "--ro", str(vmm_bin),
+        "--ro", str(stage_root),
+        "--ro", str(helpers_dir),
+        "--ro", str(vmm_xdg_dir),
+        "--unix-connect", str(ctrl_sock),
+    ]
+
+    vmm_args = [
+        str(vmm_bin),
+        "--kernel", str(kernel_path),
+        "--initramfs", str(initramfs_path),
+        "--vcpus", str(vcpus),
+        "--ram-mib", str(ram_mib),
+        "--root", str(stage_root),
+        "--share-ro", "usr:/usr",
+        "--share-ro", f"helpers:{helpers_dir}",
+        "--vsock-port", f"{CTRL_VSOCK_PORT}:{ctrl_sock}",
+        "--log-level", str(log_level),
+    ]
+
+    for tag, host_path in shares_ro:
+        bwrap_cmd += ["--ro-bind", host_path, host_path]
+        ll_cmd += ["--ro", host_path]
+        vmm_args += ["--share-ro", f"{tag}:{host_path}"]
+
+    for tag, host_path in shares_rw:
+        bwrap_cmd += ["--bind", host_path, host_path]
+        ll_cmd += ["--rw", host_path]
+        vmm_args += ["--share-rw", f"{tag}:{host_path}"]
+
+    vmm_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/tmp",
+        "XDG_RUNTIME_DIR": str(vmm_xdg_dir),
+    }
+    if wayland_sock:
+        sock_name = os.path.basename(wayland_sock)
+        vmm_sock_path = str(vmm_xdg_dir / sock_name)
+        bwrap_cmd += ["--ro-bind", wayland_sock, vmm_sock_path]
+        ll_cmd += ["--unix-connect", vmm_sock_path]
+        vmm_env["WAYLAND_DISPLAY"] = sock_name
+
+    pass_fds = []
+    if gpu_shm_mib > 0:
+        os.set_inheritable(rs_vmm_fd, True)
+        pass_fds.append(rs_vmm_fd)
+        vmm_args += ["--gpu-shm-mib", str(gpu_shm_mib), "--render-server-fd", str(rs_vmm_fd)]
+
+    full_cmd = bwrap_cmd + ["--"] + ll_cmd + ["--"] + vmm_args
+    return subprocess.Popen(full_cmd, env=vmm_env, pass_fds=tuple(pass_fds))
+
+
+def terminate_proc(proc, grace=2.5):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def reset_overlay_work(work_dir):
+    """Clear kernel overlayfs's ephemeral workdir (which leaves mode-0000
+    subdirectories like work/work that fuse-overlayfs cannot open)."""
+    if work_dir.is_dir() and not work_dir.is_symlink():
+        for root, dirs, _files in os.walk(work_dir, topdown=True, followlinks=False):
+            for d in dirs:
+                p = os.path.join(root, d)
+                try:
+                    st = os.lstat(p)
+                    if not os.path.islink(p) and (st.st_mode & 0o700) != 0o700:
+                        os.chmod(p, (st.st_mode & 0o777) | 0o700)
+                except OSError:
+                    pass
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Confined KVM microVM PoC supervisor.")
+    p.add_argument("--vcpus", type=int, default=2)
+    p.add_argument("--ram-mib", type=int, default=1024)
+    p.add_argument("--gpu-shm-mib", type=int, default=256,
+                   help="Host-visible GPU window in MiB (0 disables GPU)")
+    p.add_argument("--render-node", default="",
+                   help="Host DRM render node for virgl_render_server (e.g. /dev/dri/renderD128)")
+    p.add_argument("--allow-lavapipe", action="store_true",
+                   help="Allow lavapipe in virgl_render_server (for GPU-less VM tests only)")
+    p.add_argument("--game-dir", default="", help="Read-only host game directory")
+    p.add_argument("--capture-dir", default="",
+                   help="Capture directory (mounts host fuse-overlayfs when paired with --game-dir)")
+    p.add_argument("--home-dir", default="", help="Writable guest /home/sandbox host directory")
+    p.add_argument("--wayland-socket", default="",
+                   help="Single permitted host Wayland socket (gamescope or security-context)")
+    p.add_argument("--uid", type=int, default=1000)
+    p.add_argument("--gid", type=int, default=1000)
+    p.add_argument("--workdir", default="/")
+    p.add_argument("--env", action="append", default=[], help="Guest-only KEY=VALUE (repeatable)")
+    p.add_argument("--share-ro", action="append", default=[], help="TAG:HOST_PATH:GUEST_PATH")
+    p.add_argument("--share-rw", action="append", default=[], help="TAG:HOST_PATH:GUEST_PATH")
+    p.add_argument("--log-level", type=int, default=2)
+    p.add_argument("--skip-gpu-probe", action="store_true",
+                   help="Skip guest Venus GPU probe (only valid when --gpu-shm-mib 0)")
+    p.add_argument("cmd", nargs=argparse.REMAINDER, help="-- CMD [ARGS...]")
+    args = p.parse_args()
+
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        fail("no guest command specified (pass -- CMD [ARGS...])", 2)
+    if args.gpu_shm_mib > 0 and args.skip_gpu_probe:
+        fail("--skip-gpu-probe is not permitted when GPU is enabled", 2)
+
+    microvm_dir = Path(__file__).resolve().parent
+    repo_root = microvm_dir.parent
+    vmm_bin = microvm_dir / "sandbox-vm"
+    init_bin = microvm_dir / "sandbox-vm-init"
+    probe_bin = microvm_dir / "sandbox-vm-gpu-probe"
+    initramfs_tool = microvm_dir / "sandbox-vm-initramfs"
+
+    for req in (vmm_bin, init_bin, probe_bin, initramfs_tool):
+        if not req.is_file():
+            fail(f"missing {req} (run 'make -C microvm all')")
+
+    kver = os.uname().release
+    kernel_path = Path(f"/usr/lib/modules/{kver}/vmlinuz")
+    if not kernel_path.is_file():
+        fail(f"host kernel image not found: {kernel_path}")
+
+    # Build/fetch cached initramfs (atomic, concurrent-safe).
+    ir = subprocess.run([str(initramfs_tool), "--init", str(init_bin)],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if ir.returncode != 0:
+        fail(f"initramfs build failed: {ir.stderr.decode(errors='replace').strip()}")
+    initramfs_path = Path(ir.stdout.decode().strip())
+
+    run_tmp = Path(tempfile.mkdtemp(prefix="sandbox-vm-run-"))
+    os.chmod(run_tmp, 0o700)
+
+    fuse_merged = None
+    rs_proc = None
+    vmm_proc = None
+    bridge = None
+    ctrl_srv = None
+    vmm_pair = None
+    rs_pair = None
+
+    try:
+        stage_root = run_tmp / "root"
+        helpers_dir = run_tmp / "helpers"
+        vmm_xdg_dir = run_tmp / "vmm-xdg"
+        cache_dir = run_tmp / "venus-cache"
+        helpers_dir.mkdir(mode=0o755)
+        vmm_xdg_dir.mkdir(mode=0o755)
+        shutil.copy2(probe_bin, helpers_dir / "sandbox-vm-gpu-probe")
+        os.chmod(helpers_dir / "sandbox-vm-gpu-probe", 0o755)
+
+        # If Wayland forwarding is enabled, create a placeholder file inside
+        # vmm_xdg_dir so bwrap --ro-bind can mount the single socket over it
+        # without ever making vmm_xdg_dir writable to the VMM.
+        wayland_sock = None
+        if args.wayland_socket:
+            wayland_sock = os.path.realpath(args.wayland_socket)
+            if not os.path.exists(wayland_sock):
+                fail(f"Wayland socket not found: {wayland_sock}")
+            placeholder = vmm_xdg_dir / os.path.basename(wayland_sock)
+            placeholder.touch()
+            os.chmod(placeholder, 0o000)
+
+        # Lock down vmm_xdg_dir read-only so VMM cannot create pipewire-0 there.
+        os.chmod(vmm_xdg_dir, 0o555)
+
+        shares_ro = []
+        shares_rw = []
+        manifest = [
+            "mount_ro=usr:/usr",
+            "mount_ro=helpers:/helpers",
+            "tmpfs=/tmp:size=256M",
+            "tmpfs=/run:size=64M",
+            "tmpfs=/dev/shm:size=256M",
+            f"uid={args.uid}",
+            f"gid={args.gid}",
+            f"workdir={args.workdir}",
+            f"ctrl_port={CTRL_VSOCK_PORT}",
+        ]
+
+        # Optional host-merged fuse-overlayfs for /game.
+        if args.game_dir and args.capture_dir:
+            cap = Path(args.capture_dir).resolve()
+            game_lower = Path(args.game_dir).resolve()
+            ov_rw = cap / "overlay" / "rw"
+            ov_work = cap / "overlay" / "work"
+            ov_merged = cap / "merged"
+            for d in (ov_rw, ov_merged):
+                d.mkdir(parents=True, exist_ok=True)
+            reset_overlay_work(ov_work)
+            # Record sticky marker BEFORE mounting fuse-overlayfs so even a
+            # SIGKILL-interrupted launch triggers conversion before kernel overlayfs.
+            (cap / ".overlay-fuse").write_text("")
+            fd_l = os.open(str(game_lower), os.O_RDONLY | os.O_DIRECTORY)
+            fd_u = os.open(str(ov_rw), os.O_RDONLY | os.O_DIRECTORY)
+            fd_w = os.open(str(ov_work), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.set_inheritable(fd_l, True)
+                os.set_inheritable(fd_u, True)
+                os.set_inheritable(fd_w, True)
+                fres = subprocess.run(
+                    ["fuse-overlayfs",
+                     "-o", f"lowerdir=/proc/self/fd/{fd_l},upperdir=/proc/self/fd/{fd_u},workdir=/proc/self/fd/{fd_w}",
+                     str(ov_merged)],
+                    pass_fds=(fd_l, fd_u, fd_w),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+            finally:
+                os.close(fd_l)
+                os.close(fd_u)
+                os.close(fd_w)
+            if fres.returncode != 0:
+                fail(f"fuse-overlayfs failed: {fres.stderr.decode(errors='replace').strip()}")
+            fuse_merged = ov_merged
+            shares_rw.append(("game", str(ov_merged)))
+            manifest.append("mount_rw=game:/game")
+            if not args.home_dir:
+                cap_home = cap / "home"
+                cap_home.mkdir(parents=True, exist_ok=True)
+                shares_rw.append(("home", str(cap_home)))
+                manifest.append("mount_rw=home:/home/sandbox")
+
+        if args.home_dir:
+            hdir = Path(args.home_dir).resolve()
+            hdir.mkdir(parents=True, exist_ok=True)
+            shares_rw.append(("home", str(hdir)))
+            manifest.append("mount_rw=home:/home/sandbox")
+
+        for spec in args.share_ro:
+            parts = spec.split(":", 2)
+            if len(parts) != 3:
+                fail(f"invalid --share-ro '{spec}' (expected TAG:HOST_PATH:GUEST_PATH)", 2)
+            shares_ro.append((parts[0], os.path.realpath(parts[1])))
+            manifest.append(f"mount_ro={parts[0]}:{parts[2]}")
+
+        for spec in args.share_rw:
+            parts = spec.split(":", 2)
+            if len(parts) != 3:
+                fail(f"invalid --share-rw '{spec}' (expected TAG:HOST_PATH:GUEST_PATH)", 2)
+            shares_rw.append((parts[0], os.path.realpath(parts[1])))
+            manifest.append(f"mount_rw={parts[0]}:{parts[2]}")
+
+        if args.gpu_shm_mib > 0:
+            manifest.append("gpu_probe=/helpers/sandbox-vm-gpu-probe")
+
+        # Default guest environment + user --env applied exclusively inside guest.
+        guest_env = [
+            "PATH=/usr/bin:/bin",
+            "HOME=/home/sandbox",
+            "XDG_CACHE_HOME=/tmp/cache",
+            "XDG_RUNTIME_DIR=/run",
+            "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.x86_64.json",
+        ]
+        guest_env.extend(args.env)
+        for kv in guest_env:
+            if "\x00" in kv or "=" not in kv:
+                fail(f"invalid guest --env entry: {kv!r}", 2)
+            manifest.append(f"env={kv}")
+
+        manifest.append(f"exec={cmd[0]}")
+        for a in cmd[1:]:
+            if "\x00" in a:
+                fail("NUL bytes in guest arguments are not supported", 2)
+            manifest.append(f"arg={a}")
+
+        prepare_guest_root(stage_root, args.uid, args.gid, manifest)
+
+        # Control vsock host Unix listener (0600).
+        ctrl_sock = run_tmp / "ctrl.sock"
+        ctrl_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ctrl_srv.bind(str(ctrl_sock))
+        os.chmod(ctrl_sock, 0o600)
+        ctrl_srv.listen(2)
+        ctrl_srv.settimeout(HANDSHAKE_TIMEOUT_S)
+
+        rs_vmm_fd = -1
+        if args.gpu_shm_mib > 0:
+            seccomp_bpf = run_tmp / "venus.bpf"
+            compile_venus_seccomp(repo_root, seccomp_bpf)
+            # Two socketpairs joined by ControlSeqpacketBridge so we directly
+            # observe that our external render server serviced the guest.
+            vmm_pair = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            rs_pair = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            rs_proc = start_confined_render_server(
+                repo_root, rs_pair[1].fileno(), cache_dir, seccomp_bpf,
+                args.render_node, args.allow_lavapipe,
+            )
+            rs_pair[1].close()
+            bridge = ControlSeqpacketBridge(vmm_pair[0], rs_pair[0])
+            rs_vmm_fd = vmm_pair[1].fileno()
+
+        vmm_proc = start_confined_vmm(
+            repo_root, vmm_bin, kernel_path, initramfs_path, stage_root,
+            helpers_dir, shares_ro, shares_rw, ctrl_sock, wayland_sock,
+            vmm_xdg_dir, args.vcpus, args.ram_mib, args.gpu_shm_mib,
+            rs_vmm_fd, args.log_level,
+        )
+        if vmm_pair is not None:
+            vmm_pair[1].close()
+
+        # Positive startup handshake before authorizing workload execution.
+        # Poll in short slices so an early VMM or render-server exit fails fast.
+        ctrl_srv.settimeout(0.1)
+        deadline = time.monotonic() + HANDSHAKE_TIMEOUT_S
+        conn = None
+        while conn is None:
+            if vmm_proc.poll() is not None:
+                fail(f"VMM exited early with status {vmm_proc.returncode} before handshake")
+            if rs_proc is not None and rs_proc.poll() is not None:
+                fail(f"external virgl_render_server exited early with status {rs_proc.returncode}")
+            if time.monotonic() >= deadline:
+                fail("timed out waiting for guest startup handshake")
+            try:
+                conn, _ = ctrl_srv.accept()
+            except socket.timeout:
+                continue
+        with conn:
+            conn.settimeout(HANDSHAKE_TIMEOUT_S)
+            f = conn.makefile("rwb", buffering=0)
+            line = f.readline(1024).decode("utf-8", errors="replace").strip()
+            if args.gpu_shm_mib > 0:
+                if not line.startswith("GPU_READY "):
+                    fail(f"guest GPU readiness failed (got: {line!r})")
+                if rs_proc is None or rs_proc.poll() is not None:
+                    fail("external virgl_render_server exited before readiness completed")
+                v2r, r2v, fds_fwd, closed = bridge.stats()
+                # virgl_render_server protocol sends 1 INIT reply on the main
+                # control socket (rs->vmm >= 1) and receives INIT + CREATE_CONTEXT
+                # with a per-context worker socket fd via SCM_RIGHTS (vmm->rs >= 2,
+                # fds >= 1). An idle/fallback render server has 0/0/0 or closed.
+                if closed or v2r < 2 or r2v < 1 or fds_fwd < 1:
+                    fail(
+                        "external virgl_render_server did not service the guest Venus submission "
+                        f"(vmm->rs={v2r}, rs->vmm={r2v}, fds={fds_fwd}, closed={closed}); "
+                        "refusing launch to prevent silent libkrun fallback"
+                    )
+            else:
+                if line != "BOOT_READY":
+                    fail(f"unexpected guest boot handshake: {line!r}")
+
+            f.write(b"PROCEED\n")
+
+            # Wait for guest EXIT code (unlimited timeout while workload runs).
+            conn.settimeout(None)
+            exit_line = f.readline(128).decode("utf-8", errors="replace").strip()
+            if exit_line.startswith("EXIT "):
+                try:
+                    guest_rc = int(exit_line.split()[1])
+                except ValueError:
+                    guest_rc = 1
+            else:
+                guest_rc = 1
+
+        try:
+            vmm_proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            terminate_proc(vmm_proc)
+        sys.exit(guest_rc)
+    finally:
+        terminate_proc(vmm_proc)
+        if bridge is not None:
+            bridge.stop()
+        terminate_proc(rs_proc)
+        if ctrl_srv is not None:
+            try:
+                ctrl_srv.close()
+            except OSError:
+                pass
+        if fuse_merged is not None:
+            subprocess.run(["fusermount3", "-u", str(fuse_merged)],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        try:
+            os.chmod(run_tmp / "vmm-xdg", 0o700)
+        except OSError:
+            pass
+        shutil.rmtree(run_tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,295 @@
+#!/usr/bin/env -S python3 -I
+"""sandbox-vm-initramfs — Build and cache a minimal microVM initramfs from host kernel modules.
+
+Usage:
+    sandbox-vm-initramfs --init PATH [--cache-dir DIR] [--kver VER] [--modules-root DIR] [--print-key]
+
+Cache identity incorporates:
+  - Builder format version
+  - Kernel release (uname -r)
+  - SHA-256 digest of the static guest /init binary
+  - Ordered manifest of included kernel modules (relative path + SHA-256)
+
+Core and networking modules are always included unconditionally so offline and
+networked launches share one cached image (offline launches simply omit the
+virtio-net device). Cache writes use a temporary file + fsync + atomic rename
+so concurrent launches never observe a partial initramfs.
+"""
+import argparse
+import gzip
+import hashlib
+import lzma
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+BUILDER_VERSION = "sandbox-vm-initramfs-v1"
+
+# Target modules to include unconditionally (in logical groups; virtio_mmio
+# must be first when it is a loadable module so devices are probed before
+# virtiofs/virtio-gpu/vsock/virtio_net bind).
+REQUIRED_MODULES = (
+    "virtio_mmio",
+    "virtiofs",
+    "virtio-gpu",
+    "ntsync",
+    "vmw_vsock_virtio_transport",
+)
+OPTIONAL_MODULES = (
+    "virtio_net",
+)
+
+
+def fail(msg):
+    print(f"sandbox-vm-initramfs: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def normalize_mod_name(name):
+    return name.replace("-", "_")
+
+
+def load_builtin_set(moddir):
+    builtin = set()
+    bpath = moddir / "modules.builtin"
+    if bpath.is_file():
+        for line in bpath.read_text(errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            stem = Path(line).name
+            if stem.endswith(".ko"):
+                stem = stem[:-3]
+            builtin.add(normalize_mod_name(stem))
+    return builtin
+
+
+def parse_modules_dep(moddir):
+    dep_path = moddir / "modules.dep"
+    if not dep_path.is_file():
+        fail(f"missing {dep_path}")
+    deps = {}
+    by_name = {}
+    for line in dep_path.read_text(errors="replace").splitlines():
+        if ":" not in line:
+            continue
+        mod, _, rest = line.partition(":")
+        mod = mod.strip()
+        if not mod:
+            continue
+        deps[mod] = [d for d in rest.strip().split() if d]
+        fname = Path(mod).name
+        for suf in (".ko.zst", ".ko.xz", ".ko.gz", ".ko"):
+            if fname.endswith(suf):
+                fname = fname[:-len(suf)]
+                break
+        by_name[normalize_mod_name(fname)] = mod
+    return deps, by_name
+
+
+def resolve_module_list(moddir):
+    builtin = load_builtin_set(moddir)
+    deps, by_name = parse_modules_dep(moddir)
+    order = []
+    seen = set()
+
+    def visit(relpath):
+        if relpath in seen:
+            return
+        seen.add(relpath)
+        for dep in deps.get(relpath, ()):
+            visit(dep)
+        order.append(relpath)
+
+    missing_required = []
+    for name in REQUIRED_MODULES:
+        norm = normalize_mod_name(name)
+        if norm in by_name:
+            visit(by_name[norm])
+        elif norm in builtin:
+            continue
+        else:
+            missing_required.append(name)
+    if missing_required:
+        fail(f"host kernel {moddir.name} is missing required module(s): {', '.join(missing_required)}")
+
+    for name in OPTIONAL_MODULES:
+        norm = normalize_mod_name(name)
+        if norm in by_name:
+            visit(by_name[norm])
+
+    return order
+
+
+def decompress_module(src_path):
+    name = src_path.name
+    if name.endswith(".ko"):
+        return src_path.read_bytes()
+    if name.endswith(".ko.gz"):
+        with gzip.open(src_path, "rb") as f:
+            return f.read()
+    if name.endswith(".ko.xz"):
+        with lzma.open(src_path, "rb") as f:
+            return f.read()
+    if name.endswith(".ko.zst"):
+        zstd = shutil.which("zstd")
+        if not zstd:
+            fail("zstd is required to decompress .ko.zst kernel modules")
+        res = subprocess.run([zstd, "-dc", str(src_path)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+        if res.returncode != 0:
+            fail(f"zstd failed on {src_path}: {res.stderr.decode(errors='replace').strip()}")
+        return res.stdout
+    fail(f"unsupported kernel module compression: {src_path}")
+
+
+def cpio_newc_entry(name, mode, data=b"", ino=1):
+    name_bytes = name.encode("utf-8") + b"\x00"
+    nlink = 2 if stat.S_ISDIR(mode) else 1
+    header = (
+        f"070701"
+        f"{ino:08x}"
+        f"{mode:08x}"
+        f"{0:08x}"  # uid
+        f"{0:08x}"  # gid
+        f"{nlink:08x}"
+        f"{0:08x}"  # mtime (deterministic)
+        f"{len(data):08x}"
+        f"{0:08x}"  # devmajor
+        f"{0:08x}"  # devminor
+        f"{0:08x}"  # rdevmajor
+        f"{0:08x}"  # rdevminor
+        f"{len(name_bytes):08x}"
+        f"{0:08x}"  # check
+    ).encode("ascii")
+    out = bytearray(header)
+    out += name_bytes
+    while len(out) % 4:
+        out.append(0)
+    out += data
+    while len(out) % 4:
+        out.append(0)
+    return bytes(out)
+
+
+def compute_cache_key(kver, init_path, moddir, mod_list):
+    h = hashlib.sha256()
+    h.update(f"version={BUILDER_VERSION}\n".encode())
+    h.update(f"kver={kver}\n".encode())
+    h.update(f"init={sha256_file(init_path)}\n".encode())
+    for rel in mod_list:
+        full = moddir / rel
+        if not full.is_file():
+            fail(f"listed module missing on disk: {full}")
+        h.update(f"mod={rel}:{sha256_file(full)}\n".encode())
+    return h.hexdigest()
+
+
+def build_initramfs(init_path, moddir, mod_list, dest_path):
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    ino = 1
+    chunks = []
+
+    def add_dir(path, mode=0o755):
+        nonlocal ino
+        chunks.append(cpio_newc_entry(path, stat.S_IFDIR | mode, b"", ino))
+        ino += 1
+
+    def add_file(path, data, mode=0o644):
+        nonlocal ino
+        chunks.append(cpio_newc_entry(path, stat.S_IFREG | mode, data, ino))
+        ino += 1
+
+    for d in ("dev", "proc", "sys", "newroot", "mods"):
+        add_dir(d, 0o755)
+
+    add_file("init", Path(init_path).read_bytes(), 0o755)
+
+    order_lines = []
+    for idx, rel in enumerate(mod_list):
+        full = moddir / rel
+        raw = decompress_module(full)
+        base = full.name
+        for suf in (".zst", ".xz", ".gz"):
+            if base.endswith(suf):
+                base = base[:-len(suf)]
+                break
+        # Keep exact filename for virtio_mmio.ko so /init recognizes it reliably.
+        out_name = f"mods/{idx:02d}_{base}"
+        add_file(out_name, raw, 0o644)
+        order_lines.append("/" + out_name)
+
+    add_file("mods/order", ("\n".join(order_lines) + "\n").encode("utf-8"), 0o644)
+    chunks.append(cpio_newc_entry("TRAILER!!!", 0, b"", 0))
+    cpio_blob = b"".join(chunks)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".microvm-initramfs-", suffix=".tmp",
+                                    dir=str(dest_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as raw_f:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=1, mtime=0) as gz:
+                gz.write(cpio_blob)
+            raw_f.flush()
+            os.fsync(raw_f.fileno())
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, str(dest_path))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def main():
+    p = argparse.ArgumentParser(description="Build and cache microVM initramfs from host modules.")
+    p.add_argument("--init", required=True, help="Path to static sandbox-vm-init binary")
+    p.add_argument("--kver", default=os.uname().release, help="Kernel release (default: uname -r)")
+    p.add_argument("--modules-root", default="/usr/lib/modules",
+                   help="Root containing <kver>/modules.dep (default: /usr/lib/modules)")
+    p.add_argument("--cache-dir",
+                   default=os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                                        "sandbox-game"),
+                   help="Directory to store cached initramfs images")
+    p.add_argument("--print-key", action="store_true",
+                   help="Print only the cache digest and exit without building")
+    args = p.parse_args()
+
+    init_path = Path(args.init)
+    if not init_path.is_file():
+        fail(f"init binary not found: {init_path}")
+
+    moddir = Path(args.modules_root) / args.kver
+    if not moddir.is_dir():
+        fail(f"kernel module directory not found: {moddir}")
+
+    mod_list = resolve_module_list(moddir)
+    digest = compute_cache_key(args.kver, init_path, moddir, mod_list)
+    if args.print_key:
+        print(digest)
+        return
+
+    cache_path = Path(args.cache_dir) / f"microvm-initramfs-{digest[:24]}.cpio.gz"
+    if not cache_path.is_file():
+        build_initramfs(init_path, moddir, mod_list, cache_path)
+    print(cache_path)
+
+
+if __name__ == "__main__":
+    main()

@@ -16,3 +16,8 @@ __pycache__/
 .satellite-build/
 sandbox-xwayland-satellite
 satellite-LICENSE
+
+# Compiled microVM PoC binaries.
+microvm/sandbox-vm
+microvm/sandbox-vm-init
+microvm/sandbox-vm-gpu-probe
