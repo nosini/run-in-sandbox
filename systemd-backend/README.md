@@ -62,7 +62,7 @@ prompt, per-game policy or relabeling. Each launch queries both workers and
 requires matching supported version strings and the directory API before
 changing the capture. Missing/unsupported services stop the launch; they
 never cause a capture to fall back to another backend. For a checkout,
-`./sandbox-uid managed-available` runs the same availability check.
+`./src/security/sandbox-uid managed-available` runs the same availability check.
 
 ## The account's group
 

@@ -46,39 +46,40 @@ SCRIPTS="$DATA/nautilus/scripts"
 TOOLS="${SANDBOX_TOOLS_DIR:-$DATA/sandbox-game/tools}"
 CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
 
-# Runs "$@" MODE NAME DEST once per installed file. The lib is 644 and kept
-# out of the scripts dir: Nautilus lists everything there as a menu entry.
+# Runs "$@" MODE SRC_REL DEST_DIR DEST_REL once per installed file. The lib is
+# 644 and kept out of the scripts dir: Nautilus lists everything there as a
+# menu entry.
 each() {
-    "$@" 755 sandbox-game             "$BIN"
-    "$@" 755 sandbox-attach           "$BIN"
-    "$@" 755 sandbox-manager          "$BIN"
-    "$@" 755 sandbox-get-runtime      "$BIN"
-    "$@" 755 sandbox-seccomp          "$HELPERS"
-    "$@" 755 sandbox-landlock         "$HELPERS"
-    "$@" 755 sandbox-uid              "$HELPERS"
-    "$@" 644 sandbox-game-lib         "$HELPERS"
-    "$@" 755 sandbox-game-dialog      "$HELPERS"
-    "$@" 644 sandbox-manager-lib.py   "$HELPERS"
-    "$@" 755 sandbox-game-icon        "$HELPERS"
-    "$@" 755 sandbox-discord-bridge   "$HELPERS"
-    "$@" 644 nwjs-casefold.js         "$HELPERS"
-    "$@" 644 nwjs-save-slots.js       "$HELPERS"
-    "$@" 644 nwjs-text-hook.js        "$HELPERS"
-    "$@" 644 sandbox-evb-unpack       "$HELPERS"
-    "$@" 755 sandbox-kirikiri-prep    "$HELPERS"
-    "$@" 644 sandbox-godot-pack       "$HELPERS"
-    "$@" 644 renpy-release-key.asc    "$HELPERS"
-    "$@" 644 kirikiri-release-mldsa87.pub "$HELPERS"
-    "$@" 644 kirikiri-release-ed448.pub   "$HELPERS"
-    "$@" 755 virtual-gpu/xwayland-no-glamor "$HELPERS"
-    "$@" 755 microvm/sandbox-vm-supervisor  "$HELPERS"
-    "$@" 755 microvm/sandbox-vm-initramfs   "$HELPERS"
-    "$@" 755 microvm/sandbox-vm-guest-agent "$HELPERS"
-    "$@" 755 microvm/build-sommelier.sh     "$HELPERS"
-    "$@" 755 "Sandbox game"             "$SCRIPTS"
-    "$@" 755 "Sandbox game preferences" "$SCRIPTS"
-    "$@" 755 "Stop sandboxed game"      "$SCRIPTS"
-    "$@" 644 eu.nosini.SandboxManager.desktop "$DATA/applications"
+    "$@" 755 src/sandbox-game                            "$BIN"               sandbox-game
+    "$@" 755 src/sandbox-attach                          "$BIN"               sandbox-attach
+    "$@" 755 src/ui/sandbox-manager                      "$BIN"               sandbox-manager
+    "$@" 755 src/sandbox-get-runtime                     "$BIN"               sandbox-get-runtime
+    "$@" 755 src/security/sandbox-seccomp                "$HELPERS"           sandbox-seccomp
+    "$@" 755 src/security/sandbox-landlock               "$HELPERS"           sandbox-landlock
+    "$@" 755 src/security/sandbox-uid                    "$HELPERS"           sandbox-uid
+    "$@" 644 src/sandbox-game-lib                        "$HELPERS"           sandbox-game-lib
+    "$@" 755 src/ui/sandbox-game-dialog                  "$HELPERS"           sandbox-game-dialog
+    "$@" 644 src/ui/sandbox-manager-lib.py               "$HELPERS"           sandbox-manager-lib.py
+    "$@" 755 src/ui/sandbox-game-icon                    "$HELPERS"           sandbox-game-icon
+    "$@" 755 src/sandbox-discord-bridge                  "$HELPERS"           sandbox-discord-bridge
+    "$@" 644 src/engines/nwjs/nwjs-casefold.js           "$HELPERS"           nwjs-casefold.js
+    "$@" 644 src/engines/nwjs/nwjs-save-slots.js         "$HELPERS"           nwjs-save-slots.js
+    "$@" 644 src/engines/nwjs/nwjs-text-hook.js          "$HELPERS"           nwjs-text-hook.js
+    "$@" 644 src/engines/sandbox-evb-unpack              "$HELPERS"           sandbox-evb-unpack
+    "$@" 755 src/engines/sandbox-kirikiri-prep           "$HELPERS"           sandbox-kirikiri-prep
+    "$@" 644 src/engines/sandbox-godot-pack              "$HELPERS"           sandbox-godot-pack
+    "$@" 644 keys/renpy-release-key.asc                  "$HELPERS"           renpy-release-key.asc
+    "$@" 644 keys/kirikiri-release-mldsa87.pub           "$HELPERS"           kirikiri-release-mldsa87.pub
+    "$@" 644 keys/kirikiri-release-ed448.pub             "$HELPERS"           kirikiri-release-ed448.pub
+    "$@" 755 virtual-gpu/xwayland-no-glamor              "$HELPERS"           virtual-gpu/xwayland-no-glamor
+    "$@" 755 microvm/sandbox-vm-supervisor               "$HELPERS"           microvm/sandbox-vm-supervisor
+    "$@" 755 microvm/sandbox-vm-initramfs                "$HELPERS"           microvm/sandbox-vm-initramfs
+    "$@" 755 microvm/sandbox-vm-guest-agent              "$HELPERS"           microvm/sandbox-vm-guest-agent
+    "$@" 755 microvm/build-sommelier.sh                  "$HELPERS"           microvm/build-sommelier.sh
+    "$@" 755 "desktop/nautilus/Sandbox game"             "$SCRIPTS"           "Sandbox game"
+    "$@" 755 "desktop/nautilus/Sandbox game preferences" "$SCRIPTS"           "Sandbox game preferences"
+    "$@" 755 "desktop/nautilus/Stop sandboxed game"      "$SCRIPTS"           "Stop sandboxed game"
+    "$@" 644 desktop/eu.nosini.SandboxManager.desktop    "$DATA/applications" eu.nosini.SandboxManager.desktop
 }
 
 # Where the helpers used to go, beside sandbox-game on PATH: cleared on every
@@ -141,14 +142,16 @@ ref_is_pinned() {
 }
 
 remove_one() {
-    [ -e "$3/$2" ] || [ -L "$3/$2" ] || return 0
-    rm -f "$3/$2"; say "removed $3/$2"
+    local dest="${4:-$2}"
+    [ -e "$3/$dest" ] || [ -L "$3/$dest" ] || return 0
+    rm -f "$3/$dest"; say "removed $3/$dest"
 }
 install_one() {
-    install -Dm"$1" "$SRC/$2" "$3/$2"; say "installed $3/$2"
-    if [ "$2" = eu.nosini.SandboxManager.desktop ]; then
+    local dest="${4:-$2}"
+    install -Dm"$1" "$SRC/$2" "$3/$dest"; say "installed $3/$dest"
+    if [ "$dest" = eu.nosini.SandboxManager.desktop ]; then
         # Desktop launchers must also work when ~/.local/bin is not on PATH.
-        python3 -I - "$3/$2" "$BIN/sandbox-manager" <<'PY'
+        python3 -I - "$3/$dest" "$BIN/sandbox-manager" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -248,7 +251,7 @@ SRC=""
 here="${BASH_SOURCE[0]:-}"
 if [ -n "$here" ] && [ -f "$here" ]; then
     here="$(cd "$(dirname "$here")" && pwd)"
-    [ -f "$here/sandbox-game" ] && SRC="$here"
+    [ -f "$here/src/sandbox-game" ] && SRC="$here"
 fi
 # Removing the SELinux module needs nothing from the source.
 if [ -z "$SRC" ] && [ "$SELINUX_MODE" != uninstall ]; then
@@ -271,10 +274,10 @@ fi
 # source; an administrator mode run from a pipe downloads nothing, so an
 # empty source is never read.
 if [ "$AUDIO" = 1 ] && [ -n "$SRC" ]; then
-    pw_version="$(. "$SRC/sandbox-game-lib"; pipewire_version)"
+    pw_version="$(. "$SRC/src/sandbox-game-lib"; pipewire_version)"
     if [ -z "$pw_version" ]; then
         warn "cannot determine the running PipeWire version; restricted sound needs PipeWire 1.6.6 or later, or a game can bypass it (CVE-2026-5674)"
-    elif ! (. "$SRC/sandbox-game-lib"; pipewire_at_least "$pw_version" 1.6.6); then
+    elif ! (. "$SRC/src/sandbox-game-lib"; pipewire_at_least "$pw_version" 1.6.6); then
         warn "PipeWire $pw_version is older than 1.6.6; until PipeWire is updated, a game can bypass the restricted sound (CVE-2026-5674)"
     fi
 fi
@@ -323,7 +326,7 @@ fi
 SATELLITE=0
 if [ -x "$SRC/sandbox-xwayland-satellite" ]; then
     [ -f "$SRC/satellite-LICENSE" ] || {
-        echo "sandbox-xwayland-satellite needs satellite-LICENSE beside it; rerun ./get-satellite.sh" >&2
+        echo "sandbox-xwayland-satellite needs satellite-LICENSE beside it; rerun ./scripts/get-satellite.sh" >&2
         exit 1; }
     SATELLITE=1
 fi

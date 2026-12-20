@@ -581,8 +581,15 @@ def prepare_guest_root(stage_dir, uid, gid, manifest_lines, mount_targets=(),
     )
 
 
+def find_security_helper(repo_root, name):
+    for candidate in (repo_root / "src/security" / name, repo_root / name):
+        if candidate.is_file():
+            return candidate
+    return repo_root / name
+
+
 def compile_seccomp(repo_root, mode_flag, out_path):
-    seccomp_tool = repo_root / "sandbox-seccomp"
+    seccomp_tool = find_security_helper(repo_root, "sandbox-seccomp")
     if not seccomp_tool.is_file():
         fail(f"missing {seccomp_tool}")
     res = subprocess.run([str(seccomp_tool), mode_flag],
@@ -602,7 +609,7 @@ def compile_vmm_seccomp(repo_root, out_path):
 
 def start_confined_render_server(repo_root, rs_sock_fd, cache_dir, seccomp_bpf,
                                  render_node, allow_lavapipe):
-    landlock = str(repo_root / "sandbox-landlock")
+    landlock = str(find_security_helper(repo_root, "sandbox-landlock"))
     rs_bin = "/usr/libexec/virgl_render_server"
     if not os.path.isfile(rs_bin):
         fail(f"missing {rs_bin} (install libvirglrenderer1)")
@@ -706,7 +713,7 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
                        vmm_xdg_dir, vcpus, ram_mib, gpu_shm_mib, rs_vmm_fd, log_level,
                        pulse_sock=None, discord_sock=None, attach_dir=None, attach_sock=None,
                        net_vmm_fd=-1, net_mac="", seccomp_bpf=None):
-    landlock = str(repo_root / "sandbox-landlock")
+    landlock = str(find_security_helper(repo_root, "sandbox-landlock"))
     if not os.path.exists("/dev/kvm"):
         fail("/dev/kvm is not available")
 

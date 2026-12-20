@@ -181,7 +181,7 @@ def enabled(unit):
 
 def install(values):
     allowed = users(values)
-    uid = load('sandbox_uid', SOURCE.parent / 'sandbox-uid')
+    uid = load('sandbox_uid', SOURCE.parent / 'src/security/sandbox-uid')
     components(uid)
     idle()
     selinux = Path('/sys/fs/selinux/enforce').exists()

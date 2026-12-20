@@ -13,6 +13,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
 
 
 def module(name, path):
@@ -23,8 +26,8 @@ def module(name, path):
     return result
 
 
-icons = module("game_icons", ROOT / "sandbox-game-icon")
-manager = module("icon_manager", ROOT / "sandbox-manager-lib.py")
+icons = module("game_icons", repo_path("sandbox-game-icon"))
+manager = module("icon_manager", repo_path("sandbox-manager-lib.py"))
 def png_chunk(kind, data):
     return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
@@ -131,7 +134,7 @@ class IconTests(unittest.TestCase):
         path = self.base / "input"
         path.write_bytes(data)
         with path.open("rb") as stream:
-            return subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-game-icon"), "-"], stdin=stream,
+            return subprocess.run([sys.executable, "-I", str(repo_path("sandbox-game-icon")), "-"], stdin=stream,
                                   capture_output=True, timeout=20)
 
     @unittest.skipUnless(HAVE_PIXBUF, "needs GdkPixbuf")
@@ -170,7 +173,7 @@ class IconTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("TEST_ICON_SANDBOX"), "needs bwrap and GdkPixbuf")
     def test_embedded_icon_is_decoded_in_isolation_and_cached_as_png(self):
-        library = manager.Library(ROOT / "sandbox-game", ROOT, ROOT / "Sandbox game",
+        library = manager.Library(repo_path("sandbox-game"), ROOT, repo_path("Sandbox game"),
                                   home=self.base, config=self.base / "config")
         entry = library.create("Icon test")
         path = Path(entry["directory"]) / "play.exe"
@@ -235,7 +238,7 @@ class ManagerIconTests(unittest.TestCase):
         helpers = self.base / "helpers"
         helpers.mkdir()
         (helpers / "sandbox-game-icon").write_text("")
-        library = manager.Library(ROOT / "sandbox-game", helpers, ROOT / "Sandbox game",
+        library = manager.Library(repo_path("sandbox-game"), helpers, repo_path("Sandbox game"),
                                   home=self.base, config=self.base / "config")
         entry = library.create("game")
         for name in ("a.exe", "b.exe"):

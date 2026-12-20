@@ -7,6 +7,9 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
 
 
 @unittest.skipUnless(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"), "needs a display")
@@ -145,7 +148,7 @@ sys.exit(code)
                 "seccomp=enforce\ncasefold=0\nwebgl=vulkan\nenv=DEFAULT=1\n"
                 "gamescope_args=-r 60\nfuture_setting=keep\n")
             (config / "games/unselected").write_text("net=1\nseparate_uid=0\nenv=GAME=1\n")
-            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+            result = subprocess.run([sys.executable, "-c", script, str(repo_path("sandbox-manager"))],
                                     env=env, capture_output=True, text=True, timeout=25)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Defaults window passed", result.stdout)
@@ -231,7 +234,7 @@ sys.exit(code)
             config = Path(temporary) / ".config/sandbox-game"
             config.mkdir(parents=True)
             (config / "defaults").write_text("wayland=1\nhost_x11=0\n")
-            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+            result = subprocess.run([sys.executable, "-c", script, str(repo_path("sandbox-manager"))],
                                     env=env, capture_output=True, text=True, timeout=25)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Defaults refresh passed", result.stdout)
@@ -324,7 +327,7 @@ sys.exit(code)
             config = Path(temporary) / ".config/sandbox-game"
             config.mkdir(parents=True)
             (config / "defaults").write_text("wayland=1\nhost_x11=0\n")
-            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+            result = subprocess.run([sys.executable, "-c", script, str(repo_path("sandbox-manager"))],
                                     env=env, capture_output=True, text=True, timeout=25)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Defaults all-scope refresh passed", result.stdout)
@@ -406,7 +409,7 @@ sys.exit(code)
             env = {**os.environ, "HOME": temporary, "XDG_CONFIG_HOME": str(Path(temporary) / ".config"),
                    "XDG_DATA_HOME": str(Path(temporary) / ".local/share")}
             env.pop("PROTON_DIR", None)
-            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+            result = subprocess.run([sys.executable, "-c", script, str(repo_path("sandbox-manager"))],
                                     env=env, capture_output=True, text=True, timeout=25)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Env clear passed", result.stdout)
@@ -505,7 +508,7 @@ sys.exit(code)
             env = {**os.environ, "HOME": temporary, "XDG_CONFIG_HOME": str(Path(temporary) / ".config"),
                    "XDG_DATA_HOME": str(Path(temporary) / ".local/share")}
             env.pop("PROTON_DIR", None)
-            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+            result = subprocess.run([sys.executable, "-c", script, str(repo_path("sandbox-manager"))],
                                     env=env, capture_output=True, text=True, timeout=25)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Slow save passed", result.stdout)
@@ -597,7 +600,7 @@ sys.exit(code)
             env = {**os.environ, "HOME": temporary, "XDG_CONFIG_HOME": str(Path(temporary) / ".config"),
                    "XDG_DATA_HOME": str(Path(temporary) / ".local/share")}
             env.pop("PROTON_DIR", None)
-            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+            result = subprocess.run([sys.executable, "-c", script, str(repo_path("sandbox-manager"))],
                                     env=env, capture_output=True, text=True, timeout=25)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Settings cache passed", result.stdout)
@@ -986,7 +989,7 @@ sys.exit(result)
             defaults = Path(temporary) / ".config/sandbox-game/defaults"
             defaults.parent.mkdir(parents=True)
             defaults.write_text("env=DXVK_HUD=1\nseparate_uid=systemd\nseccomp_policy=allowlist\n")
-            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+            result = subprocess.run([sys.executable, "-c", script, str(repo_path("sandbox-manager"))],
                                     env=env, capture_output=True, text=True, timeout=35)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("GUI lifecycle passed", result.stdout)
@@ -1127,7 +1130,7 @@ sys.exit(code)
             for name in ("PROTON_DIR", "GODOT_RUNTIME", "no_proxy", "NO_PROXY", "http_proxy", "HTTP_PROXY"):
                 env.pop(name, None)
             env["no_proxy"] = "127.0.0.1"
-            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+            result = subprocess.run([sys.executable, "-c", script, str(repo_path("sandbox-manager"))],
                                     env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Engine runtimes passed", result.stdout)
@@ -1286,7 +1289,7 @@ sys.exit(code)
                          "http_proxy", "HTTP_PROXY"):
                 env.pop(name, None)
             env["no_proxy"] = "127.0.0.1"
-            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+            result = subprocess.run([sys.executable, "-c", script, str(repo_path("sandbox-manager"))],
                                     env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("KiriKiri runtime passed", result.stdout)
@@ -1394,7 +1397,7 @@ sys.exit(code)
             for name in ("PROTON_DIR", "GODOT_RUNTIME", "no_proxy", "NO_PROXY", "http_proxy", "HTTP_PROXY"):
                 env.pop(name, None)
             env["no_proxy"] = "127.0.0.1"
-            result = subprocess.run([sys.executable, "-c", script, str(ROOT / "sandbox-manager")],
+            result = subprocess.run([sys.executable, "-c", script, str(repo_path("sandbox-manager"))],
                                     env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Remove Windows prefix passed", result.stdout)

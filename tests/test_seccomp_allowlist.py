@@ -20,6 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_security                                # noqa: E402
 
 ROOT = test_security.ROOT
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
 # Not a name of our own for SecurityTests: discovery would run it twice.
 Security = test_security.SecurityTests.__dict__
 
@@ -261,7 +264,7 @@ class SeccompAllowlistTests(unittest.TestCase):
             if policy:
                 env["SANDBOX_SECCOMP_POLICY"] = policy
             result = subprocess.run(
-                [str(ROOT / "sandbox-attach"), "--name", name, "--exec", "--",
+                [str(repo_path("sandbox-attach")), "--name", name, "--exec", "--",
                  "python3", "/game/probe.py", nr],
                 env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -292,7 +295,7 @@ class SeccompAllowlistTests(unittest.TestCase):
         if not shutil.which("wine"):
             self.skipTest("wine is not installed")
         result = subprocess.run(
-            [str(ROOT / "sandbox-game"), "--headless", "--env", "WINEDEBUG=-all",
+            [str(repo_path("sandbox-game")), "--headless", "--env", "WINEDEBUG=-all",
              self.game, "/bin/sh", "-c",
              "wine cmd /c echo hello64 && "
              "wine 'C:\\windows\\syswow64\\cmd.exe' /c echo hello32; "

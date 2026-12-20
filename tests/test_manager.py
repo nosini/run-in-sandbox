@@ -19,7 +19,10 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-loader = importlib.machinery.SourceFileLoader("manager_core", str(ROOT / "sandbox-manager-lib.py"))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
+loader = importlib.machinery.SourceFileLoader("manager_core", str(repo_path("sandbox-manager-lib.py")))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 core = importlib.util.module_from_spec(spec)
 loader.exec_module(core)
@@ -68,7 +71,7 @@ class LibraryTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name)
         # Shortcuts too go to the test's own folder, never the real one.
-        self.library = core.Library(ROOT / "sandbox-game", ROOT, ROOT / "Sandbox game",
+        self.library = core.Library(repo_path("sandbox-game"), ROOT, repo_path("Sandbox game"),
                                     home=self.home, config=self.home / "config",
                                     data=self.home / "data")
 
@@ -277,7 +280,7 @@ case "$1" in
 esac
 """)
         tool.chmod(0o755)
-        return core.Library(bin_dir / "sandbox-game", ROOT, ROOT / "Sandbox game", home=self.home,
+        return core.Library(bin_dir / "sandbox-game", ROOT, repo_path("Sandbox game"), home=self.home,
                             config=self.home / "config", data=self.home / "data")
 
     def test_engine_runtimes_come_from_sandbox_get_runtime(self):
@@ -464,7 +467,7 @@ while True:
                 child.wait()
 
     def test_runtime_tool_missing_is_said_plainly(self):
-        library = core.Library(self.home / "nowhere/sandbox-game", ROOT, ROOT / "Sandbox game",
+        library = core.Library(self.home / "nowhere/sandbox-game", ROOT, repo_path("Sandbox game"),
                                home=self.home, config=self.home / "config", data=self.home / "data")
         with self.assertRaisesRegex(ValueError, "sandbox-get-runtime is not installed"):
             library.engine_runtimes()
@@ -541,7 +544,7 @@ while True:
             "truncated 64-bit build": {"Spark.x86_64": elf()[:52]},
             "script in another case": {"Start.SH": b"#!/bin/sh\n"},
         }
-        lib = ROOT / "sandbox-game-lib"
+        lib = repo_path("sandbox-game-lib")
         for label, extra in layouts.items():
             with self.subTest(label):
                 game = self.home / "parity" / label.replace(" ", "-")
@@ -563,7 +566,7 @@ while True:
         os.mkfifo(fifo / "Spark.pck")
         self.assertFalse(self.library.is_godot_windows_only(fifo))
         # One list of helpers for both.
-        text = (ROOT / "sandbox-game-lib").read_text()
+        text = (repo_path("sandbox-game-lib")).read_text()
         junk = re.search(r"^NATIVE_JUNK='([^']*)'", text, re.M).group(1)
         self.assertEqual(core.Library.NATIVE_JUNK.pattern, junk)
 
@@ -656,7 +659,7 @@ printf '%s\n' $! > "${0%/*}/child.pid"
 wait
 """)
         script.chmod(0o755)
-        library = core.Library(script, ROOT, ROOT / "Sandbox game", home=self.home,
+        library = core.Library(script, ROOT, repo_path("Sandbox game"), home=self.home,
                                config=self.home / "config", data=self.home / "data")
         name = library.create("Game")["name"]
         with self.assertRaises(subprocess.TimeoutExpired):
@@ -735,7 +738,7 @@ wait
         self.library.save_game_folders([drive, drive / "."])
         self.assertEqual(self.library.game_folders(), [drive])
         self.assertFalse(drive.exists())
-        other = core.Library(ROOT / "sandbox-game", ROOT, ROOT / "Sandbox game",
+        other = core.Library(repo_path("sandbox-game"), ROOT, repo_path("Sandbox game"),
                              home=self.home, config=self.library.config)
         self.assertEqual(other.game_folders(), [drive])
         with self.assertRaisesRegex(ValueError, "absolute"):
@@ -927,7 +930,7 @@ wait
         helpers = self.home / "helpers"
         helpers.mkdir()
         script = helpers / "sandbox-game-lib"
-        shutil.copyfile(ROOT / "sandbox-game-lib", script)
+        shutil.copyfile(repo_path("sandbox-game-lib"), script)
         self.library.helpers = helpers
         self.library.capture("alias").mkdir(parents=True)
         entry = self.library.entry("alias")
@@ -1140,9 +1143,9 @@ wait
     def test_name_map_and_sandbox_game_naming_match_legacy_sandboxes(self):
         helpers = self.home / "helpers"
         helpers.mkdir()
-        (helpers / "sandbox-game-lib").write_text((ROOT / "sandbox-game-lib").read_text().replace(
+        (helpers / "sandbox-game-lib").write_text((repo_path("sandbox-game-lib")).read_text().replace(
             '    # ["NIKKE"]="nikke"', '    ["Doki Doki"]="mygame"'))
-        library = core.Library(ROOT / "sandbox-game", helpers, ROOT / "Sandbox game",
+        library = core.Library(repo_path("sandbox-game"), helpers, repo_path("Sandbox game"),
                                home=self.home, config=self.home / "config")
         library.capture("mygame").mkdir(parents=True)
         game = self.native_game(self.home / "Games/Doki Doki")
@@ -1290,7 +1293,7 @@ wait
 
     def test_notification_fallback_marks_an_option_like_title_as_data(self):
         import runpy
-        module = runpy.run_path(str(ROOT / "sandbox-manager"))
+        module = runpy.run_path(str(repo_path("sandbox-manager")))
         calls = []
         def run(command, **kwargs):
             calls.append(command)
@@ -1310,7 +1313,7 @@ wait
         helpers = self.home / "helpers"
         helpers.mkdir()
         (helpers / "sandbox-game-icon").write_text("")
-        library = core.Library(ROOT / "sandbox-game", helpers, ROOT / "Sandbox game",
+        library = core.Library(repo_path("sandbox-game"), helpers, repo_path("Sandbox game"),
                                home=self.home, config=self.home / "config")
         entry = library.create("game")
         for name in ("a.exe", "b.exe"):
@@ -1457,9 +1460,9 @@ wait
         (game / "play.sh").write_text("#!/bin/sh\n")
         entry = self.library.add_existing(game, "old-capture")
         command, env = self.library.command(entry)
-        self.assertEqual(command, [str(ROOT / "Sandbox game")])
+        self.assertEqual(command, [str(repo_path("Sandbox game"))])
         self.assertEqual(env["SANDBOX_GAME_NAME"], "old-capture")
-        self.assertEqual(env["SANDBOX_BACKEND"], str(ROOT / "sandbox-game"))
+        self.assertEqual(env["SANDBOX_BACKEND"], str(repo_path("sandbox-game")))
         self.assertEqual(env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"], str(game))
 
     def test_a_game_folder_with_line_breaks_is_not_passed_as_several_paths(self):
@@ -1489,7 +1492,7 @@ wait
             self.assertEqual(entry["engine"], "native")
             self.assertTrue(Path(entry["directory"]).is_dir())
             command, env = self.library.command(entry)
-            self.assertEqual(command, [str(ROOT / "Sandbox game")])
+            self.assertEqual(command, [str(repo_path("Sandbox game"))])
             self.assertEqual(env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"], entry["directory"])
 
     def test_shared_libraries_data_and_external_symlinks_are_not_native_launchers(self):
@@ -1508,8 +1511,9 @@ wait
             self.library.add_existing(game)
 
     def native_binaries(self, game):
-        result = subprocess.run(["bash", "-c", '. "$1/sandbox-game-lib" && native_binaries "$2"', "test",
-                                 str(ROOT), str(game)], capture_output=True, text=True, check=True)
+        result = subprocess.run(["bash", "-c", '. "$1" && native_binaries "$2"', "test",
+                                 str(repo_path("sandbox-game-lib")), str(game)],
+                                capture_output=True, text=True, check=True)
         return [Path(line).name for line in result.stdout.splitlines()]
 
     @staticmethod
@@ -1668,7 +1672,7 @@ has_windows_exe() {
 }
 ''')
         marker = self.home / "sourced"
-        library = core.Library(ROOT / "sandbox-game", helpers, ROOT / "Sandbox game",
+        library = core.Library(repo_path("sandbox-game"), helpers, repo_path("Sandbox game"),
                                home=self.home, config=self.home / "config", data=self.home / "data")
         pairs = [("/games/renpy dotnet windows", "good"), ("/games/bad", "bad"),
                  ("/games/plain", "plain")]
@@ -2119,7 +2123,7 @@ has_windows_exe() {
 
     def test_manager_and_file_manager_launcher_pass_the_same_options(self):
         config = self.home / ".config/sandbox-game"
-        library = core.Library(ROOT / "sandbox-game", ROOT, ROOT / "Sandbox game", home=self.home, config=config)
+        library = core.Library(repo_path("sandbox-game"), ROOT, repo_path("Sandbox game"), home=self.home, config=config)
         game = self.home / "Games/Windows Game"
         game.mkdir(parents=True)
         (game / "Game.exe").write_text("game")
@@ -2132,16 +2136,16 @@ has_windows_exe() {
             "steam=1\nhide_tray=1\ngamescope_frames=1\nmac_vendor=1\n")
         recorded = self.home / "recorded"
         stub = self.home / "sandbox-game"
-        stub.write_text(f'#!/bin/sh\n[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+        stub.write_text(f'#!/bin/sh\n[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\n" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         (self.home / ".local/lib/sandbox-game").mkdir(parents=True)
-        (self.home / ".local/lib/sandbox-game/sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (self.home / ".local/lib/sandbox-game/sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         env = {**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"),
                "SANDBOX_BACKEND": str(stub), "SANDBOX_GAME_NAME": entry["name"],
                "NAUTILUS_SCRIPT_SELECTED_FILE_PATHS": str(game / "Game.exe"), "PATH": "/usr/bin:/bin"}
         env.pop("PROTON_VER", None)
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=env, capture_output=True, text=True, timeout=30)
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         launched = recorded.read_text().splitlines()
         self.assertEqual(launched[-2:], [str(game), "/game/Game.exe"])
@@ -2179,7 +2183,7 @@ has_windows_exe() {
         backend.parent.mkdir()
         backend.write_text("#!/bin/sh\nexit 0\n")
         backend.chmod(0o755)
-        return core.Library(backend, ROOT, ROOT / "Sandbox game", home=self.home,
+        return core.Library(backend, ROOT, repo_path("Sandbox game"), home=self.home,
                             config=self.home / "config", data=self.home / "data", desktop=desktop)
 
     def test_shortcuts_start_the_game_through_the_manager_and_follow_its_name(self):
@@ -2353,7 +2357,7 @@ has_windows_exe() {
 
     def test_shortcuts_quote_the_manager_only_when_they_must(self):
         # Menu editors take a quoted program for a missing one.
-        library = core.Library(self.home / ".local/bin/sandbox-game", ROOT, ROOT / "Sandbox game",
+        library = core.Library(self.home / ".local/bin/sandbox-game", ROOT, repo_path("Sandbox game"),
                                home=self.home, config=self.home / "config", data=self.home / "data")
         entry = library.create("game")
         library.set_shortcut(entry["name"], "menu", True)
@@ -2556,7 +2560,7 @@ has_windows_exe() {
 
     def test_desktop_shortcuts_need_a_desktop_folder_other_than_home(self):
         config = self.home / "xdg-config"
-        library = core.Library(ROOT / "sandbox-game", ROOT, ROOT / "Sandbox game", home=self.home,
+        library = core.Library(repo_path("sandbox-game"), ROOT, repo_path("Sandbox game"), home=self.home,
                                config=config / "sandbox-game", data=self.home / "data")
         entry = library.create("game")
         config.mkdir(exist_ok=True)
@@ -2575,7 +2579,7 @@ has_windows_exe() {
 
     def test_user_dirs_follow_the_library_config_and_never_home_prefixes(self):
         config = self.home / "config-root"
-        library = core.Library(ROOT / "sandbox-game", ROOT, ROOT / "Sandbox game", home=self.home,
+        library = core.Library(repo_path("sandbox-game"), ROOT, repo_path("Sandbox game"), home=self.home,
                                config=config / "sandbox-game")
         config.mkdir()
         (config / "user-dirs.dirs").write_text(
@@ -2601,7 +2605,7 @@ has_windows_exe() {
         record = self.home / "dialog.json"
         env = {**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / ".config"),
                "SANDBOX_DIALOG": str(ROOT / "tests/dialog_recorder.py"), "DIALOG_RECORD": str(record)}
-        result = subprocess.run([str(ROOT / "sandbox-manager"), "--launch", name], env=env,
+        result = subprocess.run([str(repo_path("sandbox-manager")), "--launch", name], env=env,
                                 capture_output=True, text=True, timeout=30)
         return result, json.loads(record.read_text()) if record.exists() else None
 
@@ -2610,7 +2614,7 @@ has_windows_exe() {
         self.assertEqual(result.returncode, 1)
         self.assertEqual(shown[0], "error")
         self.assertIn("no longer exists", shown[-1])
-        library = core.Library(ROOT / "sandbox-game", ROOT, ROOT / "Sandbox game", home=self.home,
+        library = core.Library(repo_path("sandbox-game"), ROOT, repo_path("Sandbox game"), home=self.home,
                                config=self.home / ".config/sandbox-game")
         entry = library.create("Game name")
         result, shown = self.run_launch(entry["name"])
@@ -2620,7 +2624,7 @@ has_windows_exe() {
 
     def test_launch_reports_an_unreadable_log_without_a_traceback(self):
         import runpy
-        module = runpy.run_path(str(ROOT / "sandbox-manager"))
+        module = runpy.run_path(str(repo_path("sandbox-manager")))
         class Library:
             def capture(self, name):
                 return self
@@ -2749,7 +2753,7 @@ has_windows_exe() {
 
     def test_legacy_dialog_response_preserves_security_instead_of_copying_or_clearing_it(self):
         import runpy
-        Preferences = runpy.run_path(str(ROOT / "sandbox-game-dialog"))["Preferences"]
+        Preferences = runpy.run_path(str(repo_path("sandbox-game-dialog")))["Preferences"]
         name = self.library.create("game")["name"]
         defaults = {"separate_uid": "systemd", "seccomp_policy": "allowlist", "seccomp": "log"}
         self.library.save_preferences(name, {"scope": "all", **defaults})
@@ -2872,10 +2876,11 @@ python3 -c 'import os,json; print(json.dumps([os.environ.get(k) for k in
         names = ["game", "Game-2", "a.b_c", "0start", "..hidden", "x", "a--b",
                  "game-", "locks", "-game", "-", "", "game name", "game/other",
                  "game\tother", "@game", "game@", ".", "..", ".locks"]
-        script = '. "$1/sandbox-game-lib" && valid_name "$2"'
+        script = '. "$1" && valid_name "$2"'
         for name in names:
             with self.subTest(name=name):
-                bash = subprocess.run(["bash", "-c", script, "valid_name", str(ROOT), name],
+                bash = subprocess.run(["bash", "-c", script, "valid_name",
+                                       str(repo_path("sandbox-game-lib")), name],
                                       capture_output=True).returncode == 0
                 self.assertEqual(core.valid_name(name), bash)
 

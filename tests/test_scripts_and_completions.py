@@ -22,11 +22,14 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
 SAFE_PATH = "/usr/bin:/bin"
 
 
 def read(name):
-    return (ROOT / name).read_text(encoding="utf-8")
+    return repo_path(name).read_text(encoding="utf-8")
 
 
 def godot_pack(version=(4, 2, 2), fmt=2, files=(), flags=0, at=0):
@@ -120,7 +123,7 @@ class ScriptTestCase(unittest.TestCase):
         game.mkdir(parents=True)
         helpers = home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         return home, game.resolve()
 
     def backend(self):
@@ -196,7 +199,7 @@ class NautilusScriptTests(ScriptTestCase):
         backend, record = self.backend()
 
         prefs = subprocess.run(
-            [str(ROOT / "Sandbox game preferences")],
+            [str(repo_path("Sandbox game preferences"))],
             env=self.script_env(home, SANDBOX_BACKEND=backend,
                                 SANDBOX_GAME_NAME="custom",
                                 SANDBOX_DIALOG=self.dialog(1),
@@ -208,7 +211,7 @@ class NautilusScriptTests(ScriptTestCase):
         record.unlink()
 
         stop = subprocess.run(
-            [str(ROOT / "Stop sandboxed game")],
+            [str(repo_path("Stop sandboxed game"))],
             env=self.script_env(home, SANDBOX_BACKEND=backend,
                                 SANDBOX_GAME_NAME="custom",
                                 SANDBOX_DIALOG=self.dialog(0),
@@ -222,7 +225,7 @@ class NautilusScriptTests(ScriptTestCase):
 
         # Without the override the name still comes from the folder.
         stop = subprocess.run(
-            [str(ROOT / "Stop sandboxed game")],
+            [str(repo_path("Stop sandboxed game"))],
             env=self.script_env(home, SANDBOX_BACKEND=backend,
                                 SANDBOX_DIALOG=self.dialog(0),
                                 NAUTILUS_SCRIPT_SELECTED_FILE_PATHS=str(game) + "\n"),
@@ -246,7 +249,7 @@ class NautilusScriptTests(ScriptTestCase):
         prefs_dir.mkdir(parents=True)
         (prefs_dir / "derived").write_text("virtual_gpu=1\n")
         res = subprocess.run(
-            [str(ROOT / "Sandbox game preferences")],
+            [str(repo_path("Sandbox game preferences"))],
             env=self.script_env(home, SANDBOX_BACKEND=backend,
                                 SANDBOX_DIALOG=str(dialog),
                                 NAUTILUS_SCRIPT_SELECTED_FILE_PATHS=str(game) + "\n"),
@@ -306,8 +309,8 @@ class InstallCleanupTests(ScriptTestCase):
 class SatelliteTests(ScriptTestCase):
     def satellite_copy(self, text=None):
         root = self.base / "root"
-        root.mkdir()
-        script = root / "get-satellite.sh"
+        (root / "scripts").mkdir(parents=True)
+        script = root / "scripts/get-satellite.sh"
         script.write_text(text if text is not None else read("get-satellite.sh"),
                           encoding="utf-8")
         return root, script
@@ -528,7 +531,7 @@ vm.runInContext(source, context);
             self.skipTest("node is unavailable")
         harness = self.base / "harness.js"
         harness.write_text(self.HARNESS, encoding="utf-8")
-        result = subprocess.run(["node", str(harness), str(ROOT / "nwjs-casefold.js")],
+        result = subprocess.run(["node", str(harness), str(repo_path("nwjs-casefold.js"))],
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         got = json.loads(result.stdout)
@@ -685,7 +688,7 @@ class CasefoldBackslashAndAsyncTests(ScriptTestCase):
         harness = self.base / "harness.js"
         harness.write_text(self.HARNESS, encoding="utf-8")
         result = subprocess.run(["node", str(harness),
-                                 str(ROOT / "nwjs-casefold.js")],
+                                 str(repo_path("nwjs-casefold.js"))],
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
@@ -715,7 +718,7 @@ class GodotPackTests(ScriptTestCase):
     """sandbox-godot-pack against packs built here, byte for byte."""
 
     def run_pack(self, folder):
-        return subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-godot-pack"),
+        return subprocess.run([sys.executable, "-I", str(repo_path("sandbox-godot-pack")),
                                str(folder)], capture_output=True, text=True, timeout=30)
 
     def fields(self, folder):
@@ -967,7 +970,7 @@ class GodotPackTests(ScriptTestCase):
         # pack counts as shipping one. Too many files in the folder to look
         # through count as shipping it, too.
         import importlib.machinery, importlib.util
-        loader = importlib.machinery.SourceFileLoader("godot_pack_tool", str(ROOT / "sandbox-godot-pack"))
+        loader = importlib.machinery.SourceFileLoader("godot_pack_tool", str(repo_path("sandbox-godot-pack")))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         tool = importlib.util.module_from_spec(spec)
         loader.exec_module(tool)
@@ -1524,7 +1527,7 @@ class SharedLibTests(ScriptTestCase):
     """sandbox-game-lib, sourced as the scripts that share it source it."""
 
     def lib(self, body, *args, cwd=None, env=None):
-        script = f'. {shlex.quote(str(ROOT / "sandbox-game-lib"))}\n' + body
+        script = f'. {shlex.quote(str(repo_path("sandbox-game-lib")))}\n' + body
         return subprocess.run(["bash", "-c", script, "lib", *args], cwd=cwd,
                               env=env or {**os.environ, "HOME": str(self.base)},
                               capture_output=True, text=True, timeout=30)
@@ -1532,7 +1535,7 @@ class SharedLibTests(ScriptTestCase):
     def bound(self, home, *argv):
         result = subprocess.run(
             ["bash", "-c", '. "$1"; shift; bound_capture "$@"; printf %s "$BOUND"',
-             "bound", str(ROOT / "sandbox-game-lib"), *argv],
+             "bound", str(repo_path("sandbox-game-lib")), *argv],
             env={**os.environ, "HOME": str(home), "PATH": SAFE_PATH},
             capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1910,7 +1913,7 @@ class SharedLibTests(ScriptTestCase):
 
     def lib_capped(self, body, *args, limit=512 << 20, timeout=5):
         """Run BODY as the library does, in a process capped and killed whole."""
-        script = f". {shlex.quote(str(ROOT / 'sandbox-game-lib'))}\n" + body
+        script = f". {shlex.quote(str(repo_path('sandbox-game-lib')))}\n" + body
 
         def cap():
             resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
@@ -1987,7 +1990,7 @@ class SharedLibTests(ScriptTestCase):
         # is beside the real file, not inside a folder named after it.
         libdir = self.base / "lib"
         libdir.mkdir()
-        shutil.copy(ROOT / "sandbox-game-lib", libdir / "sandbox-game-lib")
+        shutil.copy(repo_path("sandbox-game-lib"), libdir / "sandbox-game-lib")
         helper = self.write_exec(libdir / "sandbox-uid", "#!/bin/sh\nexit 0\n")
         result = subprocess.run(
             ["bash", "-c", 'source sandbox-game-lib; printf "%s\\n" "$SANDBOX_UID_HELPER"'],
@@ -2006,7 +2009,7 @@ class SharedLibTests(ScriptTestCase):
         result = subprocess.run(
             ["bash", "--posix", "-c",
              '. "$1"; NAME=game; prefs_save \'{"scope":"game"}\'; echo SURVIVED',
-             "prefs", str(ROOT / "sandbox-game-lib")],
+             "prefs", str(repo_path("sandbox-game-lib"))],
             env={**os.environ, "HOME": str(home),
                  "XDG_CONFIG_HOME": str(home / ".config")},
             capture_output=True, text=True, timeout=30)
@@ -2025,7 +2028,7 @@ class SharedLibTests(ScriptTestCase):
         def save(response):
             return subprocess.run(
                 ["bash", "-c", '. "$1"; NAME=game; prefs_save "$2"',
-                 "prefs", str(ROOT / "sandbox-game-lib"), json.dumps(response)],
+                 "prefs", str(repo_path("sandbox-game-lib")), json.dumps(response)],
                 env={**os.environ, "HOME": str(home),
                      "XDG_CONFIG_HOME": str(home / ".config")},
                 capture_output=True, text=True, timeout=30)
@@ -2078,7 +2081,7 @@ class FailedLaunchLogTests(ScriptTestCase):
 
     def failing_launch(self, home, game, backend, dialog):
         return subprocess.run(
-            [str(ROOT / "Sandbox game")],
+            [str(repo_path("Sandbox game"))],
             env=self.script_env(home, SANDBOX_BACKEND=str(backend),
                                 SANDBOX_DIALOG=str(dialog),
                                 NAUTILUS_SCRIPT_SELECTED_FILE_PATHS=str(game) + "\n"),
@@ -2188,8 +2191,9 @@ class InstallAdminModeTests(ScriptTestCase):
         checkout = self.base / "checkout"
         checkout.mkdir()
         shutil.copy2(ROOT / "install.sh", checkout / "install.sh")
-        shutil.copy2(ROOT / "sandbox-game", checkout / "sandbox-game")
-        shutil.copy2(ROOT / "sandbox-game-lib", checkout / "sandbox-game-lib")
+        (checkout / "src").mkdir()
+        shutil.copy2(repo_path("sandbox-game"), checkout / "src/sandbox-game")
+        shutil.copy2(repo_path("sandbox-game-lib"), checkout / "src/sandbox-game-lib")
         home = self.base / "home"
         home.mkdir()
         self.sound_server_present(home)

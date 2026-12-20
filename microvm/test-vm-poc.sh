@@ -9,7 +9,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$DIR/.." && pwd)"
 SUP="$DIR/sandbox-vm-supervisor"
-UID_HELPER="$ROOT/sandbox-uid"
+UID_HELPER="$ROOT/src/security/sandbox-uid"
 
 GPU_ARGS=()
 SOMMELIER=""

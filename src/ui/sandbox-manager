@@ -22,16 +22,22 @@ def load_module(name, path):
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
-HELPERS = HERE if (HERE / "sandbox-manager-lib.py").exists() else Path.home() / ".local/lib/sandbox-game"
-core = load_module("sandbox_manager_core", HELPERS / "sandbox-manager-lib.py")
-dialogs = load_module("sandbox_manager_dialogs", HELPERS / "sandbox-game-dialog")
+if (HERE / "sandbox-manager-lib.py").exists():
+    HELPERS = HERE.parent if (HERE.parent / "sandbox-game-lib").exists() else HERE
+    UI_HELPERS = HERE
+else:
+    HELPERS = UI_HELPERS = Path.home() / ".local/lib/sandbox-game"
+core = load_module("sandbox_manager_core", UI_HELPERS / "sandbox-manager-lib.py")
+dialogs = load_module("sandbox_manager_dialogs", UI_HELPERS / "sandbox-game-dialog")
 
 
 def make_library():
-    backend = HERE / "sandbox-game"
+    backend = HELPERS / "sandbox-game"
     if not backend.exists():
         backend = Path.home() / ".local/bin/sandbox-game"
-    launcher = HERE / "Sandbox game"
+    launcher = HELPERS.parent / "desktop/nautilus/Sandbox game"
+    if not launcher.exists():
+        launcher = HERE / "Sandbox game"
     if not launcher.exists():
         launcher = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") \
             / "nautilus/scripts/Sandbox game"
@@ -40,7 +46,7 @@ def make_library():
 
 def show(mode, title, text):
     """TEXT in a sandbox-game-dialog window, or a notification without one."""
-    command = [os.environ.get("SANDBOX_DIALOG") or str(HELPERS / "sandbox-game-dialog"), mode, "--title=" + title]
+    command = [os.environ.get("SANDBOX_DIALOG") or str(UI_HELPERS / "sandbox-game-dialog"), mode, "--title=" + title]
     # A log is read from stdin, and may be long; a message is an argument.
     if mode != "log":
         command.append("--text=" + text)

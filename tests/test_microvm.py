@@ -19,12 +19,15 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
 INITRAMFS_BIN = ROOT / "microvm" / "sandbox-vm-initramfs"
 SUPERVISOR_BIN = ROOT / "microvm" / "sandbox-vm-supervisor"
 AGENT_BIN = ROOT / "microvm" / "sandbox-vm-guest-agent"
-SANDBOX_GAME = ROOT / "sandbox-game"
-SANDBOX_ATTACH = ROOT / "sandbox-attach"
-SANDBOX_LIB = ROOT / "sandbox-game-lib"
+SANDBOX_GAME = repo_path("sandbox-game")
+SANDBOX_ATTACH = repo_path("sandbox-attach")
+SANDBOX_LIB = repo_path("sandbox-game-lib")
 
 
 def load_script(name, path):
@@ -337,7 +340,7 @@ class ConfinementCommandTests(unittest.TestCase):
 
     def test_vmm_seccomp_profile_blocks_userns_and_ptrace(self):
         r = subprocess.run(
-            [str(ROOT / "sandbox-seccomp"), "--vmm", sys.executable, "-c",
+            [str(repo_path("sandbox-seccomp")), "--vmm", sys.executable, "-c",
              "import ctypes, errno; libc = ctypes.CDLL(None, use_errno=True); "
              "assert libc.unshare(0x10000000) == -1 and ctypes.get_errno() == errno.EPERM; "
              "assert libc.ptrace(0, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM"],
@@ -951,7 +954,7 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
                 self.assertIn(expected, r.stderr)
 
             # Align dialog and prefs_save bounds (512M..1024G).
-            dialog = load_script("sandbox_game_dialog_bounds", ROOT / "sandbox-game-dialog")
+            dialog = load_script("sandbox_game_dialog_bounds", repo_path("sandbox-game-dialog"))
             self.assertIsNotNone(dialog.vm_memory_error("256M"))
             self.assertIsNotNone(dialog.vm_memory_error("2048G"))
             self.assertIsNone(dialog.vm_memory_error("512M"))
@@ -1014,7 +1017,7 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             sg.write_text(src)
             sg.chmod(0o755)
             for helper_name in ("sandbox-game-lib", "sandbox-landlock", "sandbox-seccomp"):
-                (bindir / helper_name).symlink_to(ROOT / helper_name)
+                (bindir / helper_name).symlink_to(repo_path(helper_name))
             args_out = base / "sup-args.json"
             sup = bindir / "microvm" / "sandbox-vm-supervisor"
             sup.write_text(
@@ -1105,7 +1108,7 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             sg.write_text(src)
             sg.chmod(0o755)
             for helper_name in ("sandbox-game-lib", "sandbox-landlock", "sandbox-seccomp"):
-                (bindir / helper_name).symlink_to(ROOT / helper_name)
+                (bindir / helper_name).symlink_to(repo_path(helper_name))
             sup = bindir / "microvm" / "sandbox-vm-supervisor"
             sup.write_text("#!/bin/sh\nexit 0\n")
             sup.chmod(0o755)
@@ -1164,7 +1167,7 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             sg.write_text(src)
             sg.chmod(0o755)
             for helper_name in ("sandbox-game-lib", "sandbox-landlock", "sandbox-seccomp", "sandbox-uid"):
-                (bindir / helper_name).symlink_to(ROOT / helper_name)
+                (bindir / helper_name).symlink_to(repo_path(helper_name))
 
             log_file = base / "fusermount.log"
             stubs = base / "stubs"

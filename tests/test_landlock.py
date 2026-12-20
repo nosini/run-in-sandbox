@@ -20,11 +20,14 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
 
 
 def load_landlock():
     # A script without .py, so spelled out; no bytecode left next to it.
-    loader = SourceFileLoader("sandbox_landlock", str(ROOT / "sandbox-landlock"))
+    loader = SourceFileLoader("sandbox_landlock", str(repo_path("sandbox-landlock")))
     module = importlib.util.module_from_spec(
         importlib.util.spec_from_loader(loader.name, loader))
     sys.dont_write_bytecode, saved = True, sys.dont_write_bytecode
@@ -365,7 +368,7 @@ signal.signal(signal.SIGPIPE, signal.SIG_IGN)
 module.finish(signal.SIGPIPE)
 """
         result = subprocess.run([sys.executable, "-I", "-c", code,
-                                 str(ROOT / "sandbox-landlock")],
+                                 str(repo_path("sandbox-landlock"))],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, -signal.SIGPIPE, result.stderr)
 
@@ -405,7 +408,7 @@ class AttachServeTests(unittest.TestCase):
     def start_serve(self, base, outside, timeout):
         return subprocess.Popen(
             [sys.executable, "-I", "-c", SERVE_WRAPPER,
-             str(ROOT / "sandbox-landlock"), str(base), outside, str(timeout)],
+             str(repo_path("sandbox-landlock")), str(base), outside, str(timeout)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def stop_serve(self, process):
@@ -563,7 +566,7 @@ class WithoutLandlockTests(unittest.TestCase):
             code = f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')"
             result = subprocess.run(
                 [sys.executable, "-I", "-c", FAKE_ABI_WRAPPER,
-                 str(ROOT / "sandbox-landlock"), "--attach", str(base), "--",
+                 str(repo_path("sandbox-landlock")), "--attach", str(base), "--",
                  sys.executable, "-I", "-c", code],
                 capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -656,7 +659,7 @@ print(json.dumps({name: [signal(pid), environ(pid)] + ([memory(pid)] if name == 
 
 
 def landlock_abi():
-    result = subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-landlock"), "--abi"],
+    result = subprocess.run([sys.executable, "-I", str(repo_path("sandbox-landlock")), "--abi"],
                             capture_output=True, text=True, timeout=10)
     return int(result.stdout.strip() or 0)
 
@@ -671,7 +674,7 @@ class RunningStarter(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
         self.starter = subprocess.Popen(
-            [sys.executable, "-I", "-c", STARTER_WRAPPER, str(ROOT / "sandbox-landlock"),
+            [sys.executable, "-I", "-c", STARTER_WRAPPER, str(repo_path("sandbox-landlock")),
              "--rw", "/", "--attach", str(self.base), "--",
              sys.executable, "-I", "-c", GAME, str(self.base)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -781,7 +784,7 @@ class AttachDomainTests(RunningStarter):
             "            sys.argv[2], sys.argv[3]]\n"
             "module['main']()\n")
         status, out = self.run_in(LANDLOCK.WINDOWS_SOCKET, restricted,
-                                  str(ROOT / "sandbox-landlock"), PROBE,
+                                  str(repo_path("sandbox-landlock")), PROBE,
                                   json.dumps({"native": native, "windows": windows,
                                               "windows_starter": self.windows_starter}))
         self.assertEqual(status, 0)
@@ -804,7 +807,7 @@ class AttachDomainTests(RunningStarter):
         self.assertFalse(Path(f"/proc/{self.game}").exists())
 
 
-ATTACH = (ROOT / "sandbox-attach").read_text()
+ATTACH = (repo_path("sandbox-attach")).read_text()
 CLIENT = ATTACH.split("\nread -r -d '' CLIENT <<'EOF' || true\n", 1)[1].split("\nEOF\n", 1)[0]
 # Which of stdin, stdout and stderr are a terminal, then a line from stdin.
 TTY_CHECK = ['/bin/sh', '-c', 'for f in 0 1 2; do if [ -t $f ]; then echo "$f tty"; '
@@ -1017,7 +1020,7 @@ class EarlySignalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             starter = subprocess.Popen(
-                [sys.executable, "-I", "-c", EARLY_SIGNAL_WRAPPER, str(ROOT / "sandbox-landlock"),
+                [sys.executable, "-I", "-c", EARLY_SIGNAL_WRAPPER, str(repo_path("sandbox-landlock")),
                  "--rw", "/", "--attach", str(base), "--",
                  sys.executable, "-I", "-c", GAME, str(base)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -1061,7 +1064,7 @@ class EarlySignalTests(unittest.TestCase):
                 )
                 out = base / "fds.json"
                 res = subprocess.run(
-                    [str(ROOT / "sandbox-landlock"), "--rw", "/", "--attach", str(base), "--",
+                    [str(repo_path("sandbox-landlock")), "--rw", "/", "--attach", str(base), "--",
                      sys.executable, "-I", "-c", probe, str(out)],
                     pass_fds=(fd,), stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
@@ -1075,7 +1078,7 @@ class EarlySignalTests(unittest.TestCase):
 
 def has_unix_connect():
     res = subprocess.run(
-        [str(ROOT / "sandbox-landlock"), "--has-unix-connect"],
+        [str(repo_path("sandbox-landlock")), "--has-unix-connect"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return res.returncode == 0
 
@@ -1083,7 +1086,7 @@ def has_unix_connect():
 class UnixConnectOnlyTests(unittest.TestCase):
     def test_rejects_conflicting_unix_connect_modes(self):
         res = subprocess.run(
-            [str(ROOT / "sandbox-landlock"),
+            [str(repo_path("sandbox-landlock")),
              "--unix-connect-where-writable", "--unix-connect-only",
              "--rw", "/", "--", "/bin/true"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1132,7 +1135,7 @@ class UnixConnectOnlyTests(unittest.TestCase):
             )
             rw_file = rw_share / "marker.txt"
             res = subprocess.run(
-                [str(ROOT / "sandbox-landlock"),
+                [str(repo_path("sandbox-landlock")),
                  "--require", "fs,scope,unix",
                  "--unix-connect-only",
                  "--ro", "/usr", "--ro", "/lib", "--ro", "/lib64", "--ro", "/etc",
@@ -1155,7 +1158,7 @@ class UnixConnectOnlyTests(unittest.TestCase):
             # Contrast: --unix-connect-where-writable permits sockets in --rw,
             # proving the test distinguishes the two modes.
             res_w = subprocess.run(
-                [str(ROOT / "sandbox-landlock"),
+                [str(repo_path("sandbox-landlock")),
                  "--require", "fs,scope,unix",
                  "--unix-connect-where-writable",
                  "--ro", "/usr", "--ro", "/lib", "--ro", "/lib64", "--ro", "/etc",

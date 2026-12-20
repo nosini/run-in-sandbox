@@ -10,10 +10,42 @@
 
 CFGDIR="${XDG_CONFIG_HOME:-$HOME/.config}/sandbox-game"
 
+# Resolve a private helper by name: first beside this library (without
+# dereferencing a symlinked sandbox-game-lib, so tests and installed helper
+# dirs stay isolated), then in this checkout's src/ subdirectories and repo
+# root, then in ~/.local/lib/sandbox-game.
+sandbox_helper() {
+    local name="$1" lib_dir repo_root sub
+    lib_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    if [ -e "$lib_dir/$name" ]; then
+        printf '%s\n' "$lib_dir/$name"; return 0
+    fi
+    if [ "$(basename -- "$lib_dir")" = src ]; then
+        for sub in security ui engines engines/nwjs; do
+            if [ -e "$lib_dir/$sub/$name" ]; then
+                printf '%s\n' "$lib_dir/$sub/$name"; return 0
+            fi
+        done
+        repo_root="$(dirname -- "$lib_dir")"
+        for sub in "" keys; do
+            if [ -e "$repo_root/${sub:+$sub/}$name" ]; then
+                printf '%s\n' "$repo_root/${sub:+$sub/}$name"; return 0
+            fi
+        done
+    fi
+    if [ -e "$HOME/.local/lib/sandbox-game/$name" ]; then
+        printf '%s\n' "$HOME/.local/lib/sandbox-game/$name"; return 0
+    fi
+    return 1
+}
+
 # All file-manager dialogs use one host-side GTK helper. An explicit override
 # also lets tests record requests without needing a desktop session.
 dialog() {
-    local helper="${SANDBOX_DIALOG:-$(dirname "$(realpath -- "${BASH_SOURCE[0]}")")/sandbox-game-dialog}"
+    local helper="${SANDBOX_DIALOG:-}"
+    if [ -z "$helper" ]; then
+        helper="$(sandbox_helper sandbox-game-dialog || true)"
+    fi
     [ -x "$helper" ] || helper="$HOME/.local/lib/sandbox-game/sandbox-game-dialog"
     [ -x "$helper" ] || { echo "sandbox-game-dialog not found; run install.sh" >&2; return 2; }
     "$helper" "$@"
@@ -678,9 +710,10 @@ is_kirikiri() {                                # $1 = dir
     [ -n "$(find "$dir" -maxdepth 1 -type f -iname '*.xp3' -print -quit 2>/dev/null || true)" ]
 }
 
-# Beside this library, as sandbox-godot-pack is, and run with python3 -I.
-# $SANDBOX_KIRIKIRI_PREP overrides it for tests and checkouts.
-SANDBOX_KIRIKIRI_PREP="${SANDBOX_KIRIKIRI_PREP:-$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/sandbox-kirikiri-prep}"
+# Beside this library (or under src/engines/ in a checkout), as
+# sandbox-godot-pack is, and run with python3 -I. $SANDBOX_KIRIKIRI_PREP
+# overrides it for tests and checkouts.
+SANDBOX_KIRIKIRI_PREP="${SANDBOX_KIRIKIRI_PREP:-$(sandbox_helper sandbox-kirikiri-prep || true)}"
 if [ ! -f "$SANDBOX_KIRIKIRI_PREP" ]; then
     if [ -f "$HOME/.local/lib/sandbox-game/sandbox-kirikiri-prep" ]; then
         SANDBOX_KIRIKIRI_PREP="$HOME/.local/lib/sandbox-game/sandbox-kirikiri-prep"
@@ -1003,9 +1036,10 @@ renpy_sdk_for() {                              # $1 = game dir -> SDK folder
 # directory; the runtime templates are found under the same folders as the
 # other runtimes.
 
-# Beside this library, as sandbox-uid is, and installed 644: run it with
-# python3 -I. $SANDBOX_GODOT_PACK overrides it for tests and checkouts.
-SANDBOX_GODOT_PACK="${SANDBOX_GODOT_PACK:-$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/sandbox-godot-pack}"
+# Beside this library (or under src/engines/ in a checkout), as sandbox-uid is,
+# and installed 644: run it with python3 -I. $SANDBOX_GODOT_PACK overrides it
+# for tests and checkouts.
+SANDBOX_GODOT_PACK="${SANDBOX_GODOT_PACK:-$(sandbox_helper sandbox-godot-pack || true)}"
 if [ ! -f "$SANDBOX_GODOT_PACK" ]; then
     if [ -f "$HOME/.local/lib/sandbox-game/sandbox-godot-pack" ]; then
         SANDBOX_GODOT_PACK="$HOME/.local/lib/sandbox-game/sandbox-godot-pack"

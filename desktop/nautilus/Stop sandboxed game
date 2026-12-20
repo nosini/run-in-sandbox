@@ -12,6 +12,10 @@ set -uo pipefail
 
 SANDBOX="${SANDBOX_BACKEND:-$HOME/.local/bin/sandbox-game}"
 [ -x "$SANDBOX" ] || SANDBOX="$(command -v sandbox-game || true)"
+if [ -z "$SANDBOX" ]; then
+    _nautilus_root="$(dirname -- "$(dirname -- "$(dirname -- "$(realpath -- "$0")")")")"
+    [ -x "$_nautilus_root/src/sandbox-game" ] && SANDBOX="$_nautilus_root/src/sandbox-game"
+fi
 msg() { dialog info --text="$1" 2>/dev/null || notify-send -- "sandbox-game" "$1" 2>/dev/null || true; }
 die() {
     printf '%s\n' "$1" >&2
@@ -26,7 +30,7 @@ SANDBOX="$(realpath -- "$SANDBOX" 2>/dev/null)" \
     || die "sandbox-game not found in ~/.local/bin or PATH."
 LIB="$(dirname -- "$SANDBOX")/sandbox-game-lib"
 [ -f "$LIB" ] || LIB="$HOME/.local/lib/sandbox-game/sandbox-game-lib"
-# shellcheck source=sandbox-game-lib
+# shellcheck source=../../src/sandbox-game-lib
 . "$LIB" 2>/dev/null || die "sandbox-game-lib not found (run install.sh):"$'\n'"$LIB"
 
 # A path argument is taken as it is, newlines and all. The environment

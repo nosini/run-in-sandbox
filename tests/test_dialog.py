@@ -11,7 +11,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE = runpy.run_path(str(ROOT / "sandbox-game-dialog"))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
+MODULE = runpy.run_path(str(repo_path("sandbox-game-dialog")))
 Preferences = MODULE["Preferences"]
 
 
@@ -861,7 +864,7 @@ class PreferencePolicyTests(unittest.TestCase):
                    "10.0.0.1:90-80", "nas.local", "10.0.0.1:443/sctp", "[10.0.0.1]:80", "224.0.0.1"]
         for sample in samples:
             with self.subTest(sample=sample):
-                launcher = subprocess.run([str(ROOT / "sandbox-game"), "--net", "--allow-lan", sample,
+                launcher = subprocess.run([str(repo_path("sandbox-game")), "--net", "--allow-lan", sample,
                                            "--print-name", "/"], capture_output=True, text=True)
                 self.assertEqual(MODULE["lan_error"](sample) is None, launcher.returncode == 0,
                                  launcher.stderr)
@@ -871,7 +874,7 @@ class PreferencePolicyTests(unittest.TestCase):
                    "a.example 10.0.0.1", "10.0.0.1 -a", "10.0.0.1 a..b", "10.0.0.1 a/b"]
         for sample in samples:
             with self.subTest(sample=sample):
-                launcher = subprocess.run([str(ROOT / "sandbox-game"), "--add-host", sample,
+                launcher = subprocess.run([str(repo_path("sandbox-game")), "--add-host", sample,
                                            "--print-name", "/"], capture_output=True, text=True)
                 self.assertEqual(MODULE["hosts_error"](sample) is None, launcher.returncode == 0,
                                  launcher.stderr)
@@ -1377,7 +1380,7 @@ sys.exit(main())
             with self.subTest(errors=errors):
                 env = {**os.environ, "PYTHONIOENCODING": "utf-8:" + errors}
                 result = subprocess.run(
-                    [sys.executable, "-c", script, str(Path(__file__).resolve().parents[1] / "sandbox-game-dialog")],
+                    [sys.executable, "-c", script, str(repo_path("sandbox-game-dialog"))],
                     input=b"caf\xe9\nUTF-8: caf\xc3\xa9\n", capture_output=True, env=env, timeout=5, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
                 self.assertIn(b"window opened and closed", result.stdout)

@@ -5,7 +5,7 @@ syscall a game is not known to need, on top of the default denylist. It is
 opt-in; the denylist alone stays the default. The README's
 "Kernel attack surface and resource limits" says what it does for a player;
 this records how it was built, what has run under it and what has not.
-The list itself, with a reason for each group, is in `sandbox-seccomp`.
+The list itself, with a reason for each group, is in `src/security/sandbox-seccomp`.
 
 ## How it is put together
 

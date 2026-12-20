@@ -23,7 +23,11 @@ from io import BytesIO
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-UNPACK = ROOT / "sandbox-evb-unpack"
+import sys
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
+UNPACK = repo_path("sandbox-evb-unpack")
 
 loader = importlib.machinery.SourceFileLoader("sandbox_evb_unpack", str(UNPACK))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -531,13 +535,13 @@ class DetectionTests(unittest.TestCase):
         self.base = Path(tmp.name)
 
     def lib(self, body, *args):
-        script = f". {shlex.quote(str(ROOT / 'sandbox-game-lib'))}\n" + body
+        script = f". {shlex.quote(str(repo_path('sandbox-game-lib')))}\n" + body
         return subprocess.run(["bash", "-c", script, "lib", *args], capture_output=True, text=True,
                               env={**os.environ, "HOME": str(self.base)}, timeout=60)
 
     def lib_capped(self, body, *args, limit=512 << 20, timeout=5):
         """Run BODY as the library does, in a process capped and killed whole."""
-        script = f". {shlex.quote(str(ROOT / 'sandbox-game-lib'))}\n" + body
+        script = f". {shlex.quote(str(repo_path('sandbox-game-lib')))}\n" + body
 
         def cap():
             resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
@@ -669,7 +673,7 @@ class DetectionTests(unittest.TestCase):
             out.write(b"MZ.enigma1\n")
             out.truncate(3 << 30)
         result = subprocess.run(
-            ["bash", "-c", f". {shlex.quote(str(ROOT / 'sandbox-game-lib'))}\n"
+            ["bash", "-c", f". {shlex.quote(str(repo_path('sandbox-game-lib')))}\n"
              'ulimit -v 1048576; is_evb_nwapp "$1"; echo "rc=$?"', "lib", str(exe)],
             capture_output=True, text=True, timeout=120, env={**os.environ, "HOME": str(self.base)})
         self.assertEqual(result.stdout, "rc=1\n", result.stderr)
@@ -713,7 +717,7 @@ class LauncherTests(unittest.TestCase):
         helpers = self.home / ".local/lib/sandbox-game"
         helpers.mkdir(parents=True)
         for name in ("sandbox-game-lib", "sandbox-evb-unpack"):
-            (helpers / name).symlink_to(ROOT / name)
+            (helpers / name).symlink_to(repo_path(name))
         self.game = self.home / "Packed"
         self.game.mkdir()
         (self.game / "Game.exe").write_bytes(evb_exe([folder("%DEFAULT FOLDER%",
@@ -735,7 +739,7 @@ printf '%s\\0' "$@" > {shlex.quote(str(self.record))}
                "XDG_CONFIG_HOME": str(self.home / ".config"), "NWJS_DIR": str(self.nwjs),
                "SANDBOX_BACKEND": str(self.backend), "SANDBOX_DIALOG": "/bin/false",
                "NAUTILUS_SCRIPT_SELECTED_FILE_PATHS": f"{selection}\n"}
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=env, stdin=subprocess.DEVNULL,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=env, stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         return self.record.read_bytes().split(b"\0")[:-1]

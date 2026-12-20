@@ -24,7 +24,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-PREP = ROOT / "sandbox-kirikiri-prep"
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
+PREP = repo_path("sandbox-kirikiri-prep")
 
 
 def read_text(path):
@@ -409,7 +412,7 @@ class KiriKiriPrepTests(unittest.TestCase):
         self.assertEqual(self.prepare(), str(self.game))
 
     def test_launcher_runs_the_folder_the_prep_names(self):
-        game = read_text(ROOT / "sandbox-game")
+        game = read_text(repo_path("sandbox-game"))
         self.assertIn('dir="$(python3 -I "$prep" --install /kirikiri-install -- /game)"', game)
 
     # ---- writing inside a sandbox the game has written to ----------------------

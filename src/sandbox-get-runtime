@@ -376,8 +376,12 @@ def find_lib():
 
 
 def find_helper_file(name):
-    for folder in (Path(os.path.realpath(__file__)).parent,
-                   Path.home() / ".local/lib/sandbox-game"):
+    here = Path(os.path.realpath(__file__)).parent
+    folders = [here]
+    if here.name == "src":
+        folders.append(here.parent / "keys")
+    folders.append(Path.home() / ".local/lib/sandbox-game")
+    for folder in folders:
         if (folder / name).is_file():
             return folder / name
     raise Failure(f"{name} not found; run install.sh")

@@ -9,6 +9,9 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
 
 WRAPPER = """
 import runpy, sys
@@ -91,7 +94,7 @@ while True:
 class PrivateX11ServerTests(unittest.TestCase):
     def launch(self, base, server, game):
         return subprocess.Popen(
-            [sys.executable, '-I', '-c', WRAPPER, str(ROOT / 'sandbox-landlock'), str(base),
+            [sys.executable, '-I', '-c', WRAPPER, str(repo_path('sandbox-landlock')), str(base),
              sys.executable, '-I', '-c', server, str(base), 'crash' if game == 'wait' else 'stay',
              '--', sys.executable, '-I', '-c', GAME, str(base), game],
             env={**os.environ, 'DISPLAY': ':999'}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

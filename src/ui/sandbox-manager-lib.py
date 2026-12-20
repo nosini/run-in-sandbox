@@ -199,6 +199,25 @@ class Library:
         self.download_processes, self.downloads_stopped = set(), False
         self.download_lock = threading.Lock()
 
+    def helper(self, name):
+        """Resolve a private helper from self.helpers: flat (installed or test
+        dir) first, then the checkout subdirectories under src/."""
+        for candidate in (
+            self.helpers / name,
+            self.helpers / "src" / name,
+            self.helpers / "src/ui" / name,
+            self.helpers / "src/engines" / name,
+            self.helpers / "src/engines/nwjs" / name,
+            self.helpers / "src/security" / name,
+            self.helpers / "ui" / name,
+            self.helpers / "engines" / name,
+            self.helpers / "engines/nwjs" / name,
+            self.helpers / "security" / name,
+        ):
+            if candidate.exists():
+                return candidate
+        return self.helpers / name
+
     def capture(self, name):
         if not valid_name(name):
             raise ValueError("Invalid sandbox name")
@@ -372,8 +391,9 @@ class Library:
         """sandbox-game's own names for FOLDERS: derive_name, NAME_MAP and all."""
         if not folders:
             return []
-        result = subprocess.run(["bash", "-c", '. "$1/sandbox-game-lib" && derive_names', "names",
-                                 str(self.helpers)], input=b"".join(os.fsencode(f) + b"\0" for f in folders),
+        result = subprocess.run(["bash", "-c", '. "$1" && derive_names', "names",
+                                 str(self.helper("sandbox-game-lib"))],
+                                input=b"".join(os.fsencode(f) + b"\0" for f in folders),
                                 capture_output=True, check=True, timeout=60)
         names = [os.fsdecode(name) for name in result.stdout.split(b"\0")[:-1]]
         if len(names) != len(folders):
@@ -437,7 +457,7 @@ class Library:
             return [], {}
         # The map in sandbox-game-lib and Bash's locale affect derive_name.
         locale = [os.environ.get(var) for var in ("LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE")]
-        rules = self.fingerprint([self.helpers / "sandbox-game-lib"], json.dumps(locale).encode()).hex()
+        rules = self.fingerprint([self.helper("sandbox-game-lib")], json.dumps(locale).encode()).hex()
         known = cache.get("names") if cache.get("rules") == rules else None
         if not isinstance(known, dict):
             known = {}
@@ -871,7 +891,7 @@ class Library:
     def icon(self, entry):
         sources, roots = self.icon_files(entry)
         fingerprint = []
-        helper = self.helpers / "sandbox-game-icon"
+        helper = self.helper("sandbox-game-icon")
         try:
             info = helper.stat()
             fingerprint.append([str(helper), info.st_size, info.st_mtime_ns])
@@ -982,10 +1002,10 @@ class Library:
     def detection_files(self):
         """Inputs shared by the batch. Follow the runtime search paths in
         sandbox-game-lib, including unpacked SDKs and explicit overrides."""
-        yield self.helpers / "sandbox-game-lib"
+        yield self.helper("sandbox-game-lib")
         for var, helper in (("SANDBOX_GODOT_PACK", "sandbox-godot-pack"),
                             ("SANDBOX_KIRIKIRI_PREP", "sandbox-kirikiri-prep")):
-            yield Path(os.environ.get(var) or self.helpers / helper)
+            yield Path(os.environ.get(var) or self.helper(helper))
         home = Path.home()
         data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
         yield data / "kirikiri/krkrsdl3"
@@ -1134,7 +1154,7 @@ class Library:
         # take the next pair. Its status is read afterwards: -e is ignored
         # in a condition, however it is set inside the subshell.
         script = r'''
-. "$1/sandbox-game-lib" || exit 1
+. "$1" || exit 1
 while IFS= read -r -d '' selection && IFS= read -r -d '' name; do
     (
         set -e
@@ -1155,7 +1175,7 @@ while IFS= read -r -d '' selection && IFS= read -r -d '' name; do
 done
 '''
         result = subprocess.run(
-            ["bash", "-c", script, "describe", str(self.helpers)],
+            ["bash", "-c", script, "describe", str(self.helper("sandbox-game-lib"))],
             input=b"".join(os.fsencode(field) + b"\0"
                            for pair in pairs for field in pair),
             check=True, capture_output=True, timeout=20 * len(pairs))
@@ -1266,9 +1286,9 @@ done
         """Run sandbox-game-lib code, so preferences mean what they do in the file manager."""
         if name is not None:
             self.capture(name)
-        script = ('set -uo pipefail\n. "$1/sandbox-game-lib"\n'
+        script = ('set -uo pipefail\n. "$1"\n'
                   'CFGDIR="$2" NAME="$3" SANDBOX="$4"\nshift 4\n' + function)
-        return subprocess.run(["bash", "-c", script, "shared", str(self.helpers), str(self.config), name or "",
+        return subprocess.run(["bash", "-c", script, "shared", str(self.helper("sandbox-game-lib")), str(self.config), name or "",
                                str(self.backend), *args], stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, errors="replace", timeout=20)
 

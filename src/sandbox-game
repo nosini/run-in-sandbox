@@ -195,13 +195,22 @@ fi
 VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"
 
 # Helpers -- sandbox-seccomp, sandbox-landlock, sandbox-game-lib -- are looked
-# for beside this script (a checkout of the repo), then where install.sh puts
-# them, then on PATH.
+# for in this checkout (beside this script, in src/{security,ui,engines}, or at
+# the repo root for microvm/virtual-gpu/keys), then where install.sh puts them,
+# then on PATH.
 helper() {
-    local d
-    for d in "$(dirname "$(realpath -- "$0")")" "$HOME/.local/lib/sandbox-game"; do
+    local d here repo sub
+    here="$(dirname "$(realpath -- "$0")")"
+    for d in "$here" "$here/security" "$here/ui" "$here/engines" "$here/engines/nwjs"; do
         [ -e "$d/$1" ] && { printf '%s\n' "$d/$1"; return 0; }
     done
+    if [ "$(basename -- "$here")" = src ]; then
+        repo="$(dirname -- "$here")"
+        for sub in "" keys; do
+            [ -e "$repo/${sub:+$sub/}$1" ] && { printf '%s\n' "$repo/${sub:+$sub/}$1"; return 0; }
+        done
+    fi
+    [ -e "$HOME/.local/lib/sandbox-game/$1" ] && { printf '%s\n' "$HOME/.local/lib/sandbox-game/$1"; return 0; }
     # Names containing / must not fall through to command -v, which resolves
     # them relative to the current working directory instead of PATH.
     [[ "$1" == */* ]] || command -v "$1" || true
@@ -3403,14 +3412,19 @@ fi
 # Keep bin/, lib/ and share/ together: the player finds its libraries and
 # fallback resources relative to its executable.
 find_pgmmv() {                       # $1 = auto | bundle dir
-    local spec="$1" d
+    local spec="$1" d here
     if [ "$spec" != auto ]; then
         printf '%s\n' "$spec"
         return
     fi
+    here="$(dirname "$(realpath -- "${BASH_SOURCE[0]}")")"
+    local checkout_dirs=( "$here/pgmmv-player-decrypt/" )
+    if [ "$(basename -- "$here")" = src ]; then
+        checkout_dirs+=( "$(dirname -- "$here")/pgmmv-player-decrypt/" )
+    fi
     for d in "${XDG_DATA_HOME:-$HOME/.local/share}"/pgmmv-player*/ \
              "$HOME/.local/opt"/pgmmv-player*/ /opt/pgmmv-player*/ \
-             "$(dirname "$(realpath -- "${BASH_SOURCE[0]}")")/pgmmv-player-decrypt/"; do
+             "${checkout_dirs[@]}"; do
         if [ -x "$d/bin/pgmmv-player" ]; then printf '%s\n' "${d%/}"; return; fi
     done
     return 0
@@ -4064,7 +4078,7 @@ if [ "$X11_BACKEND" = satellite ]; then
         echo "sandbox-game: using the private satellite build with popup lifetime fixes" >&2
     else
         SATELLITE_BIN="$(command -v xwayland-satellite)" || {
-            echo "satellite backend needs xwayland-satellite (or ./get-satellite.sh)" >&2; exit 1; }
+            echo "satellite backend needs xwayland-satellite (or ./scripts/get-satellite.sh)" >&2; exit 1; }
     fi
     XWAYLAND_BIN="$(command -v Xwayland)" || {
         echo "satellite backend needs xwayland-satellite and Xwayland" >&2; exit 1; }

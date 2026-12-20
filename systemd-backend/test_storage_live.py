@@ -69,7 +69,7 @@ def main():
     # unittest considers a skipped class successful. Check the real user's
     # availability first, before creating fixtures, and reject skipped/empty
     # runs below so unavailable services cannot become a false passing matrix.
-    run(sys.executable, '-I', str(checkout / 'sandbox-uid'), 'managed-available',
+    run(sys.executable, '-I', str(checkout / 'src/security/sandbox-uid'), 'managed-available',
         user=account.pw_uid, group=account.pw_gid,
         extra_groups=os.getgrouplist(account.pw_name, account.pw_gid))
     root = args.work_dir.resolve()

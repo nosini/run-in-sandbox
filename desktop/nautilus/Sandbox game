@@ -50,6 +50,10 @@ set -uo pipefail
 
 SANDBOX="${SANDBOX_BACKEND:-$HOME/.local/bin/sandbox-game}"
 [ -x "$SANDBOX" ] || SANDBOX="$(command -v sandbox-game || true)"
+if [ -z "$SANDBOX" ]; then
+    _nautilus_root="$(dirname -- "$(dirname -- "$(dirname -- "$(realpath -- "$0")")")")"
+    [ -x "$_nautilus_root/src/sandbox-game" ] && SANDBOX="$_nautilus_root/src/sandbox-game"
+fi
 msg() { notify-send -- "sandbox-game" "$1" 2>/dev/null || true; }
 die() {
     printf '%s\n' "$1" >&2
@@ -64,7 +68,7 @@ SANDBOX="$(realpath -- "$SANDBOX" 2>/dev/null)" \
     || die "sandbox-game not found in ~/.local/bin or PATH."
 LIB="$(dirname -- "$SANDBOX")/sandbox-game-lib"
 [ -f "$LIB" ] || LIB="$HOME/.local/lib/sandbox-game/sandbox-game-lib"
-# shellcheck source=sandbox-game-lib
+# shellcheck source=../../src/sandbox-game-lib
 . "$LIB" 2>/dev/null || die "sandbox-game-lib not found (run install.sh):"$'\n'"$LIB"
 
 # NW.js choices from a shell. Nautilus passes the selection as arguments, and
@@ -177,7 +181,7 @@ elif [ -n "$APPDIR" ]; then
         # Its files are unpacked into /game, where the game's own writes go: a
         # captured write in overlay/rw/, so the install stays as it came. Once
         # per version of the .exe; "Reset install" makes it unpack again.
-        EVB_UNPACK="$(dirname "$LIB")/sandbox-evb-unpack"
+        EVB_UNPACK="$(sandbox_helper sandbox-evb-unpack || true)"
         [ -f "$EVB_UNPACK" ] \
             || die "$EVB_EXE holds a packed NW.js game, and sandbox-evb-unpack, which unpacks it, is not installed beside sandbox-game-lib. Run install.sh again."
         RO+=( --ro "$EVB_UNPACK" /sandbox-evb-unpack )
@@ -224,7 +228,7 @@ elif [ -n "$APPDIR" ]; then
     # is bound in read-only below, unless the preferences turn it off. Beside
     # the library, where install.sh puts both; without it the game still runs,
     # only with case mattering.
-    CASEFOLD="$(dirname "$LIB")/nwjs-casefold.js"
+    CASEFOLD="$(sandbox_helper nwjs-casefold.js || true)"
     # RPG Maker leaves "name" empty in package.json, and NW.js will not start
     # without one: the profile directory (localStorage, which is where some
     # games keep their saves) is named after it. Fill in NW_NAME, which is the
@@ -492,7 +496,7 @@ if [ -n "$APPDIR" ]; then
     for plugin in "${NW_PLUGINS[@]}"; do
         IFS=: read -r key file name <<<"$plugin"
         [ "$(cfg_get "$key" 0)" = 1 ] || continue
-        file="$(dirname "$LIB")/$file"
+        file="$(sandbox_helper "$file" || printf '%s' "$file")"
         [ -f "$file" ] \
             || die "$key=1 in the preferences, but ${file##*/} is not installed beside sandbox-game-lib. Run install.sh again."
         RO+=( --ro "$file" "/nwjs-plugins/$name.js" )

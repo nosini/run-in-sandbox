@@ -31,7 +31,7 @@ before)
         tail -5 "$results/setup.txt" >&2
         die "the setup failed; see $results/setup.txt"
     fi
-    "$checkout/sandbox-uid" managed-available || die "the backend is not available even before the reboot"
+    "$checkout/src/security/sandbox-uid" managed-available || die "the backend is not available even before the reboot"
     {
         echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
         echo "results=$results"
@@ -153,7 +153,7 @@ mkdir -p "$scratch/home" "$scratch/games/boot-check"
 echo original > "$scratch/games/boot-check/file"
 env HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config" \
     XDG_DATA_HOME="$scratch/home/.local/share" SANDBOX_TOOLS_DIR="$scratch/tools" \
-    SANDBOX_SEPARATE_UID=systemd timeout 120 "$checkout/sandbox-game" --headless \
+    SANDBOX_SEPARATE_UID=systemd timeout 120 "$checkout/src/sandbox-game" --headless \
     "$scratch/games/boot-check" /bin/sh -c \
     'echo changed >> /game/file && echo saved > "$HOME/save" && cat /game/file' \
     < /dev/null > "$results/launch.log" 2>&1

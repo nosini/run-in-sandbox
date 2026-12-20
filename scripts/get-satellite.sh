@@ -2,7 +2,7 @@
 # Get our private satellite helper without replacing the system package: the
 # fork's prebuilt x86_64 release, or with --from-source a build of it here.
 set -euo pipefail
-ROOT="$(cd -- "$(dirname -- "$0")" && pwd)"
+ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 BUILD_DIR="${SATELLITE_BUILD_DIR:-$ROOT/.satellite-build}"
 # The reviewed fork commit with the popup lifetime fixes and -app-id, and the release
 # built from it. Moving to another one is a change to these lines, never

@@ -255,9 +255,9 @@ def main():
         output.writeframes(b''.join(struct.pack('<h', int(12000 * math.sin(2 * math.pi * 440 * i / 48000)))
                                    for i in range(96000)))
     helper = os.memfd_create('probe-landlock', os.MFD_CLOEXEC)
-    os.write(helper, (checkout / 'sandbox-landlock').read_bytes())
+    os.write(helper, (checkout / 'src/security/sandbox-landlock').read_bytes())
     seccomp = os.memfd_create('probe-seccomp', os.MFD_CLOEXEC)
-    subprocess.run([sys.executable, '-I', str(checkout / 'sandbox-seccomp')], stdout=seccomp, check=True)
+    subprocess.run([sys.executable, '-I', str(checkout / 'src/security/sandbox-seccomp')], stdout=seccomp, check=True)
     namespace, mounts = None, {}
     try:
         with tempfile.TemporaryDirectory(prefix='rt-', dir=root) as short:

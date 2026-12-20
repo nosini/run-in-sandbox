@@ -165,7 +165,7 @@ else
     exit 1
 fi
 ls -l "/run/sandboxgame/render/$(id -u)" >> "$results/setup.txt" 2>&1
-"$checkout/sandbox-uid" managed-available >> "$results/setup.txt" 2>&1 \
+"$checkout/src/security/sandbox-uid" managed-available >> "$results/setup.txt" 2>&1 \
     || { note "backend: not available, see setup.txt"; exit 1; }
 
 # Real games, launched as "Sandbox game" launches them.
@@ -173,8 +173,8 @@ game_check() { # LABEL SELECTION NAME
     local label="$1" sel gamedir real test cfg capture copied=0 status users
     shift
     sel="$(realpath "$1")" || { note "game: $1 not found"; return; }
-    gamedir="$(. "$checkout/sandbox-game-lib" && resolve_selection "$sel" && printf '%s' "$R_GAMEDIR")"
-    real="${2:-$("$checkout/sandbox-game" --print-name "$gamedir")}"
+    gamedir="$(. "$checkout/src/sandbox-game-lib" && resolve_selection "$sel" && printf '%s' "$R_GAMEDIR")"
+    real="${2:-$("$checkout/src/sandbox-game" --print-name "$gamedir")}"
     test="$real-systemd-test"
     pending=( "$label" "$sel" "$gamedir" "$real" "$test" )   # see remove_setup
     capture="$HOME/game-sandboxes/$test"
@@ -198,7 +198,7 @@ game_check() { # LABEL SELECTION NAME
         inside="$results/$label-inside.log"
         for _ in $(seq 720); do
             sleep 5
-            "$checkout/sandbox-attach" --name "$test" --exec -- /bin/sh -c '
+            "$checkout/src/sandbox-attach" --name "$test" --exec -- /bin/sh -c '
                 ls -ln /dev/dri/renderD* 2>&1 | sed "s/^/render node: /"
                 for p in /proc/[0-9]*; do
                     if ls -l "$p/fd" 2>/dev/null | grep -q /dev/dri/renderD; then
@@ -211,8 +211,8 @@ game_check() { # LABEL SELECTION NAME
         done
     ) &
     watcher=$!
-    NAUTILUS_SCRIPT_SELECTED_FILE_PATHS="$sel" SANDBOX_BACKEND="$checkout/sandbox-game" \
-        SANDBOX_GAME_NAME="$test" SANDBOX_SEPARATE_UID=systemd "$checkout/Sandbox game"
+    NAUTILUS_SCRIPT_SELECTED_FILE_PATHS="$sel" SANDBOX_BACKEND="$checkout/src/sandbox-game" \
+        SANDBOX_GAME_NAME="$test" SANDBOX_SEPARATE_UID=systemd "$checkout/desktop/nautilus/Sandbox game"
     status=$?
     pkill -P "$watcher" 2>/dev/null; kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null
     watcher=""
@@ -306,7 +306,7 @@ run() { # NAME BACKEND DISPLAY-OPTION COMMAND...
     env HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config" \
         XDG_DATA_HOME="$scratch/home/.local/share" SANDBOX_TOOLS_DIR="$scratch/tools" \
         SANDBOX_SEPARATE_UID="$backend" \
-        timeout 120 "$checkout/sandbox-game" "$display" "$scratch/games/backend-$backend" \
+        timeout 120 "$checkout/src/sandbox-game" "$display" "$scratch/games/backend-$backend" \
         /bin/sh -c "ls -ln /dev/dri/renderD* 2>&1 | sed 's/^/render node: /'; $*" > "$log" 2>&1
     local status=$?
     echo "exit: $status" >> "$log"

@@ -23,6 +23,9 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
 
 
 def load(name, path):
@@ -37,7 +40,7 @@ def load(name, path):
     return module
 
 
-uid = load('setup_test_uid', ROOT / 'sandbox-uid')
+uid = load('setup_test_uid', repo_path('sandbox-uid'))
 setup = load('setup_test_installer', ROOT / 'systemd-backend/install-systemd.py')
 
 
@@ -1501,7 +1504,7 @@ class CaptureTests(unittest.TestCase):
     def bound(self, *argv):
         return subprocess.run(
             ["bash", "-c", '. "$1"; shift; bound_capture "$@"; printf %s "$BOUND"', "bound",
-             str(ROOT / "sandbox-game-lib"), *argv],
+             str(repo_path("sandbox-game-lib")), *argv],
             env={**os.environ, "HOME": str(self.base / "home")},
             capture_output=True, text=True, check=True).stdout
 
@@ -1542,7 +1545,7 @@ class CaptureTests(unittest.TestCase):
 
     def test_names_are_valid_and_never_escape(self):
         def derive(*paths):
-            script = (f'. {ROOT / "sandbox-game-lib"}\n'
+            script = (f'. {repo_path("sandbox-game-lib")}\n'
                       'for p do derive_name "$p"; printf "%s\\n" "$R_NAME"; '
                       'valid_name "$R_NAME" || echo INVALID; done\n')
             return subprocess.run(["bash", "-c", script, "names", *paths],
@@ -1558,13 +1561,13 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(derive(path), expected)
         self.assertNotIn("INVALID", derive(*cases))
         # @ and * must not expand all NAME_MAP entries when NAME_MAP is populated.
-        script = (f'. {ROOT / "sandbox-game-lib"}\n'
+        script = (f'. {repo_path("sandbox-game-lib")}\n'
                   'NAME_MAP[real]="mapped"\n'
                   'for p in /@ "/*"; do derive_name "$p"; printf "%s\\n" "$R_NAME"; done\n')
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout.split(), ["game", "game"])
         # A user mapping cannot turn into a traversal either.
-        script = (f'. {ROOT / "sandbox-game-lib"}\n'
+        script = (f'. {repo_path("sandbox-game-lib")}\n'
                   'NAME_MAP[odd]="../escape"; derive_name /odd; printf "%s\\n" "$R_NAME"\n')
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
         self.assertEqual(result.stdout.strip(), "odd")
@@ -1576,7 +1579,7 @@ class CaptureTests(unittest.TestCase):
         target.write_text("net=1\nenv=\n")
         (config / "defaults").write_text("env=DXVK_HUD=1\n")
         script = (f'CFGDIR={str(config)!r}; NAME=game\n'
-                  f'. {ROOT / "sandbox-game-lib"}\n'
+                  f'. {repo_path("sandbox-game-lib")}\n'
                   "prefs_save '{\"scope\":\"game\"}'\n")
         result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)

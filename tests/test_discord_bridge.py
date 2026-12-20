@@ -23,7 +23,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER = ROOT / "sandbox-discord-bridge"
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
+HELPER = repo_path("sandbox-discord-bridge")
 
 
 def _load(name):

@@ -28,6 +28,9 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
 VIRTIO_ICD = f"/usr/share/vulkan/icd.d/virtio_icd.{os.uname().machine}.json"
 # Stands in for bwrap: prints the game's arguments for the test to read. The
 # virtualized GPU's render server has a bwrap of its own, which no container
@@ -123,7 +126,7 @@ def custom_user_dir(folder, name="Quest"):
 
 def load_seccomp():
     # A script without .py, so spelled out; no bytecode left next to it.
-    loader = SourceFileLoader("sandbox_seccomp", str(ROOT / "sandbox-seccomp"))
+    loader = SourceFileLoader("sandbox_seccomp", str(repo_path("sandbox-seccomp")))
     module = importlib.util.module_from_spec(
         importlib.util.spec_from_loader(loader.name, loader))
     sys.dont_write_bytecode, saved = True, sys.dont_write_bytecode
@@ -190,7 +193,7 @@ else:
 
 class RuntimeAndNetworkPolicyTests(unittest.TestCase):
     def test_architecture_specific_dotnet_root_precedes_generic_root(self):
-        source = (ROOT / "sandbox-game").read_text()
+        source = (repo_path("sandbox-game")).read_text()
         functions = source.split("dotnet_root()", 1)[1].split("\nDOTNET_ARGS=()", 1)[0]
         functions = "dotnet_root()" + functions
         with tempfile.TemporaryDirectory(prefix="sandbox-game-dotnet-test-") as tmp:
@@ -216,7 +219,7 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
                     self.assertEqual(discover(), str(generic))
 
     def test_host_prohibitions_precede_lan_allowances_for_both_families(self):
-        helper = (ROOT / "sandbox-game").read_text().split("NET_HELPER <<'EOF'", 1)[1]
+        helper = (repo_path("sandbox-game")).read_text().split("NET_HELPER <<'EOF'", 1)[1]
         helper = helper.split("\n", 1)[1].split("\nEOF", 1)[0]
         addresses = ["192.0.2.5", "198.51.100.5", "2001:db8:1::5", "2001:db8:2::5"]
         links = [{"link_type": "ether", "addr_info": [
@@ -286,7 +289,7 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
 
 
     def test_host_link_and_site_addresses_stay_refused_under_lan(self):
-        helper = (ROOT / "sandbox-game").read_text().split("NET_HELPER <<'EOF'", 1)[1]
+        helper = (repo_path("sandbox-game")).read_text().split("NET_HELPER <<'EOF'", 1)[1]
         helper = helper.split("\n", 1)[1].split("\nEOF", 1)[0]
 
         def run(links, lan):
@@ -334,7 +337,7 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
         self.assertTrue(out["ipv6"])
 
     def test_pasta_names_the_first_ipv4_nameserver_as_its_dns_host(self):
-        helper = (ROOT / "sandbox-game").read_text().split("NET_HELPER <<'EOF'", 1)[1]
+        helper = (repo_path("sandbox-game")).read_text().split("NET_HELPER <<'EOF'", 1)[1]
         helper = helper.split("\n", 1)[1].split("\nEOF", 1)[0]
         real_open = open
         cases = [("# comment\nsearch lan\nnameserver fe80::1%eth0\nnameserver 2001:db8::53\n"
@@ -379,7 +382,7 @@ class HostPythonTests(unittest.TestCase):
 
     def test_every_python3_run_is_isolated(self):
         for name in self.SCRIPTS:
-            path = ROOT / name
+            path = repo_path(name)
             if not path.exists():
                 continue
             for number, line in enumerate(path.read_text().splitlines(), 1):
@@ -392,7 +395,7 @@ class HostPythonTests(unittest.TestCase):
     def test_python_helpers_are_isolated(self):
         for name in self.PYTHON_SCRIPTS:
             with self.subTest(name):
-                first = (ROOT / name).read_text().splitlines()[0]
+                first = repo_path(name).read_text().splitlines()[0]
                 self.assertEqual(first, "#!/usr/bin/env -S python3 -I")
 
 
@@ -432,7 +435,7 @@ subprocess.Popen(child_argv)
         self.base = Path(self.tmp.name)
         self.home = self.base / "home"
         self.home.mkdir()
-        source = (ROOT / "sandbox-attach").read_text()
+        source = (repo_path("sandbox-attach")).read_text()
         self.inner = source.split("\nINNER='", 1)[1].split("\n'\n", 1)[0]
         self.scan = source.split(
             "\nSB_PIDS=(); SB_NAMES=(); SB_PROTON=(); SB_OUTERS=()\n", 1)[1].split(
@@ -450,7 +453,7 @@ subprocess.Popen(child_argv)
 
     def run_bash(self, script, path=None):
         env = {**os.environ, "HOME": str(self.home),
-               "SANDBOX_LIB": str(ROOT / "sandbox-game-lib")}
+               "SANDBOX_LIB": str(repo_path("sandbox-game-lib"))}
         if path is not None:
             env["PATH"] = path
         return subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True,
@@ -788,7 +791,7 @@ class SecurityTests(unittest.TestCase):
                     "SANDBOX_DIALOG", "XDG_DATA_HOME",
                     "SANDBOX_GPU_CARD", "DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64"):
             self.env.pop(key, None)
-        self.sandbox_game = ROOT / "sandbox-game"
+        self.sandbox_game = repo_path("sandbox-game")
         self.virtio_icd = VIRTIO_ICD
         # A tools folder of the test's own, never the real one.
         self.tools = self.base / "tools"
@@ -799,7 +802,7 @@ class SecurityTests(unittest.TestCase):
 
     def reclaim(self):
         for uid in self.base.glob("**/game-sandboxes/*/uid"):
-            subprocess.run([str(ROOT / "sandbox-uid"), "run", str(uid.parent), "--",
+            subprocess.run([str(repo_path("sandbox-uid")), "run", str(uid.parent), "--",
                             "chown", "-hR", "0:0", str(uid.parent)],
                            env=self.env, capture_output=True, timeout=30)
 
@@ -821,7 +824,7 @@ class SecurityTests(unittest.TestCase):
         scripts = self.base / 'unavailable-backend'
         scripts.mkdir()
         for name in ('sandbox-game', 'sandbox-game-lib'):
-            shutil.copy2(ROOT / name, scripts / name)
+            shutil.copy2(repo_path(name), scripts / name)
         helper = scripts / 'sandbox-uid'
         helper.write_text('#!/bin/sh\necho "unsupported systemd version 261.3" >&2\nexit 1\n')
         helper.chmod(0o755)
@@ -849,7 +852,7 @@ class SecurityTests(unittest.TestCase):
         scripts = self.base / 'failing-adopt'
         scripts.mkdir()
         for name in ('sandbox-game', 'sandbox-game-lib'):
-            shutil.copy2(ROOT / name, scripts / name)
+            shutil.copy2(repo_path(name), scripts / name)
         log = self.base / 'helper-log'
         helper = scripts / 'sandbox-uid'
         helper.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$HELPER_LOG"\n'
@@ -877,8 +880,8 @@ class SecurityTests(unittest.TestCase):
 
     def test_manager_install_then_launch_keeps_one_prefix(self):
         import runpy
-        Library = runpy.run_path(str(ROOT / "sandbox-manager-lib.py"))["Library"]
-        library = Library(ROOT / "sandbox-game", ROOT, ROOT / "Sandbox game", home=self.home,
+        Library = runpy.run_path(str(repo_path("sandbox-manager-lib.py")))["Library"]
+        library = Library(repo_path("sandbox-game"), ROOT, repo_path("Sandbox game"), home=self.home,
                           config=self.home / ".config/sandbox-game")
         proton = self.base / "test-proton"
         proton.mkdir()
@@ -907,7 +910,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
 
     def test_same_sandbox_cannot_be_launched_concurrently(self):
         import fcntl
-        process = subprocess.Popen([str(ROOT / "sandbox-game"), "--headless", "--name", "exclusive",
+        process = subprocess.Popen([str(repo_path("sandbox-game")), "--headless", "--name", "exclusive",
                                     str(self.game), "/bin/sleep", "30"], env=self.env,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         def stop_process():
@@ -937,7 +940,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.assertNotEqual(deleting.returncode, 0)
         self.assertIn("running", deleting.stderr)
         while time.monotonic() < deadline:
-            running = subprocess.run([str(ROOT / "sandbox-attach"), "--list"], env=self.env,
+            running = subprocess.run([str(repo_path("sandbox-attach")), "--list"], env=self.env,
                                      capture_output=True, text=True, check=True)
             if "exclusive" in running.stdout:
                 break
@@ -979,7 +982,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         merged = self.home / "game-sandboxes/held/merged"
         # Last, after a failed test killed the launcher before its cleanup.
         self.addCleanup(lambda: os.path.ismount(merged) and subprocess.run(["fusermount3", "-u", str(merged)]))
-        process = subprocess.Popen([str(ROOT / "sandbox-game"), "--headless", "--name", "held",
+        process = subprocess.Popen([str(repo_path("sandbox-game")), "--headless", "--name", "held",
                                     str(self.game), "/bin/sleep", "30"], env=self.env,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(process.wait)
@@ -987,7 +990,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         lock = str(self.home / "game-sandboxes/.locks/held")
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            running = subprocess.run([str(ROOT / "sandbox-attach"), "--list"], env=self.env,
+            running = subprocess.run([str(repo_path("sandbox-attach")), "--list"], env=self.env,
                                      capture_output=True, text=True, check=True)
             if "held" in running.stdout:
                 break
@@ -1188,7 +1191,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
             self.skipTest("one CPU: nothing to leave over")
         self.env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
         proc = subprocess.Popen(
-            [str(ROOT / "sandbox-game"), "--headless", self.game, "sleep", "60"],
+            [str(repo_path("sandbox-game")), "--headless", self.game, "sleep", "60"],
             env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, text=True)
         self.addCleanup(proc.kill)
@@ -1338,7 +1341,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         (self.home / "host-secret").write_text("private")
         outside = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, outside)
-        stray = subprocess.run([str(ROOT / "sandbox-game"), "--headless", self.game,
+        stray = subprocess.run([str(repo_path("sandbox-game")), "--headless", self.game,
                                 "/bin/sh", "-c", f"cat /proc/self/fd/{outside}/host-secret"],
                                env=self.env, capture_output=True, text=True,
                                pass_fds=(outside,), timeout=15)
@@ -1349,7 +1352,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         high = os.dup2(secret, 300)
         os.close(secret)
         self.addCleanup(os.close, high)
-        stray = subprocess.run([str(ROOT / "sandbox-game"), "--headless", self.game,
+        stray = subprocess.run([str(repo_path("sandbox-game")), "--headless", self.game,
                                 "python3", "-c", "import os; print(os.read(300, 100))"],
                                env=self.env, capture_output=True, text=True,
                                pass_fds=(high,), timeout=15)
@@ -1365,7 +1368,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
                  'python3 -c "open(\'/dev/stdout\').read()" 2>/dev/null '
                  '&& echo readable >>/dev/stderr || true')
         with open(out, "w") as o, open(err, "w") as e:
-            rc = subprocess.run([str(ROOT / "sandbox-game"), "--headless", self.game,
+            rc = subprocess.run([str(repo_path("sandbox-game")), "--headless", self.game,
                                  "/bin/sh", "-ec", probe], env=self.env, stdout=o,
                                 stderr=e, stdin=subprocess.DEVNULL, timeout=15).returncode
         self.assertEqual(rc, 0, err.read_text())
@@ -1376,7 +1379,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         # the descriptor works as it is.
         memfd = os.memfd_create("output")
         self.addCleanup(os.close, memfd)
-        rc = subprocess.run([str(ROOT / "sandbox-game"), "--headless", self.game, "echo", "hi"],
+        rc = subprocess.run([str(repo_path("sandbox-game")), "--headless", self.game, "echo", "hi"],
                             env=self.env, stdout=memfd, stderr=subprocess.DEVNULL,
                             stdin=subprocess.DEVNULL, timeout=15).returncode
         os.lseek(memfd, 0, os.SEEK_SET)
@@ -1389,7 +1392,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         kept.write_text("keep\n")
         secret.write_text("secret\n")
         with open(kept) as ro, open(secret, "a") as wo:
-            rc = subprocess.run([str(ROOT / "sandbox-game"), "--headless", self.game, "/bin/sh", "-c",
+            rc = subprocess.run([str(repo_path("sandbox-game")), "--headless", self.game, "/bin/sh", "-c",
                                  "(echo overwritten >/proc/self/fd/1) 2>/dev/null && exit 3; "
                                  "(cat /proc/self/fd/0 >/dev/null) 2>/dev/null && exit 4; exit 0"],
                                 env=self.env, stdin=wo, stdout=ro, stderr=subprocess.DEVNULL,
@@ -1411,7 +1414,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         leader, follower = os.openpty()
         self.addCleanup(os.close, leader)
         with os.fdopen(follower, "w") as tty:
-            subprocess.run([str(ROOT / "sandbox-game"), "--headless", "--env",
+            subprocess.run([str(repo_path("sandbox-game")), "--headless", "--env",
                             "OUT=" + str(self.home / "result"), self.game,
                             "python3", "/game/tty.py"],
                            env=self.env, stdin=subprocess.DEVNULL, stdout=tty,
@@ -1445,7 +1448,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         allowed.mkdir()
         (allowed / "fine").write_text("fine")
         result = subprocess.run(
-            [str(ROOT / "sandbox-landlock"), "--ro", "/usr", "--ro", "/etc", "--rw", str(allowed),
+            [str(repo_path("sandbox-landlock")), "--ro", "/usr", "--ro", "/etc", "--rw", str(allowed),
              "--", "/bin/sh", "-c",
              f'cat {allowed}/fine; echo w > {allowed}/new; cat {self.home}/host-secret'],
             capture_output=True, text=True, timeout=15)
@@ -1469,7 +1472,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         (self.tools / "tool").write_text("tool")
         name = "attach-" + self.base.name
         proc = subprocess.Popen(
-            [str(ROOT / "sandbox-game"), "--headless", "--name", name,
+            [str(repo_path("sandbox-game")), "--headless", "--name", name,
              str(self.game), "/bin/sh", "-c", 'echo ready; exec sleep 30'],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         def stop():
@@ -1479,7 +1482,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.addCleanup(stop)
         self.assertEqual(proc.stdout.readline().strip(), "ready")
         result = subprocess.run(
-            [str(ROOT / "sandbox-attach"), "--name", name, "--exec", "--",
+            [str(repo_path("sandbox-attach")), "--name", name, "--exec", "--",
              "/bin/sh", "-ec", 'test "$(pwd)" = /; test -d /game; '
              'test ! -e "$HOME/host-secret"; test -z "${REVIEW_SECRET+x}"; '
              # A host path into the tools folder arrives as its /tools path.
@@ -1513,7 +1516,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         secret = os.open(self.home / "host-secret", os.O_RDONLY)
         self.addCleanup(os.close, secret)
         leak = subprocess.run(
-            [str(ROOT / "sandbox-attach"), "--name", name, "--exec", "--", "/bin/sh", "-c",
+            [str(repo_path("sandbox-attach")), "--name", name, "--exec", "--", "/bin/sh", "-c",
              f"cat <&{secret}"],
             env=self.env, capture_output=True, text=True, pass_fds=(secret,), timeout=15)
         self.assertNotIn("private", leak.stdout)
@@ -1526,7 +1529,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         # native command.
         name = "env-" + self.base.name
         proc = subprocess.Popen(
-            [str(ROOT / "sandbox-game"), "--headless", "--name", name, str(self.game),
+            [str(repo_path("sandbox-game")), "--headless", "--name", name, str(self.game),
              "/bin/sh", "-c",
              'mkdir "$HOME/evil"; printf "#!/bin/sh\\ntouch \\"\\$HOME/planted-ran\\"\\n" '
              '> "$HOME/evil/true"; chmod +x "$HOME/evil/true"; '
@@ -1544,7 +1547,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         home = self.home / "game-sandboxes" / name / "home"
         for mode in (["--exec", "--", "true"], ["--shell"]):
             result = subprocess.run(
-                [str(ROOT / "sandbox-attach"), "--name", name, *mode], env=self.env,
+                [str(repo_path("sandbox-attach")), "--name", name, *mode], env=self.env,
                 input='test "$PATH" = /usr/bin:/bin && echo clean\n',
                 capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -1559,7 +1562,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
             at = command.index("--")
             options, command = list(command[:at]), command[at + 1:]
         proc = subprocess.Popen(
-            [str(ROOT / "sandbox-game"), "--headless", "--name", name, *options, str(self.game),
+            [str(repo_path("sandbox-game")), "--headless", "--name", name, *options, str(self.game),
              *command],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         def stop():
@@ -1581,7 +1584,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         return proc
 
     def attach(self, name, *args, **kwargs):
-        return subprocess.run([str(ROOT / "sandbox-attach"), "--name", name, *args],
+        return subprocess.run([str(repo_path("sandbox-attach")), "--name", name, *args],
                               env=self.env, capture_output=True, text=True, timeout=15, **kwargs)
 
     def test_attached_programs_live_above_the_game(self):
@@ -1608,7 +1611,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
             "time.sleep(30)\n")
         self.launch_named(name, "python3", "/game/probe.py")
         target = subprocess.Popen(
-            [str(ROOT / "sandbox-attach"), "--name", name, "--exec", "--", "/bin/sh", "-c",
+            [str(repo_path("sandbox-attach")), "--name", name, "--exec", "--", "/bin/sh", "-c",
              'echo $$ > "$HOME/target.new"; mv "$HOME/target.new" "$HOME/target"; exec sleep 20'],
             env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
@@ -1676,7 +1679,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         # Proton's settings come from the sandbox's wineserver, whose
         # environment the game chooses: a name no shell can export there must
         # not stop the attach, nor reach the program.
-        inner = (ROOT / "sandbox-attach").read_text().split("\nINNER='", 1)[1].split("\n'\n", 1)[0]
+        inner = (repo_path("sandbox-attach")).read_text().split("\nINNER='", 1)[1].split("\n'\n", 1)[0]
         fake = self.base / "wineserver"
         shutil.copyfile("/bin/sleep", fake)
         fake.chmod(0o755)
@@ -1755,7 +1758,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         # it reads the game's memory, as Cheat Engine does, but can neither
         # signal nor trace the starter, which serves every later attach, nor
         # a native program such as a shell the user types into.
-        abi = int(subprocess.run([sys.executable, str(ROOT / "sandbox-landlock"), "--abi"],
+        abi = int(subprocess.run([sys.executable, str(repo_path("sandbox-landlock")), "--abi"],
                                  capture_output=True, text=True).stdout.strip() or 0)
         if abi < 6:
             self.skipTest("needs Landlock that scopes signals (ABI 6)")
@@ -1775,11 +1778,11 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
             "print('ready', flush=True)\n"
             "time.sleep(30)\n")
         self.launch_named(name, f"--proton={proton}", "--", "python3", "/game/probe.py")
-        listed = subprocess.run([str(ROOT / "sandbox-attach"), "--list"], env=self.env,
+        listed = subprocess.run([str(repo_path("sandbox-attach")), "--list"], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertRegex(listed.stdout, rf"(?m)^{re.escape(name)} +[0-9]+ +proton$")
         native = subprocess.Popen(
-            [str(ROOT / "sandbox-attach"), "--name", name, "--exec", "--", "/bin/sh", "-c",
+            [str(repo_path("sandbox-attach")), "--name", name, "--exec", "--", "/bin/sh", "-c",
              'echo $$ > "$HOME/native.new"; mv "$HOME/native.new" "$HOME/native"; '
              'exec sleep 20'],
             env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -1835,7 +1838,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         # In a terminal, the shell gets one of the sandbox's own, with job
         # control, rather than ours.
         master, slave = os.openpty()
-        shell = subprocess.Popen([str(ROOT / "sandbox-attach"), "--name", name, "--shell"],
+        shell = subprocess.Popen([str(repo_path("sandbox-attach")), "--name", name, "--shell"],
                                  env={**self.env, "TERM": "xterm"}, stdin=slave, stdout=slave,
                                  stderr=slave, start_new_session=True)
         os.close(slave)
@@ -1892,7 +1895,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.addCleanup(decoy.kill)
         self.assertEqual(decoy.stdout.readline().strip(), "ready")
         victim = subprocess.Popen(
-            [str(ROOT / "sandbox-game"), "--headless", "--name", "victim",
+            [str(repo_path("sandbox-game")), "--headless", "--name", "victim",
              str(self.game), "/bin/sh", "-c", "echo ready; exec sleep 30"],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         def stop():
@@ -1901,11 +1904,11 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
             victim.communicate(timeout=10)
         self.addCleanup(stop)
         self.assertEqual(victim.stdout.readline().strip(), "ready")
-        listed = subprocess.run([str(ROOT / "sandbox-attach"), "--list"], env=self.env,
+        listed = subprocess.run([str(repo_path("sandbox-attach")), "--list"], env=self.env,
                                 capture_output=True, text=True, timeout=15).stdout
         self.assertEqual([line.split()[0] for line in listed.splitlines()[1:]], ["victim"])
         result = subprocess.run(
-            [str(ROOT / "sandbox-attach"), "--name", "victim", "--exec", "--",
+            [str(repo_path("sandbox-attach")), "--name", "victim", "--exec", "--",
              "/bin/sh", "-c", 'printf attached > "$HOME/attached"'],
             env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1915,12 +1918,12 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         bindir = self.home / ".local" / "bin"
         bindir.mkdir(parents=True)
         for script in ("sandbox-game", "sandbox-game-lib"):
-            (bindir / script).symlink_to(ROOT / script)
+            (bindir / script).symlink_to(repo_path(script))
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(self.game)
         self.prepare_dialog([
             "Host X11 (other X apps can watch and control it)", "Off",
             "Newest installed (auto)", "Off", "Off", "This game only"])
-        result = subprocess.run([str(ROOT / "Sandbox game preferences")],
+        result = subprocess.run([str(repo_path("Sandbox game preferences"))],
                                 env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         name = self.cli("--print-name", self.game).stdout.strip()
@@ -1939,16 +1942,16 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         # Where install.sh puts it: the stand-in below is no checkout.
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         recorded = self.base / "launched"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\n" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         self.env["PATH"] = "/usr/bin:/bin"
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(self.game)
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         launched = recorded.read_text().splitlines()
@@ -1960,7 +1963,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         config = self.home / ".config" / "sandbox-game" / "games"
         config.mkdir(parents=True)
         (config / name).write_text("mod_loaders=1\n")
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--mod-loaders", recorded.read_text().splitlines())
@@ -1970,20 +1973,20 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.assertTrue((sandboxes / name / "lastrun.log").is_file())
         (sandboxes / f"{name}-lastrun.log").write_text("older launch")
         (config / name).write_text("steam=1\n")
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((sandboxes / f"{name}-lastrun.log").exists())
         self.assertIn("--steam", recorded.read_text().splitlines())
         self.assertNotIn("--hide-tray", recorded.read_text().splitlines())
         (config / name).write_text("hide_tray=1\n")
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--hide-tray", recorded.read_text().splitlines())
         self.assertNotIn("--gamescope-frames", recorded.read_text().splitlines())
         (config / name).write_text("gamescope_frames=1\n")
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--gamescope-frames", recorded.read_text().splitlines())
@@ -2007,17 +2010,17 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
         for helper in ("sandbox-game-lib", "nwjs-casefold.js"):
-            (helpers / helper).symlink_to(ROOT / helper)
+            (helpers / helper).symlink_to(repo_path(helper))
         recorded = self.base / "launched"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\0" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(self.game)
         path = self.env["PATH"]
         self.env["PATH"] = "/usr/bin:/bin"
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.env["PATH"] = path
@@ -2047,18 +2050,18 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
         for helper in ("sandbox-game-lib", "nwjs-casefold.js"):
-            (helpers / helper).symlink_to(ROOT / helper)
+            (helpers / helper).symlink_to(repo_path(helper))
         recorded = self.base / "launched"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\0" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         self.env["PATH"] = "/usr/bin:/bin"
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(self.game)
 
         def launch():
-            result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+            result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             return recorded.read_text().split("\0")[:-1]
@@ -2123,11 +2126,11 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
         for helper in ("sandbox-game-lib", "nwjs-save-slots.js", "nwjs-text-hook.js"):
-            (helpers / helper).symlink_to(ROOT / helper)
+            (helpers / helper).symlink_to(repo_path(helper))
         recorded = self.base / "launched"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\0" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         self.env["PATH"] = "/usr/bin:/bin"
@@ -2137,7 +2140,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         name = self.cli("--print-name", self.game).stdout.strip()
 
         def launch():
-            result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+            result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             args = recorded.read_text().split("\0")[:-1]
@@ -2176,7 +2179,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.assertEqual(fix(args, binds), expected)            # not added twice
         plugins = self.game / "www" / "js" / "plugins"
         self.assertEqual((plugins / "SandboxGameSaveSlots.js").read_bytes(),
-                         (ROOT / "nwjs-save-slots.js").read_bytes())
+                         (repo_path("nwjs-save-slots.js")).read_bytes())
         # Turned off again: out of the list, and the copy is gone.
         (config / name).write_text("save_slots=0\ntext_hook=1\n")
         args, binds = launch()
@@ -2199,7 +2202,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.assertEqual(fix(args, binds), ["Community_Basic"])
         self.assertEqual(outside.read_text(), "kept")
         # A list that does not parse is left as it is.
-        shutil.copy(ROOT / "nwjs-text-hook.js", self.base / "nwjs-plugins" / "SandboxGameTextHook.js")
+        shutil.copy(repo_path("nwjs-text-hook.js"), self.base / "nwjs-plugins" / "SandboxGameTextHook.js")
         (self.game / "www" / "js" / "plugins.js").write_text("var $plugins = eval(x);\n")
         code = args[args.index("_") + 6]
         result = subprocess.run(["python3", "-I", "-c", code, str(self.game), str(self.base / "nwjs-plugins"),
@@ -2300,8 +2303,8 @@ for (const mz of [false, true]) {
 }
 console.log("plugins ok");
 """
-        result = subprocess.run(["node", "-e", script, str(ROOT / "nwjs-save-slots.js"),
-                                 str(ROOT / "nwjs-text-hook.js")],
+        result = subprocess.run(["node", "-e", script, str(repo_path("nwjs-save-slots.js")),
+                                 str(repo_path("nwjs-text-hook.js"))],
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("plugins ok", result.stdout)
@@ -2322,11 +2325,11 @@ console.log("plugins ok");
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
         for helper in ("sandbox-game-lib", "nwjs-casefold.js"):
-            (helpers / helper).symlink_to(ROOT / helper)
+            (helpers / helper).symlink_to(repo_path(helper))
         recorded = self.base / "launched"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\0" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         name = self.cli("--print-name", self.game).stdout.strip()
@@ -2341,7 +2344,7 @@ console.log("plugins ok");
         self.env["DIALOG_EXIT"] = "1"
 
         def launch():
-            result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+            result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             args = recorded.read_text().split("\0")[:-1]
@@ -2358,7 +2361,7 @@ console.log("plugins ok");
         self.assertNotIn("--nwjs-version=0.40.0", args)
         self.env.pop("NWJS_DIR")
         (config / "games" / name).write_text("nwjs=9.9.9\n")
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("9.9.9 not found", result.stderr)
@@ -2395,7 +2398,7 @@ console.log("plugins ok");
         self.renpy_sdk(folder=games / "renpy-novel")
         env = {**self.env}
         result = subprocess.run(["bash", "-c", '. "$1"; renpy_sdks; godot_runtimes', "x",
-                                 str(ROOT / "sandbox-game-lib")],
+                                 str(repo_path("sandbox-game-lib"))],
                                 env=env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.stdout, "", result.stderr)
 
@@ -2678,7 +2681,7 @@ async function main() {
 main().catch((error) => { console.error(error); process.exit(1); });
 '''
         result = subprocess.run(["node", "-e", script, "casefold", str(app),
-                                 str(ROOT / "nwjs-casefold.js")],
+                                 str(repo_path("nwjs-casefold.js"))],
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("fs wrappers ok", result.stdout)
@@ -2694,7 +2697,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         bindir = self.home / ".local" / "bin"
         bindir.mkdir(parents=True)
         for script in ("sandbox-game", "sandbox-game-lib"):
-            (bindir / script).symlink_to(ROOT / script)
+            (bindir / script).symlink_to(repo_path(script))
         config = self.home / ".config" / "sandbox-game"
         config.mkdir(parents=True)
         (config / "defaults").write_text("gamescope_args=-f -W 1920 -H 1080\n")
@@ -2707,13 +2710,13 @@ main().catch((error) => { console.error(error); process.exit(1); });
 
         def save(gs_form):
             self.env["TEST_GS_FORM"] = gs_form
-            result = subprocess.run([str(ROOT / "Sandbox game preferences")], env=self.env,
+            result = subprocess.run([str(repo_path("Sandbox game preferences"))], env=self.env,
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             return [l for l in own.read_text().splitlines() if l.startswith("gamescope_args")]
 
         def effective():
-            return subprocess.run(["bash", "-c", f'. "{ROOT / "sandbox-game-lib"}"; '
+            return subprocess.run(["bash", "-c", f'. "{repo_path("sandbox-game-lib")}"; '
                                    f'NAME={name}; cfg_get gamescope_args unset'],
                                   env=self.env, capture_output=True, text=True).stdout.strip()
 
@@ -2766,11 +2769,11 @@ main().catch((error) => { console.error(error); process.exit(1); });
         bindir.mkdir(parents=True)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         recorded = self.base / "launched"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\n" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         self.env["PATH"] = "/usr/bin:/bin"
@@ -2778,7 +2781,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         for selection in (self.game, exe, project, project.parent, project.parent.parent):
             with self.subTest(selection=selection):
                 self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(selection)
-                result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+                result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                         capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 args = recorded.read_text().splitlines()
@@ -2791,7 +2794,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         # A shipped Linux launcher remains the first choice for the folder.
         (self.game / "native.sh").write_text("#!/bin/sh\n")
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(self.game)
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(recorded.read_text().splitlines()[-1], "/game/native.sh")
@@ -2864,12 +2867,12 @@ main().catch((error) => { console.error(error); process.exit(1); });
         bindir.mkdir(parents=True)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         recorded = self.base / "launched"
         notes = self.base / "notes"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\n" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         notify = bindir / "notify-send"
@@ -2879,7 +2882,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         def launch(selection):
             notes.unlink(missing_ok=True)
             self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(selection)
-            result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+            result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             return recorded.read_text().splitlines(), notes.read_text()
@@ -2918,12 +2921,12 @@ main().catch((error) => { console.error(error); process.exit(1); });
         bindir.mkdir(parents=True)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         recorded = self.base / "launched"
         notes = self.base / "notes"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\n" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         notify = bindir / "notify-send"
@@ -2933,7 +2936,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         def launch(selection):
             notes.unlink(missing_ok=True)
             self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(selection)
-            result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+            result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             return recorded.read_text().splitlines(), notes.read_text()
@@ -3136,7 +3139,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         args = self.recorded_args("--kiri", "--headless")
         triples = [args[i:i + 3] for i in range(len(args))]
         self.assertIn(["--ro-bind", str(runtime), "/game/krkrsdl3"], triples)
-        self.assertIn(["--ro-bind", str(ROOT / "sandbox-kirikiri-prep"),
+        self.assertIn(["--ro-bind", str(repo_path("sandbox-kirikiri-prep")),
                        "/game/.sandbox-kirikiri-prep"], triples)
         # The install, outside the overlay, for the prep to see updates.
         self.assertIn(["--ro-bind", str(self.game), "/kirikiri-install"], triples)
@@ -3160,30 +3163,30 @@ main().catch((error) => { console.error(error); process.exit(1); });
         bindir.mkdir(parents=True)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         recorded = self.base / "launched"
         notes = self.base / "notes"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\n" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         notify = bindir / "notify-send"
         notify.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{notes}"\n')
         notify.chmod(0o755)
         self.env["PATH"] = f"{bindir}:/usr/bin:/bin"
-        self.env["SANDBOX_KIRIKIRI_PREP"] = str(ROOT / "sandbox-kirikiri-prep")
+        self.env["SANDBOX_KIRIKIRI_PREP"] = str(repo_path("sandbox-kirikiri-prep"))
         def launch(selection):
             notes.unlink(missing_ok=True)
             self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(selection)
-            result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+            result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             return recorded.read_text().splitlines(), notes.read_text()
         def engine(selection):
             return subprocess.run(
                 ["bash", "-c", '. "$1"; resolve_selection "$2"; game_engine "$2" auto; echo "$R_ENGINE"',
-                 "bash", str(ROOT / "sandbox-game-lib"), str(selection)],
+                 "bash", str(repo_path("sandbox-game-lib")), str(selection)],
                 env=self.env, capture_output=True, text=True, timeout=15).stdout.strip()
         self.kirikiri_game()
         # Without krkrsdl3: Proton, as before the engine was supported, and a
@@ -4112,7 +4115,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
             with self.subTest(writable=writable):
                 options = ["--hosts-writable"] if writable else []
                 args = ["bwrap", "--dev-bind", "/", "/", "--ro-bind", str(fixture), "/etc/hosts",
-                        str(ROOT / "sandbox-game"), "--headless", *options,
+                        str(repo_path("sandbox-game")), "--headless", *options,
                         "--add-host", "10.0.50.105 lobby.example", str(self.game), "/bin/sh", "-ec", probe]
                 result = subprocess.run(args, env=self.env, stdin=subprocess.DEVNULL,
                                         capture_output=True, text=True, timeout=15)
@@ -4246,7 +4249,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         scripts = self.base / "check-pipewire"
         scripts.mkdir()
         for name in ("sandbox-game", "sandbox-game-lib", "sandbox-landlock"):
-            shutil.copy2(ROOT / name, scripts / name)
+            shutil.copy2(repo_path(name), scripts / name)
         library = scripts / "sandbox-game-lib"
         library.write_text(library.read_text() + '\npipewire_version() { printf "1.6.5\\n"; }\n')
 
@@ -4816,7 +4819,7 @@ sys.exit(int(sys.argv[2]))
         (proton / "proton").chmod(0o755)
         name = "split-attach-" + self.base.name
         proc = subprocess.Popen(
-            [str(ROOT / "sandbox-game"), "--wayland-x11", "--proton=" + str(proton), "--name", name,
+            [str(repo_path("sandbox-game")), "--wayland-x11", "--proton=" + str(proton), "--name", name,
              str(self.game), "/bin/sh", "-c", "echo ready; exec sleep 30"],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         def stop():
@@ -4957,7 +4960,7 @@ sys.exit(int(sys.argv[2]))
         scripts.mkdir()
         for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
                      "sandbox-landlock", "sandbox-attach"):
-            shutil.copy2(ROOT / name, scripts / name)
+            shutil.copy2(repo_path(name), scripts / name)
         xwayland = self.base / "bin" / "Xwayland"
         xwayland.write_text("#!/bin/sh\nexit 99\n")
         xwayland.chmod(0o755)
@@ -5107,7 +5110,7 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
 
     def etc_keep(self):
         """The top-level names sandbox-game takes from the host's /etc."""
-        text = (ROOT / "sandbox-game").read_text()
+        text = (repo_path("sandbox-game")).read_text()
         block = text.split("ETC_KEEP=(", 1)[1].split("\n)", 1)[0]
         words = " ".join(line.split("#", 1)[0] for line in block.splitlines()).split()
         return {w.strip("'").split("/", 1)[0] for w in words} | {"hosts"}
@@ -5152,7 +5155,7 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         # The helper on an /etc of its own making: links into /usr, /proc and
         # an outside place given stay links, one into /etc brings its target,
         # any other only its target, and nothing unlisted comes along.
-        text = (ROOT / "sandbox-game").read_text()
+        text = (repo_path("sandbox-game")).read_text()
         helper = text.split("read -r -d '' ETC_HELPER <<'EOF' || true\n", 1)[1].split("\nEOF\n", 1)[0]
         etc, outside = self.base / "etc", self.base / "outside"
         for d in ("alternatives", "fonts-real", "elsewhere/pki/tls/certs", "unlisted"):
@@ -5199,7 +5202,7 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         marker = self.home / "game-sandboxes" / name / "home" / "ran"
         marker.unlink(missing_ok=True)
         result = subprocess.run(
-            [str(ROOT / "sandbox-game"), *options, "--name", name, str(self.game),
+            [str(repo_path("sandbox-game")), *options, "--name", name, str(self.game),
              "/bin/sh", "-c", 'touch "$HOME/ran"'],
             env=env or self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
         return result, marker.exists()
@@ -5233,7 +5236,7 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
                            ("seccomp_policy=allowlist\nseccomp=log\nrequire=\n", 9)):
             with self.subTest(preferences=own):
                 self.save_prefs("prefs", own)
-                result = subprocess.run([str(ROOT / "sandbox-game"), "--headless", "--name", "prefs",
+                result = subprocess.run([str(repo_path("sandbox-game")), "--headless", "--name", "prefs",
                                          str(self.game), "/usr/bin/python3", "-c", probe],
                                         env=env, capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -5305,7 +5308,7 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
     def test_required_limits_and_landlock_follow_what_the_machine_can_do(self):
         check = self.cli("--check", check=False).stdout
         limits_ok = re.search(r"^\s+ok\s+limits\s", check, re.M) is not None
-        abi = int(subprocess.run([sys.executable, str(ROOT / "sandbox-landlock"), "--abi"],
+        abi = int(subprocess.run([sys.executable, str(repo_path("sandbox-landlock")), "--abi"],
                                  capture_output=True, text=True).stdout.strip() or 0)
         for requirement, possible in (("limits", limits_ok), ("landlock", abi >= 1),
                                       ("scoped", abi >= 6)):
@@ -5348,7 +5351,7 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         scripts = self.base / "check-policy"
         scripts.mkdir()
         for name in ("sandbox-game", "sandbox-game-lib", "sandbox-landlock"):
-            shutil.copy2(ROOT / name, scripts / name)
+            shutil.copy2(repo_path(name), scripts / name)
         compiler = scripts / "sandbox-seccomp"
         compiler.write_text('#!/bin/sh\n'
             'if [ "$SANDBOX_SECCOMP_POLICY" = allowlist ]; then\n'
@@ -5386,9 +5389,9 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         scripts = self.base / "check-warning"
         scripts.mkdir()
         for name in ("sandbox-game-lib", "sandbox-landlock", "sandbox-seccomp"):
-            shutil.copy2(ROOT / name, scripts / name)
+            shutil.copy2(repo_path(name), scripts / name)
         script = scripts / "sandbox-game"
-        source = (ROOT / "sandbox-game").read_text()
+        source = (repo_path("sandbox-game")).read_text()
         marker = "# ---- args "
         # Simulate a successful protection probe which also emits a warning.
         source = source.replace(marker, 'requirement_failures() { echo "probe warning" >&2; }\n\n' + marker, 1)
@@ -5410,7 +5413,7 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
                         self.skipTest("pasta (package passt) is not installed")
                     script = ('test -t 0; ' if terminal else '') + (
                         'IFS= read -r line; printf "%s\\n" "$line"')
-                    args = [str(ROOT / "sandbox-game"), "--headless", *options,
+                    args = [str(repo_path("sandbox-game")), "--headless", *options,
                             self.game, "/bin/sh", "-ec", script]
                     kwargs = dict(env=self.env, capture_output=True, text=True, timeout=15)
                     if terminal:
@@ -5652,7 +5655,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
                 if os.path.basename(exe) in names:
                     found.append(exe)
             return found
-        proc = subprocess.Popen([str(ROOT / "sandbox-game"), "--headless", "--net",
+        proc = subprocess.Popen([str(repo_path("sandbox-game")), "--headless", "--net",
                                  "--name", "named-game", self.game, "sleep", "60"],
                                 env=self.env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, text=True)
@@ -5708,7 +5711,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
                 except OSError:
                     continue
             return found
-        proc = subprocess.Popen([str(ROOT / "sandbox-game"), "--headless", "--net",
+        proc = subprocess.Popen([str(repo_path("sandbox-game")), "--headless", "--net",
                                  "--name", "domain-game", self.game, "sleep", "60"],
                                 env=self.env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, text=True)
@@ -5749,7 +5752,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         proc = subprocess.Popen(
-            [str(ROOT / "sandbox-game"), "--headless", "--net", self.game, "python3", "-c",
+            [str(repo_path("sandbox-game")), "--headless", "--net", self.game, "python3", "-c",
              "import socket, sys\n"
              "for family, host in ((socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::')):\n"
              "    try:\n"
@@ -5882,7 +5885,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         # folder above a save turning into one is refused all the same.
         self.run_guest("mkdir -p /game/sub/saves; echo s > /game/sub/saves/1", "--name", "linked")
         capture = self.home / "game-sandboxes" / "linked"
-        lib = ROOT / "sandbox-game"
+        lib = repo_path("sandbox-game")
         script = self.base / "reset-with-link.sh"
         # Swap the folder for a link between the look and the move, which
         # find cannot see: the check before moving must.
@@ -6512,7 +6515,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
 
         # Never while it runs, and only ever a name under ~/game-sandboxes.
         import time
-        proc = subprocess.Popen([str(ROOT / "sandbox-game"), "--headless", "--name", "managed",
+        proc = subprocess.Popen([str(repo_path("sandbox-game")), "--headless", "--name", "managed",
                                  self.game, "sleep", "60"], env=self.env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(proc.wait)
@@ -6534,7 +6537,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
     def test_help_and_completion_know_every_option(self):
         # Taken from the option parser itself, so neither can fall behind it.
         import re
-        script = (ROOT / "sandbox-game").read_text()
+        script = (repo_path("sandbox-game")).read_text()
         parser = script[script.index('while [ "$#" -gt 0 ]; do'):]
         parser = parser[:parser.index("\ndone\n")]
         options = set(re.findall(r"^\s+(?:-h\|)?(--[a-z0-9-]+)(?:=\*)?\)", parser, re.M))
@@ -6620,22 +6623,22 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         bindir.mkdir(parents=True)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         stopped = self.base / "stopped"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\n" "$@" > "{stopped}"\n')
         stub.chmod(0o755)
         self.prepare_dialog([])
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(self.game)
         for response in ("1", "2"):
             self.env["DIALOG_EXIT"] = response
-            subprocess.run([str(ROOT / "Stop sandboxed game")], env=self.env,
+            subprocess.run([str(repo_path("Stop sandboxed game"))], env=self.env,
                            capture_output=True, timeout=15)
             self.assertFalse(stopped.exists())
         self.env["DIALOG_EXIT"] = "0"
-        result = subprocess.run([str(ROOT / "Stop sandboxed game")], env=self.env,
+        result = subprocess.run([str(repo_path("Stop sandboxed game"))], env=self.env,
                                 capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(stopped.read_text().splitlines(), ["--stop", "game"])
@@ -6646,15 +6649,15 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         bindir.mkdir(parents=True, exist_ok=True)
         for script in ("sandbox-game", "sandbox-game-lib"):
             if not (bindir / script).exists():
-                (bindir / script).symlink_to(ROOT / script)
+                (bindir / script).symlink_to(repo_path(script))
         self.prepare_dialog(form, launch_with)
         game = game or self.game
         self.env["PATH"] = str(bindir) + ":/usr/bin:/bin"
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(game)
-        subprocess.run([str(ROOT / "Sandbox game preferences")], env=self.env,
+        subprocess.run([str(repo_path("Sandbox game preferences"))], env=self.env,
                        capture_output=True, timeout=15, check=True)
         import runpy
-        module = runpy.run_path(str(ROOT / "sandbox-game-dialog"))
+        module = runpy.run_path(str(repo_path("sandbox-game-dialog")))
         state = module["Preferences"](json.loads(Path(self.env["DIALOG_RECORD"]).read_text()))
         if launch_with:
             state.set_runtime("proton" if launch_with == "Proton (Windows .exe)" else "auto")
@@ -6682,11 +6685,11 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         bindir.mkdir(parents=True)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         recorded = self.base / "launched"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\n" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         config = self.home / ".config" / "sandbox-game"
@@ -6707,7 +6710,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
             for selection in (game, entry, exe):
                 with self.subTest(engine=engine, selection=selection):
                     self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(selection)
-                    result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+                    result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                             capture_output=True, text=True, timeout=15)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     args = recorded.read_text().splitlines()
@@ -6719,7 +6722,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         # A per-game auto choice overrides the library's forced Proton.
         (config / "games" / "native").write_text("launch_with=auto\n")
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(game)
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(recorded.read_text().splitlines()[-1], "/game/start.sh")
@@ -6729,7 +6732,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.env["SANDBOX_DIALOG"] = str(ROOT / "tests" / "dialog_recorder.py")
         error = self.base / "error-dialog"
         self.env["DIALOG_RECORD"] = str(error)
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Proton requested, but no Windows .exe", error.read_text())
@@ -6741,12 +6744,12 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True, exist_ok=True)
         if not (helpers / "sandbox-game-lib").exists():
-            (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+            (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         recorded = self.base / "launched"
         stub = bindir / "sandbox-game"
         stub.unlink(missing_ok=True)
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\n" "$@" > "{recorded}"\n{then}\n')
         stub.chmod(0o755)
         self.env["PATH"] = "/usr/bin:/bin"
@@ -6772,7 +6775,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         (self.game / "Game.exe").write_bytes(b"windows")
         for selection in (self.game, binary):
             self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(selection)
-            result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+            result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
             args = recorded.read_text().splitlines()
@@ -6823,7 +6826,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.assertFalse((self.home / "game-sandboxes/game/overlay/rw/readme.txt").exists())
         recorded = self.stub_launcher()
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(data)
-        subprocess.run([str(ROOT / "Sandbox game")], env=self.env, capture_output=True, timeout=15)
+        subprocess.run([str(repo_path("Sandbox game"))], env=self.env, capture_output=True, timeout=15)
         self.assertEqual(recorded.read_text().splitlines()[-1], "/game/readme.txt")
         (self.game / "Game.sh").write_text("#!/bin/sh -e\r\necho \"ran $0\"\n")
         (self.game / "plain.sh").write_text("echo \"plain $0\"\n")
@@ -6872,7 +6875,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         config.mkdir(parents=True, exist_ok=True)
         (config / self.cli("--print-name", game).stdout.strip()).write_text(prefs)
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(game)
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         return recorded.read_text().splitlines()
@@ -6985,7 +6988,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         for prefs, hint in (("", 'turn on ".NET runtime" in Sandbox game preferences'),
                             ("dotnet=1\n", "not a version it accepts")):
             (config / "epinelps").write_text(prefs)
-            result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+            result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 131)
             shown = json.loads((self.base / "shown.json").read_text())
@@ -6995,7 +6998,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
             self.assertIn("You must install .NET", shown[-1])
         # Nothing about .NET for other failures.
         self.stub_launcher("exit 1")
-        subprocess.run([str(ROOT / "Sandbox game")], env=self.env, capture_output=True, timeout=15)
+        subprocess.run([str(repo_path("Sandbox game"))], env=self.env, capture_output=True, timeout=15)
         self.assertNotIn(".NET", json.loads((self.base / "shown.json").read_text())[-1])
 
     def test_preferences_offer_and_save_the_dotnet_runtime(self):
@@ -7077,7 +7080,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         (config / "defaults").write_text("ro_folders=/mnt/Shared:/mnt/Library\n")
         recorded = self.stub_launcher()
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(self.game)
-        subprocess.run([str(ROOT / "Sandbox game")], env=self.env, capture_output=True, timeout=15, check=True)
+        subprocess.run([str(repo_path("Sandbox game"))], env=self.env, capture_output=True, timeout=15, check=True)
         self.assertEqual([a for a in recorded.read_text().splitlines() if a.startswith("--ro-folder")],
                          ["--ro-folder=/mnt/Shared", "--ro-folder=/mnt/Library"])
 
@@ -7380,7 +7383,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         scripts.mkdir(exist_ok=True)
         for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
                      "sandbox-landlock", "sandbox-attach"):
-            shutil.copy2(ROOT / name, scripts / name)
+            shutil.copy2(repo_path(name), scripts / name)
         log = self.base / "discord-helper.log"
         self.env["DISCORD_STUB_LOG"] = str(log)
         stub = scripts / "sandbox-discord-bridge"
@@ -7548,7 +7551,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         bindir = self.home / ".local" / "bin"
         bindir.mkdir(parents=True)
         for script in ("sandbox-game", "sandbox-game-lib"):
-            (bindir / script).symlink_to(ROOT / script)
+            (bindir / script).symlink_to(repo_path(script))
         name = self.cli("--print-name", self.game).stdout.strip()
         games = self.home / ".config" / "sandbox-game" / "games"
         games.mkdir(parents=True)
@@ -7559,7 +7562,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
                              "", "This game only"])
         self.env["PATH"] = str(bindir) + ":/usr/bin:/bin"
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(self.game)
-        result = subprocess.run([str(ROOT / "Sandbox game preferences")],
+        result = subprocess.run([str(repo_path("Sandbox game preferences"))],
                                 env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         request = json.loads(Path(self.env["DIALOG_RECORD"]).read_text())
@@ -7647,7 +7650,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         (capture / "rw" / "save").write_text("old save")
         (capture / "overlay" / "rw").mkdir(parents=True)
         result = subprocess.run(
-            [str(ROOT / "sandbox-game"), "--headless", "--name", "both", str(self.game), "/bin/true"],
+            [str(repo_path("sandbox-game")), "--headless", "--name", "both", str(self.game), "/bin/true"],
             env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("both overlay/ and an old rw/", result.stderr)
@@ -7663,7 +7666,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         (bindir / "mv").write_text("#!/bin/sh\nexit 1\n")
         (bindir / "mv").chmod(0o755)
         result = subprocess.run(
-            [str(ROOT / "sandbox-game"), "--headless", "--name", "old", str(self.game), "/bin/true"],
+            [str(repo_path("sandbox-game")), "--headless", "--name", "old", str(self.game), "/bin/true"],
             env={**self.env, "PATH": str(bindir) + ":/usr/bin:/bin"},
             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
         self.assertNotEqual(result.returncode, 0)
@@ -7685,7 +7688,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
             'case "$last" in */work) exit 1;; esac\nexec /bin/mv "$@"\n')
         (bindir / "mv").chmod(0o755)
         result = subprocess.run(
-            [str(ROOT / "sandbox-game"), "--headless", "--name", "old", str(self.game), "/bin/true"],
+            [str(repo_path("sandbox-game")), "--headless", "--name", "old", str(self.game), "/bin/true"],
             env={**self.env, "PATH": str(bindir) + ":/usr/bin:/bin"},
             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
         self.assertNotEqual(result.returncode, 0)
@@ -7831,7 +7834,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         # socket under a read-only rule refuses the connection; one under a
         # writable rule (gamescope's own, sound) takes it. The outer layer,
         # gamescope's, reaches both.
-        landlock = str(ROOT / "sandbox-landlock")
+        landlock = str(repo_path("sandbox-landlock"))
         if subprocess.run([landlock, "--has-unix-connect"]).returncode != 0:
             self.skipTest("this kernel's Landlock cannot restrict connecting to sockets")
         import socket
@@ -7889,7 +7892,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
             "except OSError:\n"
             "    via_proc = False\n"
             "print(got >= 0, via_proc)\n")
-        landlock = str(ROOT / "sandbox-landlock")
+        landlock = str(repo_path("sandbox-landlock"))
         rules = ["--ro", "/usr", "--ro", "/proc", "--ro", "/etc", "--ro", str(self.base),
                  "--ro", str(ROOT)]
         def steal(*inner):
@@ -8060,13 +8063,13 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
             scripts.mkdir(exist_ok=True)
             for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock",
                          "sandbox-attach", "sandbox-uid"):
-                shutil.copy2(ROOT / name, scripts / name)
+                shutil.copy2(repo_path(name), scripts / name)
             (scripts / "virtual-gpu").mkdir(exist_ok=True)
             shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
                          scripts / "virtual-gpu/xwayland-no-glamor")
             icd = scripts / "virtio_icd.json"
             icd.write_text("{}\n")
-            src = (ROOT / "sandbox-game").read_text()
+            src = (repo_path("sandbox-game")).read_text()
             old = 'VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"'
             self.assertIn(old, src)
             sg = scripts / "sandbox-game"
@@ -8291,7 +8294,7 @@ time.sleep(600)
         # 1. Real sandbox-landlock with --unix-connect-where-writable blocks
         # connecting to an unallowed host Unix socket even on a shared rootfs.
         ll = subprocess.run(
-            [str(ROOT / "sandbox-landlock"), "--require", "fs,scope",
+            [str(repo_path("sandbox-landlock")), "--require", "fs,scope",
              "--unix-connect-where-writable", "--ls", "/", "--ro", "/usr",
              "--ro", "/etc", "--", sys.executable, "-c",
              "import errno, socket, sys\n"
@@ -8353,12 +8356,12 @@ time.sleep(600)
         # to the shared clients group (g:<SB_CLIENTS>:rw), and fail closed if
         # chmod or setfacl fails or the socket path is not a socket.
         bindir = self.venus_stub()
-        if self.sandbox_game == ROOT / "sandbox-game":
+        if self.sandbox_game == repo_path("sandbox-game"):
             scripts = self.base / "venus-uid-scripts"
             scripts.mkdir(exist_ok=True)
             for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
                          "sandbox-landlock", "sandbox-attach"):
-                shutil.copy2(ROOT / name, scripts / name)
+                shutil.copy2(repo_path(name), scripts / name)
             (scripts / "virtual-gpu").mkdir(exist_ok=True)
             shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
                          scripts / "virtual-gpu/xwayland-no-glamor")
@@ -8540,12 +8543,12 @@ time.sleep(600)
         # On Landlock ABI < 6, --virtual-gpu must fail before creating
         # venus-cache or starting virgl_test_server.
         bindir = self.venus_stub()
-        if self.sandbox_game == ROOT / "sandbox-game":
+        if self.sandbox_game == repo_path("sandbox-game"):
             scripts = self.base / "venus-ll-scripts"
             scripts.mkdir(exist_ok=True)
             for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
                          "sandbox-attach", "sandbox-uid"):
-                shutil.copy2(ROOT / name, scripts / name)
+                shutil.copy2(repo_path(name), scripts / name)
             (scripts / "virtual-gpu").mkdir(exist_ok=True)
             shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
                          scripts / "virtual-gpu/xwayland-no-glamor")
@@ -8561,7 +8564,7 @@ time.sleep(600)
 
         # Restore real sandbox-landlock and verify --require landlock,scoped
         # does not produce duplicate fs,scope,fs,scope.
-        shutil.copy2(ROOT / "sandbox-landlock", ll_stub)
+        shutil.copy2(repo_path("sandbox-landlock"), ll_stub)
         args = self.recorded_args("--virtual-gpu", "--require", "landlock,scoped", "--headless")
         req_vals = [args[i + 1] for i, a in enumerate(args) if a == "--require"]
         self.assertEqual(req_vals, ["fs,scope"])
@@ -8573,10 +8576,10 @@ time.sleep(600)
         scripts = self.base / "no-vg-scripts"
         scripts.mkdir(exist_ok=True)
         for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock"):
-            shutil.copy2(ROOT / name, scripts / name)
+            shutil.copy2(repo_path(name), scripts / name)
         icd = scripts / "virtio_icd.json"
         icd.write_text("{}\n")
-        src = (ROOT / "sandbox-game").read_text()
+        src = (repo_path("sandbox-game")).read_text()
         old = 'VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"'
         sg = scripts / "sandbox-game"
         sg.write_text(src.replace(old, f'VIRTIO_ICD="{icd}"', 1))
@@ -8612,17 +8615,17 @@ time.sleep(600)
         # sandbox-game --check marks venus 'ok' when all prerequisites are
         # present, and '--' listing only the missing ones otherwise.
         bindir = self.venus_stub()
-        if self.sandbox_game == ROOT / "sandbox-game":
+        if self.sandbox_game == repo_path("sandbox-game"):
             scripts = self.base / "venus-check-scripts"
             scripts.mkdir(exist_ok=True)
             for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock"):
-                shutil.copy2(ROOT / name, scripts / name)
+                shutil.copy2(repo_path(name), scripts / name)
             (scripts / "virtual-gpu").mkdir(exist_ok=True)
             shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
                          scripts / "virtual-gpu/xwayland-no-glamor")
             icd = scripts / "virtio_icd.json"
             icd.write_text("{}\n")
-            src = (ROOT / "sandbox-game").read_text()
+            src = (repo_path("sandbox-game")).read_text()
             old = 'VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"'
             sg = scripts / "sandbox-game"
             sg.write_text(src.replace(old, f'VIRTIO_ICD="{icd}"', 1))
@@ -8691,13 +8694,13 @@ time.sleep(600)
         scripts.mkdir(exist_ok=True)
         for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock",
                      "sandbox-attach", "sandbox-uid"):
-            shutil.copy2(ROOT / name, scripts / name)
+            shutil.copy2(repo_path(name), scripts / name)
         (scripts / "virtual-gpu").mkdir(exist_ok=True)
         shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
                      scripts / "virtual-gpu/xwayland-no-glamor")
         icd = scripts / "virtio_icd.json"
         icd.write_text("{}\n")
-        src = (ROOT / "sandbox-game").read_text()
+        src = (repo_path("sandbox-game")).read_text()
         old_icd = 'VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"'
         old_dev = 'for device in /dev/dri/renderD*; do\n            [ ! -c "$device" ] || DEVICE_ARGS+=( --dev-bind "$device" "$device" )\n        done'
         self.assertIn(old_icd, src)
@@ -8768,12 +8771,12 @@ time.sleep(600)
         # --unix-connect for both /run/sandbox-venus/venus.sock and
         # $RT/discord-ipc-0 without interfering with each other.
         self.venus_stub()
-        if self.sandbox_game == ROOT / "sandbox-game":
+        if self.sandbox_game == repo_path("sandbox-game"):
             scripts = self.base / "venus-discord-scripts"
             scripts.mkdir(exist_ok=True)
             for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
                          "sandbox-landlock", "sandbox-attach", "sandbox-uid"):
-                shutil.copy2(ROOT / name, scripts / name)
+                shutil.copy2(repo_path(name), scripts / name)
             (scripts / "virtual-gpu").mkdir(exist_ok=True)
             shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
                          scripts / "virtual-gpu/xwayland-no-glamor")
@@ -9247,12 +9250,12 @@ time.sleep(60)
         # child-pid was written and a child is blocked on fd 11), sandbox-game
         # must kill $CHILD rather than write 'x' to fd 13 and orphan the game.
         bindir = self.venus_stub()
-        if self.sandbox_game == ROOT / "sandbox-game":
+        if self.sandbox_game == repo_path("sandbox-game"):
             scripts = self.base / "venus-net-scripts"
             scripts.mkdir(exist_ok=True)
             for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
                          "sandbox-landlock", "sandbox-attach", "sandbox-uid"):
-                shutil.copy2(ROOT / name, scripts / name)
+                shutil.copy2(repo_path(name), scripts / name)
             (scripts / "virtual-gpu").mkdir(exist_ok=True)
             shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
                          scripts / "virtual-gpu/xwayland-no-glamor")
@@ -9344,7 +9347,7 @@ time.sleep(60)
         # The server.py the launch writes, lifted from the heredoc: the fd
         # inheritance it gets is the launcher's, which no container can fake
         # through a real bwrap here.
-        source = (ROOT / "sandbox-game").read_text()
+        source = (repo_path("sandbox-game")).read_text()
         marker = 'cat > "$VENUS_DIR/server.py" 18>&- <<\'PY\'\n'
         start = source.index(marker) + len(marker)
         directory.mkdir(parents=True, exist_ok=True)
@@ -9447,10 +9450,10 @@ time.sleep(60)
         scripts = self.base / "fd-scripts"
         scripts.mkdir()
         for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock"):
-            shutil.copy2(ROOT / name, scripts / name)
+            shutil.copy2(repo_path(name), scripts / name)
         absent = self.base / "no-hostname"
         script = scripts / "sandbox-game"
-        script.write_text((ROOT / "sandbox-game").read_text().replace(
+        script.write_text((repo_path("sandbox-game")).read_text().replace(
             "[ -e /etc/hostname ]", f'[ -e "{absent}" ]', 1))
         script.chmod(0o755)
         bindir = self.base / "fd-bin"
@@ -9485,7 +9488,7 @@ time.sleep(60)
         self.assertFalse(fds[5].startswith("pipe:"), fds[5])
 
     def test_background_helpers_and_scopes_do_not_inherit_launcher_fds(self):
-        source = (ROOT / "sandbox-game").read_text()
+        source = (repo_path("sandbox-game")).read_text()
         self.assertNotIn("exec 8< <(", source)
         self.assertNotIn("exec 5< <(", source)
         coproc = source.split("coproc WL_CONTEXT {", 1)[1].split("\n    }", 1)[0]
@@ -9505,7 +9508,7 @@ time.sleep(60)
         (capture / "uid").write_text("7\n")
         (capture / "home" / "save").write_text("keep\n")
         result = subprocess.run(
-            [str(ROOT / "sandbox-game"), "--headless", "--name", "bad-uid",
+            [str(repo_path("sandbox-game")), "--headless", "--name", "bad-uid",
              str(self.game), "/bin/true"],
             env={**self.env, "SANDBOX_SEPARATE_UID": "yes"},
             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
@@ -9529,7 +9532,7 @@ time.sleep(60)
             "exit 0\n")
         (bindir / "bwrap").chmod(0o755)
         result = subprocess.run(
-            [str(ROOT / "sandbox-game"), "--headless", str(self.game), "/game/Game"],
+            [str(repo_path("sandbox-game")), "--headless", str(self.game), "/game/Game"],
             env={**self.env, "PATH": str(bindir) + ":/usr/bin:/bin"},
             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -9541,7 +9544,7 @@ time.sleep(60)
 
     def test_signals_clean_up_and_then_reexecute_the_signal(self):
         import signal
-        source = (ROOT / "sandbox-game").read_text()
+        source = (repo_path("sandbox-game")).read_text()
         for name in ("INT", "TERM", "HUP"):
             self.assertIn(f"trap 'on_signal {name} ", source)
         for name, number in (("INT", 130), ("TERM", 143), ("HUP", 129)):
@@ -9550,7 +9553,7 @@ time.sleep(60)
                 script = self.base / f"signal-{name}.sh"
                 script.write_text(
                     "set -u\n"
-                    f"source <(sed -n '/^on_signal() {{/,/^}}/p' {ROOT / 'sandbox-game'})\n"
+                    f"source <(sed -n '/^on_signal() {{/,/^}}/p' {repo_path('sandbox-game')})\n"
                     f"cleanup() {{ printf cleaned > {str(marker)!r}; }}\n"
                     f"trap 'on_signal {name} {number}' {name}\n"
                     f"kill -{name} $$\n"
@@ -9566,8 +9569,8 @@ time.sleep(60)
         """A sandbox-game whose network helper is this code, for the NET path."""
         scripts = Path(tempfile.mkdtemp(dir=self.base))
         for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock"):
-            shutil.copy2(ROOT / name, scripts / name)
-        source = (ROOT / "sandbox-game").read_text()
+            shutil.copy2(repo_path(name), scripts / name)
+        source = (repo_path("sandbox-game")).read_text()
         head, rest = source.split("read -r -d '' NET_HELPER <<'EOF' || true\n", 1)
         _, tail = rest.split("\nEOF\n", 1)
         script = scripts / "sandbox-game"
@@ -9616,7 +9619,7 @@ time.sleep(60)
         script = self.base / "cleanup-pasta.sh"
         script.write_text(
             "set -u\n"
-            f"source <(sed -n '/^cleanup() {{/,/^}}/p' {ROOT / 'sandbox-game'})\n"
+            f"source <(sed -n '/^cleanup() {{/,/^}}/p' {repo_path('sandbox-game')})\n"
             f"CAP={str(capture)!r}; SEPARATE_UID=0; UIDHELPER=''; CLEANED=0\n"
             "CLEANUP=(); PROTON_LAYER=''; BW=''; FIFOS=''; HOSTS_TMP=''\n"
             "RUNTIME_SOCKETS=''; WL_CONTEXT_HELPER=''; WL_CONTEXT_FD=''; PLAY_START=''\n"
@@ -9689,7 +9692,7 @@ time.sleep(60)
         script = self.base / "exec-bit-closed.sh"
         script.write_text(
             "set -euo pipefail\n"
-            f"source <(sed -n '/^exec_bit() {{/,/^}}/p' {ROOT / 'sandbox-game'})\n"
+            f"source <(sed -n '/^exec_bit() {{/,/^}}/p' {repo_path('sandbox-game')})\n"
             f"GAMEDIR={str(self.game)!r}; CAP={str(capture)!r}\n"
             "SEPARATE_UID=1; RECLAIMED=0; EXEC_PREFIX=()\n"
             "elf_programs() { printf 'elf\\n'; }\n"
@@ -9702,7 +9705,7 @@ time.sleep(60)
         copy.chmod(0)
         script.write_text(
             "set -euo pipefail\n"
-            f"source <(sed -n '/^exec_bit() {{/,/^}}/p' {ROOT / 'sandbox-game'})\n"
+            f"source <(sed -n '/^exec_bit() {{/,/^}}/p' {repo_path('sandbox-game')})\n"
             f"GAMEDIR={str(self.game)!r}; CAP={str(capture)!r}\n"
             "SEPARATE_UID=1; RECLAIMED=0; EXEC_PREFIX=()\n"
             "elf_programs() { printf 'elf\\n'; }\n"
@@ -9712,7 +9715,7 @@ time.sleep(60)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_writable_hosts_reclaims_before_reading(self):
-        source = (ROOT / "sandbox-game").read_text()
+        source = (repo_path("sandbox-game")).read_text()
         block = source.split('if [ "$HOSTS_RW" = 1 ]; then', 1)[1]
         block = block.split("        exec 4<<", 1)[0]
         self.assertIn("mine ||", block)
@@ -9732,7 +9735,7 @@ time.sleep(60)
             "exit 0\n")
         (bindir / "bwrap").chmod(0o755)
         result = subprocess.run(
-            [str(ROOT / "sandbox-game"), "--headless", "--name", "hosts-closed",
+            [str(repo_path("sandbox-game")), "--headless", "--name", "hosts-closed",
              "--hosts-writable", "--add-host", "10.0.0.9 game.example",
              str(self.game), "/bin/true"],
             env={**self.env, "PATH": str(bindir) + ":/usr/bin:/bin"},
@@ -9751,7 +9754,7 @@ time.sleep(60)
         wrapper = bindir / "sandbox-game"
         wrapper.write_text(
             "#!/bin/bash\n"
-            f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+            f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
             "printf 'sandbox-game: warning: LEGIT\\n' >&2\n"
             '[ -z "${SANDBOX_WARNING_BOUNDARY:-}" ] || '
             'stat -L -c %s /proc/self/fd/2 > "$SANDBOX_WARNING_BOUNDARY"\n'
@@ -9764,11 +9767,11 @@ time.sleep(60)
         notify.chmod(0o755)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         env = {**self.env, "SANDBOX_BACKEND": str(wrapper),
                "PATH": str(bindir) + ":/usr/bin:/bin",
                "NAUTILUS_SCRIPT_SELECTED_FILE_PATHS": str(game)}
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=env,
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(notify_log.is_file(), "no notification was attempted")
@@ -9790,7 +9793,7 @@ time.sleep(60)
         bindir.mkdir()
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         'echo "\'game\' is already running" >&2\n'
                         'exit 1\n')
         stub.chmod(0o755)
@@ -9799,14 +9802,14 @@ time.sleep(60)
         notify.chmod(0o755)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True, exist_ok=True)
-        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         env = {**self.env, "SANDBOX_BACKEND": str(stub),
                "PATH": str(bindir) + ":/usr/bin:/bin",
                "NAUTILUS_SCRIPT_SELECTED_FILE_PATHS": str(self.game),
                "SANDBOX_DIALOG": str(ROOT / "tests" / "dialog_recorder.py"),
                "DIALOG_RECORD": str(self.base / "failure.json"),
                "DIALOG_EXIT": "1"}
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=env,
                                 capture_output=True, text=True, timeout=20)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(log.read_text(), "the running game's log\n")
@@ -9817,11 +9820,11 @@ time.sleep(60)
         bindir.mkdir(parents=True)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(ROOT / "sandbox-game-lib")
+        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
         recorded = self.base / "stopped-args"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\n" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         weird = self.base / "odd\nname"
@@ -9829,14 +9832,14 @@ time.sleep(60)
         self.prepare_dialog([])
         self.env["PATH"] = str(bindir) + ":/usr/bin:/bin"
         self.env["DIALOG_EXIT"] = "0"
-        result = subprocess.run([str(ROOT / "Stop sandboxed game"), str(weird)],
+        result = subprocess.run([str(repo_path("Stop sandboxed game")), str(weird)],
                                 env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(recorded.read_text().splitlines()[0], "--stop")
         recorded.unlink()
         self.env.pop("DIALOG_EXIT")
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = f"{weird}\n{self.game}\n"
-        result = subprocess.run([str(ROOT / "Stop sandboxed game")],
+        result = subprocess.run([str(repo_path("Stop sandboxed game"))],
                                 env=self.env, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Select one file or folder", result.stderr)
@@ -9859,16 +9862,16 @@ time.sleep(60)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
         for helper in ("sandbox-game-lib", "nwjs-casefold.js"):
-            (helpers / helper).symlink_to(ROOT / helper)
+            (helpers / helper).symlink_to(repo_path(helper))
         recorded = self.base / "launched"
         stub = bindir / "sandbox-game"
         stub.write_text('#!/bin/sh\n'
-                        f'[ "$1" = --print-name ] && exec "{ROOT / "sandbox-game"}" "$@"\n'
+                        f'[ "$1" = --print-name ] && exec "{repo_path("sandbox-game")}" "$@"\n'
                         f'printf "%s\\0" "$@" > "{recorded}"\n')
         stub.chmod(0o755)
         self.env["PATH"] = "/usr/bin:/bin"
         self.env["NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"] = str(game)
-        result = subprocess.run([str(ROOT / "Sandbox game")], env=self.env,
+        result = subprocess.run([str(repo_path("Sandbox game"))], env=self.env,
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         args = recorded.read_text().split("\0")[:-1]
@@ -10017,7 +10020,7 @@ async function main() {
 main().catch((error) => { console.error(error); process.exit(1); });
 '''
         result = subprocess.run(["node", "-e", script, "casefold", str(app),
-                                 str(ROOT / "nwjs-casefold.js")],
+                                 str(repo_path("nwjs-casefold.js"))],
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("casefold edges ok", result.stdout)
@@ -10118,7 +10121,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         (game / "locked").chmod(0)
         try:
             script = f'''set -euo pipefail
-. {str(ROOT / "sandbox-game-lib")!r}
+. {str(repo_path("sandbox-game-lib"))!r}
 game={str(game)!r}
 exes="$(find_exes "$game")"
 [[ "$exes" == *data/Game.exe* ]]
@@ -10139,7 +10142,7 @@ printf 'ok\\n'
         self.assertEqual(result.stdout.strip(), "ok")
 
     def test_rank_launchers_handles_slashes_and_backslashes_literally(self):
-        script = f'. {str(ROOT / "sandbox-game-lib")!r}\nrank_launchers "$RANK_DIR" unins'
+        script = f'. {str(repo_path("sandbox-game-lib"))!r}\nrank_launchers "$RANK_DIR" unins'
         cases = (
             ("Game///", "5\t/a/Game.exe\n10\t/a/Other.exe\n", "/a/Game.exe"),
             ("foo\\nbar", "5\t/a/foo\\nbar\n10\t/a/other\n", "/a/foo\\nbar"),
@@ -10155,7 +10158,7 @@ printf 'ok\\n'
 
     def test_parse_requirements_reads_every_line(self):
         script = f'''set -euo pipefail
-. {str(ROOT / "sandbox-game-lib")!r}
+. {str(repo_path("sandbox-game-lib"))!r}
 R_REQUIRE=
 parse_requirements "audio,
 seccomp\tlimits"
@@ -10173,7 +10176,7 @@ bogus"; then exit 9; fi
         libdir = self.base / "uidlib"
         libdir.mkdir()
         lib = libdir / "sandbox-game-lib"
-        shutil.copy2(ROOT / "sandbox-game-lib", lib)
+        shutil.copy2(repo_path("sandbox-game-lib"), lib)
         env = {**self.env, "HOME": str(self.home), "PATH": "/usr/bin:/bin"}
         env.pop("SANDBOX_UID_HELPER", None)
 
@@ -10204,7 +10207,7 @@ bogus"; then exit 9; fi
         self.assertEqual(resolved({"PATH": str(bindir) + ":/usr/bin:/bin"}), str(onpath))
 
     def test_gamescope_size_options_accept_all_spellings(self):
-        source = (ROOT / "sandbox-game-lib").read_text()
+        source = (repo_path("sandbox-game-lib")).read_text()
         start = source.index("    ga_parse() {")
         end = source.index("    ga_join() {", start)
         function = source[start:end]
@@ -10227,7 +10230,7 @@ bogus"; then exit 9; fi
                 self.assertEqual(result.stdout.strip(), expected)
 
     def test_host_oui_uses_default_when_ip_is_missing_or_fails(self):
-        source = (ROOT / "sandbox-game").read_text()
+        source = (repo_path("sandbox-game")).read_text()
         function = "host_oui() {" + source.split("host_oui() {", 1)[1].split("\n}\n", 1)[0] + "\n}"
         script = function + "\nhost_oui\n"
         bindir = self.base / "oui-bin"
@@ -10257,7 +10260,7 @@ bogus"; then exit 9; fi
         scripts = self.base / "pasta-copy"
         scripts.mkdir()
         for name in ("sandbox-game", "sandbox-game-lib"):
-            shutil.copy2(ROOT / name, scripts / name)
+            shutil.copy2(repo_path(name), scripts / name)
         marker = "    # cleanup() ends pasta with the game, by the pid it writes here; labeled\n"
         source = (scripts / "sandbox-game").read_text()
         self.assertIn(marker, source)
@@ -10297,7 +10300,7 @@ bogus"; then exit 9; fi
         ip.write_text("#!/bin/sh\nexit 1\n")
         ip.chmod(0o755)
         result = subprocess.run(
-            [str(ROOT / "sandbox-game"), "--headless", "--net", "--name", "net-fail",
+            [str(repo_path("sandbox-game")), "--headless", "--net", "--name", "net-fail",
              str(self.game), "/bin/true"],
             env={**self.env, "PATH": str(bindir) + ":/usr/bin:/bin"},
             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
@@ -10326,7 +10329,7 @@ exit 0
         pasta.chmod(0o755)
         marker = self.home / "game-sandboxes" / "sig-race" / "home" / "ran"
         proc = subprocess.Popen(
-            [str(ROOT / "sandbox-game"), "--headless", "--net", "--name", "sig-race",
+            [str(repo_path("sandbox-game")), "--headless", "--net", "--name", "sig-race",
              str(self.game), "/bin/sh", "-c", 'touch "$HOME/ran"'],
             env={**self.env, "PATH": str(bindir) + ":/usr/bin:/bin"},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -10356,7 +10359,7 @@ exit 0
         # resets both, so a Ctrl-C reaches the sandbox itself.
         name = "sig-disposition"
         proc = subprocess.Popen(
-            [str(ROOT / "sandbox-game"), "--headless", "--name", name,
+            [str(repo_path("sandbox-game")), "--headless", "--name", name,
              str(self.game), "/bin/sh", "-c", "echo ready; exec sleep 60"],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(proc.stdout.close)
@@ -10409,7 +10412,7 @@ exit 0
         pasta.chmod(0o755)
         with source.open() as stream:
             result = subprocess.run(
-                [str(ROOT / "sandbox-game"), "--headless", "--net", "--name", "pasta-stdio",
+                [str(repo_path("sandbox-game")), "--headless", "--net", "--name", "pasta-stdio",
                  str(self.game), "/bin/true"],
                 env={**self.env, "PATH": str(bindir) + ":/usr/bin:/bin"},
                 stdin=stream, capture_output=True, text=True, timeout=60)
@@ -10420,7 +10423,7 @@ exit 0
         self.assertIn("stub pasta on stderr", result.stderr)
 
     def test_proton_waits_with_dist_wineserver_as_fallback(self):
-        source = (ROOT / "sandbox-game").read_text()
+        source = (repo_path("sandbox-game")).read_text()
         opening = "set -- /bin/sh -c '"
         start = source.index(opening) + len(opening)
         end = source.index("' sh /proton/proton run", start)
@@ -10502,7 +10505,7 @@ class SeparateUidTests(unittest.TestCase):
 
     def sandbox_uid(self, name):
         capture = self.home / "game-sandboxes" / name
-        out = subprocess.run([str(ROOT / "sandbox-uid"), "ids", str(capture)], env=self.env,
+        out = subprocess.run([str(repo_path("sandbox-uid")), "ids", str(capture)], env=self.env,
                              capture_output=True, text=True, check=True).stdout.split()
         return int(out[0])
 
@@ -10516,9 +10519,9 @@ class SeparateUidTests(unittest.TestCase):
         # taken back to be looked into, not passed over.
         def close(roaming):
             capture = roaming.parents[6]
-            subprocess.run([str(ROOT / "sandbox-uid"), "index", str(capture)],
+            subprocess.run([str(repo_path("sandbox-uid")), "index", str(capture)],
                            env=self.env, check=True, capture_output=True, timeout=30)
-            subprocess.run([str(ROOT / "sandbox-uid"), "run", str(capture), "--", "sh", "-ec",
+            subprocess.run([str(repo_path("sandbox-uid")), "run", str(capture), "--", "sh", "-ec",
                             f'chown -R {os.getuid()}:{os.getgid()} "$1"; chmod 0700 "$1"',
                             "sh", str(roaming)], env=self.env, check=True, timeout=30)
             self.assertFalse(os.access(roaming, os.X_OK))
@@ -10559,7 +10562,7 @@ class SeparateUidTests(unittest.TestCase):
     def test_forget_does_not_allocate_a_uid(self):
         capture = self.home / "game-sandboxes" / "no-uid"
         capture.mkdir(parents=True)
-        result = subprocess.run([str(ROOT / "sandbox-uid"), "forget", str(capture)],
+        result = subprocess.run([str(repo_path("sandbox-uid")), "forget", str(capture)],
                                 env=self.env, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("has no uid of its own", result.stderr)
@@ -10574,7 +10577,7 @@ class SeparateUidTests(unittest.TestCase):
         scripts = self.base / "failing-forget"
         scripts.mkdir()
         for item in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock"):
-            shutil.copy2(ROOT / item, scripts / item)
+            shutil.copy2(repo_path(item), scripts / item)
         wrapper = scripts / "sandbox-uid"
         wrapper.write_text(
             "#!/bin/sh\n"
@@ -10582,7 +10585,7 @@ class SeparateUidTests(unittest.TestCase):
             '    echo "sandbox-uid: could not remove the sandbox\'s ACL entries" >&2\n'
             '    exit 1\n'
             'fi\n'
-            f'exec {str(ROOT / "sandbox-uid")!r} "$@"\n')
+            f'exec {str(repo_path("sandbox-uid"))!r} "$@"\n')
         wrapper.chmod(0o755)
         result = subprocess.run(
             [str(scripts / "sandbox-game"), "--headless", str(self.game), "/bin/true"],
@@ -10635,7 +10638,7 @@ class SeparateUidTests(unittest.TestCase):
         out = self.base / "out"
         with out.open("w") as f:
             rc = subprocess.run(
-                [str(ROOT / "sandbox-game"), "--headless", "--hosts-writable", str(self.game),
+                [str(repo_path("sandbox-game")), "--headless", "--hosts-writable", str(self.game),
                  "/bin/sh", "-ec", "echo 192.0.2.1 x.example >> /etc/hosts; "
                  "echo reopened > /dev/stdout"],
                 env=self.env, stdout=f, stderr=subprocess.DEVNULL, timeout=15).returncode
@@ -10809,7 +10812,7 @@ class SeparateUidTests(unittest.TestCase):
         link = self.base / "dangling"
         link.symlink_to(self.base / "missing")
         result = subprocess.run(
-            [str(ROOT / "sandbox-uid"), "launch", str(capture), "--", shutil.which("bwrap"),
+            [str(repo_path("sandbox-uid")), "launch", str(capture), "--", shutil.which("bwrap"),
              "--ro-bind", "/", "/", "--ro-bind-try", str(link), "/mnt", "--", "/bin/true"],
             env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -10831,7 +10834,7 @@ class SeparateUidTests(unittest.TestCase):
 
 def systemd_backend():
     """Why the systemd backend cannot run here, or None."""
-    result = subprocess.run([str(ROOT / "sandbox-uid"), "managed-available"],
+    result = subprocess.run([str(repo_path("sandbox-uid")), "managed-available"],
                             capture_output=True, text=True)
     return result.stderr.strip() or None if result.returncode else None
 
@@ -10899,7 +10902,7 @@ class SystemdBackendTests(unittest.TestCase):
         self.run_guest("true")
         name = self.cli("--print-name", self.game).stdout.strip()
         capture = self.home / "game-sandboxes" / name
-        result = subprocess.run([str(ROOT / "sandbox-uid"), "run", str(capture), "--", "id", "-u"],
+        result = subprocess.run([str(repo_path("sandbox-uid")), "run", str(capture), "--", "id", "-u"],
                                 env=self.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.stdout.strip(), str(os.getuid()), result.stderr)
 
@@ -10960,7 +10963,7 @@ except OSError as error:
     print(errno.errorcode[error.errno])
 else:
     print("created")
-''', str(ROOT / 'sandbox-uid'), str(shared)], capture_output=True, text=True, timeout=30)
+''', str(repo_path('sandbox-uid')), str(shared)], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.stdout.strip(), 'EPERM', result.stderr)
         self.assertEqual(list(shared.iterdir()), [])
 
@@ -11096,7 +11099,7 @@ print(json.dumps([before, original.read_text(), replacement_errno,
         out = self.base / "out"
         with out.open("w") as f:
             rc = subprocess.run(
-                [str(ROOT / "sandbox-game"), "--headless", str(self.game),
+                [str(repo_path("sandbox-game")), "--headless", str(self.game),
                  "/bin/sh", "-ec", "echo reopened > /dev/stdout"],
                 env=self.env, stdout=f, stderr=subprocess.DEVNULL, timeout=15).returncode
         self.assertEqual(rc, 0)
@@ -11193,7 +11196,7 @@ print(json.dumps([before, original.read_text(), replacement_errno,
         procs = {}
         for name in ("net-a", "net-b"):
             procs[name] = subprocess.Popen(
-                [str(ROOT / "sandbox-game"), "--headless", "--net", "--name", name, str(self.game),
+                [str(repo_path("sandbox-game")), "--headless", "--net", "--name", name, str(self.game),
                  "/bin/sh", "-c", 'echo ready; until [ -e "$HOME/go" ]; do sleep 0.1; done; '
                  'exec python3 /game/dns.py'],
                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -11316,7 +11319,8 @@ class InstallScriptTests(unittest.TestCase):
         checkout = self.base / "checkout"
         checkout.mkdir()
         shutil.copy2(ROOT / "install.sh", checkout / "install.sh")
-        (checkout / "sandbox-game").write_text("")
+        (checkout / "src").mkdir()
+        (checkout / "src/sandbox-game").write_text("")
         self.command("id", "printf '0\\n'")
         log = self.base / "python.args"
         self.command("python3", 'printf "%s\\n" "$@" > "$PY_LOG"; exit 1')
@@ -11352,7 +11356,7 @@ class InstallScriptTests(unittest.TestCase):
         # As a strict caller runs it: a pipe closed early or a tool failing
         # would end that caller.
         script = ("set -eo pipefail; shopt -s inherit_errexit\n"
-                  + (ROOT / "sandbox-game-lib").read_text()
+                  + (repo_path("sandbox-game-lib")).read_text()
                   + '\nversion="$(pipewire_version)"; printf "%s\\n" "$version"\n')
         result = subprocess.run(["bash", "-s"], input=script, text=True, env=self.env,
                                 capture_output=True, timeout=20)
@@ -11384,7 +11388,7 @@ class InstallScriptTests(unittest.TestCase):
             'Linked with libpipewire 1.6.11\\n"'), "1.6.11")
 
     def test_pipewire_version_comparison_is_numeric(self):
-        script = (ROOT / "sandbox-game-lib").read_text() + (
+        script = (repo_path("sandbox-game-lib")).read_text() + (
             '\nfor v in 1.6.5 1.6.6 1.6.10 1.7 2.0; do\n'
             '    pipewire_at_least "$v" 1.6.6 && printf "%s yes\\n" "$v" '
             '|| printf "%s no\\n" "$v"\ndone\n')
@@ -11510,9 +11514,9 @@ class SatelliteScriptTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         base = Path(temporary.name)
         checkout = base / "checkout"
-        checkout.mkdir()
-        shutil.copy2(ROOT / "get-satellite.sh", checkout / "get-satellite.sh")
-        (checkout / "get-satellite.sh").chmod(0o755)
+        (checkout / "scripts").mkdir(parents=True)
+        shutil.copy2(repo_path("get-satellite.sh"), checkout / "scripts/get-satellite.sh")
+        (checkout / "scripts/get-satellite.sh").chmod(0o755)
         bindir = base / "bin"
         bindir.mkdir()
         commit = "e22d5d28c4f22b2f5edd5f2071a4a5ef85df7d57"
@@ -11534,7 +11538,7 @@ class SatelliteScriptTests(unittest.TestCase):
         shared = base / "shared"
         shared.mkdir()
         result = subprocess.run(
-            [str(checkout / "get-satellite.sh"), "--from-source"], text=True,
+            [str(checkout / "scripts/get-satellite.sh"), "--from-source"], text=True,
             env={**os.environ, "PATH": str(bindir) + ":/usr/bin:/bin",
                  "SATELLITE_BUILD_DIR": str(shared), "CARGO_LOG": str(target_log)},
             cwd=base, capture_output=True, timeout=30)

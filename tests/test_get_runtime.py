@@ -33,6 +33,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_scripts_and_completions import godot_pack  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
 ARCH = os.uname().machine
 # Made-up signing keys standing in for Ren'Py's release key ("renpy") and
 # someone else's ("other"): uid -> armored public key file. setUpModule.
@@ -324,10 +327,10 @@ class GetRuntimeTests(unittest.TestCase):
                     "SANDBOX_KIRIKIRI_MLDSA87_KEY": str(KIRI_KEYS[("kirikiri", "ML-DSA-87")][1]),
                     "SANDBOX_KIRIKIRI_ED448_KEY": str(KIRI_KEYS[("kirikiri", "ED448")][1]),
                     "SANDBOX_RENPY_KEY": str(KEYS["renpy"]),
-                    "SANDBOX_GODOT_PACK": str(ROOT / "sandbox-godot-pack")}
+                    "SANDBOX_GODOT_PACK": str(repo_path("sandbox-godot-pack"))}
 
     def run_tool(self, *args):
-        return subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), *args],
+        return subprocess.run([sys.executable, "-I", str(repo_path("sandbox-get-runtime")), *args],
                               env=self.env, capture_output=True, text=True, timeout=60)
 
     def run_tool_without_data_filter(self, *args):
@@ -337,24 +340,24 @@ class GetRuntimeTests(unittest.TestCase):
                   "sys.argv = [sys.argv[1]] + sys.argv[2:]\n"
                   "runpy.run_path(sys.argv[0], run_name='__main__')\n")
         return subprocess.run([sys.executable, "-I", "-c", script,
-                               str(ROOT / "sandbox-get-runtime"), *args],
+                               str(repo_path("sandbox-get-runtime")), *args],
                               env=self.env, capture_output=True, text=True, timeout=60)
 
     def run_tool_limited(self, *args, memory=256 << 20, timeout=60):
         def limit():
             resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
-        return subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), *args],
+        return subprocess.run([sys.executable, "-I", str(repo_path("sandbox-get-runtime")), *args],
                               env=self.env, capture_output=True, text=True, timeout=timeout,
                               preexec_fn=limit)
 
     def lib(self, script, *args):
         return subprocess.run(["bash", "-c", f'. "$1"; shift; {script}', "bash",
-                               str(ROOT / "sandbox-game-lib"), *args],
+                               str(repo_path("sandbox-game-lib")), *args],
                               env=self.env, capture_output=True, text=True).stdout.strip()
 
     def load_tool(self):
         loader = importlib.machinery.SourceFileLoader("sandbox_get_runtime",
-                                                      str(ROOT / "sandbox-get-runtime"))
+                                                      str(repo_path("sandbox-get-runtime")))
         tool = importlib.util.module_from_spec(
             importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(tool)
@@ -525,7 +528,7 @@ class GetRuntimeTests(unittest.TestCase):
         self.site.files["/renpy/8.3.7/checksums.txt"] = b"not a checksums file"
         self.site.stall.add("/renpy/8.3.7/checksums.txt")
         process = subprocess.Popen(
-            [sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), "renpy", "8.3.7"],
+            [sys.executable, "-I", str(repo_path("sandbox-get-runtime")), "renpy", "8.3.7"],
             env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             self.assertTrue(self.site.stalled.wait(30))
@@ -543,7 +546,7 @@ class GetRuntimeTests(unittest.TestCase):
         self.site.files["/renpy/8.3.7/checksums.txt"] = b"not a checksums file"
         self.site.stall.add("/renpy/8.3.7/checksums.txt")
         process = subprocess.Popen(
-            [sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), "renpy", "8.3.7"],
+            [sys.executable, "-I", str(repo_path("sandbox-get-runtime")), "renpy", "8.3.7"],
             env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             self.assertTrue(self.site.stalled.wait(30))
@@ -568,7 +571,7 @@ class GetRuntimeTests(unittest.TestCase):
         self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
         env = dict(self.env, XDG_DATA_HOME="relative-data")
         result = subprocess.run(
-            [sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), "godot", "4.2.2"],
+            [sys.executable, "-I", str(repo_path("sandbox-get-runtime")), "godot", "4.2.2"],
             env=env, cwd=self.base, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.base / "relative-data" /
@@ -576,7 +579,7 @@ class GetRuntimeTests(unittest.TestCase):
 
     def test_redirects_lead_to_http_and_https_only_and_never_down(self):
         loader = importlib.machinery.SourceFileLoader("sandbox_get_runtime",
-                                                      str(ROOT / "sandbox-get-runtime"))
+                                                      str(repo_path("sandbox-get-runtime")))
         tool = importlib.util.module_from_spec(
             importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(tool)
@@ -753,9 +756,9 @@ class GetRuntimeTests(unittest.TestCase):
     def test_renpy_release_key_is_shipped_and_used(self):
         # The key file beside the tool is Ren'Py's own; without
         # SANDBOX_RENPY_KEY it is the one checked against.
-        tool = (ROOT / "sandbox-get-runtime").read_text()
+        tool = (repo_path("sandbox-get-runtime")).read_text()
         fingerprint = re.search(r'RENPY_KEY_FINGERPRINT = "([0-9A-F]{40})"', tool)[1]
-        listed = gpg("--with-colons", "--show-keys", str(ROOT / "renpy-release-key.asc")).decode()
+        listed = gpg("--with-colons", "--show-keys", str(repo_path("renpy-release-key.asc"))).decode()
         self.assertEqual(re.findall(r"^fpr:+([0-9A-F]{40}):", listed, re.M)[0], fingerprint)
         del self.env["SANDBOX_RENPY_KEY"]
         self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
@@ -914,7 +917,7 @@ class GetRuntimeTests(unittest.TestCase):
 
     def test_failures_of_every_other_kind_are_one_line_errors(self):
         loader = importlib.machinery.SourceFileLoader("sandbox_get_runtime",
-                                                      str(ROOT / "sandbox-get-runtime"))
+                                                      str(repo_path("sandbox-get-runtime")))
         tool = importlib.util.module_from_spec(
             importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(tool)
@@ -1104,7 +1107,7 @@ finally:
                            (("--remove", str(other)), 1)):
             with self.subTest(args):
                 result = subprocess.run(
-                    [sys.executable, "-I", "-c", script, str(ROOT / "sandbox-get-runtime"), *args],
+                    [sys.executable, "-I", "-c", script, str(repo_path("sandbox-get-runtime")), *args],
                     env=self.env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertNotIn("unexpected import", result.stderr)
@@ -1280,7 +1283,7 @@ finally:
     def test_kirikiri_bundled_keys_are_pinned_and_reject_other_signers(self):
         tool = self.load_tool()
         for alg, _, key_name, _, pinned in tool.KIRIKIRI_KEYS:
-            key_path = ROOT / key_name
+            key_path = repo_path(key_name)
             self.assertEqual(hashlib.sha256(key_path.read_bytes()).hexdigest(), pinned, alg)
             check = subprocess.run(["openssl", "pkey", "-pubin", "-in", str(key_path), "-noout"],
                                    capture_output=True, text=True)
@@ -1362,7 +1365,7 @@ finally:
         folder = self.base / "games"
         (folder / "kirikiri").mkdir(parents=True)
         (folder / "kirikiri" / "startup.tjs").write_text("// start\r\n")
-        result = subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), "kirikiri"],
+        result = subprocess.run([sys.executable, "-I", str(repo_path("sandbox-get-runtime")), "kirikiri"],
                                 env=self.env, capture_output=True, text=True, timeout=60, cwd=folder)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("krkrsdl3 is already installed", result.stdout)
@@ -1396,7 +1399,7 @@ finally:
                 self.env = env
         # Relative bare filename in KRKRSDL3 still reports its folder path.
         env = dict(self.env, KRKRSDL3="krkrsdl3")
-        result = subprocess.run([sys.executable, "-I", str(ROOT / "sandbox-get-runtime"), "--list"],
+        result = subprocess.run([sys.executable, "-I", str(repo_path("sandbox-get-runtime")), "--list"],
                                 env=env, capture_output=True, text=True, timeout=60,
                                 cwd=elsewhere.parent)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1419,14 +1422,14 @@ finally:
                 write_xp3(self.base / name / "data.xp3", {"startup.tjs": STARTUP})
                 status = subprocess.run(
                     ["bash", "-c", '. "$1"; kirikiri_readable "$2" && echo yes || echo no',
-                     "bash", str(ROOT / "sandbox-game-lib"), name],
+                     "bash", str(repo_path("sandbox-game-lib")), name],
                     env=self.env, capture_output=True, text=True, cwd=self.base).stdout.strip()
                 self.assertEqual(status, "yes")
         empty = self.base / "--reset"
         empty.mkdir()
         status = subprocess.run(
             ["bash", "-c", '. "$1"; kirikiri_readable "$2" && echo yes || echo no',
-             "bash", str(ROOT / "sandbox-game-lib"), "--reset"],
+             "bash", str(repo_path("sandbox-game-lib")), "--reset"],
             env=self.env, capture_output=True, text=True, cwd=self.base).stdout.strip()
         self.assertEqual(status, "no")
 

@@ -33,7 +33,7 @@ bw=( --ro-bind /usr /usr --symlink usr/lib64 /lib64 --symlink usr/lib /lib
      --symlink usr/bin /bin --symlink usr/sbin /sbin --ro-bind /etc /etc
      --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /tmp --dir /tmp/.X11-unix
      --tmpfs /run --perms 0700 --dir /run/user/1
-     --ro-bind "$here" /run/check --ro-bind "$checkout/sandbox-landlock" /run/sandbox-landlock
+     --ro-bind "$here" /run/check --ro-bind "$checkout/src/security/sandbox-landlock" /run/sandbox-landlock
      --ro-bind "$wl_sock" /run/host-wayland/wayland-0
      --clearenv --setenv PATH /usr/bin --setenv LANG C.UTF-8
      --setenv XDG_RUNTIME_DIR /run/user/1 --setenv HOME /tmp
@@ -77,7 +77,7 @@ else
     inner+=( --unix-connect /run/host-wayland/wayland-0 )
 fi
 
-exec 9< <(SANDBOX_SECCOMP_POLICY=allowlist python3 -I "$checkout/sandbox-seccomp")
+exec 9< <(SANDBOX_SECCOMP_POLICY=allowlist python3 -I "$checkout/src/security/sandbox-seccomp")
 exec bwrap "${bw[@]}" --seccomp 9 -- \
     /run/sandbox-landlock "${outer[@]}" -- ${run[@]+"${run[@]}"} \
     /run/sandbox-landlock "${inner[@]}" -- "${game[@]}" "$@"

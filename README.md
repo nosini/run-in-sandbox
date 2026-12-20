@@ -103,7 +103,7 @@ and `nwjs-text-hook.js` when the preferences ask for them, and
 `sandbox-evb-unpack` unpacks NW.js games that come packed into their `.exe` or
 a `package.nw` (see below).
 `sandbox-godot-pack` reads a Godot Windows export's pack header and directory.
-Each of them is looked for beside the script using it first, so a checkout
+Each of them is looked for in the checkout first, so a checkout
 runs as it is, then there, then on `PATH`. An earlier install kept them in
 `~/.local/bin/`; `install.sh` clears those copies out.
 
@@ -181,7 +181,7 @@ the app ID its windows get (see [Windows games — Proton](#windows-games--proto
 so the desktop shows a game window drawn on it directly with the game's icon
 and name. With
 `--x11-backend=satellite` and the private satellite helper from
-`get-satellite.sh`, every window of the game, native or Proton, carries the
+`scripts/get-satellite.sh`, every window of the game, native or Proton, carries the
 app ID `sandbox-game-NAME` and shows the game's icon and name on any desktop;
 the system's `xwayland-satellite` passes on each window's own X11 class
 instead. Games in gamescope, the default display, are the exception on a
@@ -1823,7 +1823,7 @@ runtimes read from the host's: the dynamic loader's configuration,
 libraries' settings, the graphics drivers' registries (`vulkan`, `glvnd`, `egl`,
 `OpenCL`, `drirc`, `nvidia`), ALSA's and OpenAL's settings, udev's for
 controller detection, and the Java, Mono and .NET configuration of the
-distribution's runtimes. The full list is `ETC_KEEP` in `sandbox-game`.
+distribution's runtimes. The full list is `ETC_KEEP` in `src/sandbox-game`.
 Everything else there — the host's accounts, `fstab`, SSH host keys, and the
 configuration of everything else installed, now and later — is absent.
 `passwd` and `group` hold only root, nobody and the player (without the real
@@ -2155,7 +2155,7 @@ kernel is too old" and work around. A syscall added to the kernel later, or
 one nobody thought to block, is then refused too. Everything the denylist
 does still holds, with the same errors, on both the 64-bit and the 32-bit
 syscall tables. On top of it, `setns`, `chroot`, Linux AIO, POSIX message
-queues, `fanotify` and the other calls listed in `sandbox-seccomp` are
+queues, `fanotify` and the other calls listed in `src/security/sandbox-seccomp` are
 refused, and `personality()` can only ask, or ask for plain or 32-bit Linux.
 Programs brought in with `sandbox-attach` get the filter the game was
 started with, whatever their own environment says. An unknown value in the
@@ -2557,7 +2557,7 @@ dialog writes when that is the answer.
 
 The key is the sandbox name, so preferences and captured writes stay in step.
 Two games whose folders have the same name share a sandbox; give one of them
-`--name`, or an entry in `NAME_MAP` at the top of `sandbox-game-lib`, to
+`--name`, or an entry in `NAME_MAP` at the top of `src/sandbox-game-lib`, to
 separate them.
 
 `host_x11=1` opts into the host X server and overrides the Wayland/gamescope
@@ -2675,6 +2675,6 @@ behave are in [docs/development.md](docs/development.md).
 
 The optional `sandbox-xwayland-satellite` helper installed via [the private
 satellite build](docs/satellite.md) is licensed separately under MPL-2.0
-(`get-satellite.sh` places its license text alongside the binary as
+(`scripts/get-satellite.sh` places its license text alongside the binary as
 `satellite-LICENSE`). The games this runs are neither part of nor covered by
 either.

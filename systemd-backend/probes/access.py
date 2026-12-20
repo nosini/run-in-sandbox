@@ -195,9 +195,9 @@ def main():
     probe.require(os.uname().machine in ("x86_64", "aarch64"), "unsupported syscall ABI")
     checkout = Path(__file__).resolve().parents[2]
     helper = os.memfd_create("probe-landlock", os.MFD_CLOEXEC)
-    os.write(helper, (checkout / "sandbox-landlock").read_bytes())
+    os.write(helper, (checkout / "src/security/sandbox-landlock").read_bytes())
     seccomp = os.memfd_create("probe-seccomp", os.MFD_CLOEXEC)
-    subprocess.run([sys.executable, "-I", str(checkout / "sandbox-seccomp")],
+    subprocess.run([sys.executable, "-I", str(checkout / "src/security/sandbox-seccomp")],
                    stdout=seccomp, check=True, env={"PATH": "/usr/bin:/bin"})
     namespaces, mounts = [], []
     try:

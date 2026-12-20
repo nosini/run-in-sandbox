@@ -20,6 +20,9 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import repo_path
 
 
 def load_script(name, path):
@@ -35,8 +38,8 @@ def load_script(name, path):
     return module
 
 
-UID = load_script("sandbox_uid_low", ROOT / "sandbox-uid")
-ATTACH = (ROOT / "sandbox-attach").read_text()
+UID = load_script("sandbox_uid_low", repo_path("sandbox-uid"))
+ATTACH = (repo_path("sandbox-attach")).read_text()
 CLIENT = ATTACH.split("\nread -r -d '' CLIENT <<'EOF' || true\n", 1)[1].split("\nEOF\n", 1)[0]
 
 
@@ -114,7 +117,7 @@ with open(sys.argv[2], "w") as marker:
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp) / "marker"
             result = subprocess.run(
-                [sys.executable, "-I", "-c", script, str(ROOT / "sandbox-uid"),
+                [sys.executable, "-I", "-c", script, str(repo_path("sandbox-uid")),
                  str(marker)],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -137,7 +140,7 @@ os.execv(sys.executable, [sys.executable, "-c",
                           "import os; os.fstat(1); os.fstat(2)"])
 """
         result = subprocess.run(
-            [sys.executable, "-I", "-c", script, str(ROOT / "sandbox-uid")],
+            [sys.executable, "-I", "-c", script, str(repo_path("sandbox-uid"))],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -406,7 +409,7 @@ class AttachNameTests(unittest.TestCase):
     def test_name_without_a_value_reports_usage_instead_of_unbound(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(
-                [str(ROOT / "sandbox-attach"), "--name"],
+                [str(repo_path("sandbox-attach")), "--name"],
                 env={**os.environ, "HOME": tmp},
                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 1)
