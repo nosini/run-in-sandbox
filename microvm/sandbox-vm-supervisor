@@ -163,11 +163,38 @@ def build_host_net_policy(dns_addr, whole_lan, allowed_json):
     return ip_bin, has_v6, dns_args, batches
 
 
+def _pid_matches_pasta(pid, pasta_bin):
+    """Verify /proc/<pid>/exe still refers to pasta_bin before signaling it."""
+    if not pasta_bin or pid <= 1:
+        return False
+    exe_path = f"/proc/{pid}/exe"
+    try:
+        exe = os.readlink(exe_path)
+    except OSError:
+        return False
+    candidates = (
+        pasta_bin,
+        f"{pasta_bin}.avx2",
+        f"{pasta_bin} (deleted)",
+        f"{pasta_bin}.avx2 (deleted)",
+    )
+    if exe in candidates:
+        return True
+    for cand in (pasta_bin, f"{pasta_bin}.avx2"):
+        try:
+            if os.path.exists(cand) and os.path.samefile(exe_path, cand):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 class HostPolicyNet:
     """Host-side policy netns (pasta + ip-rules) running passt --fd outside VMM netns."""
 
     def __init__(self, run_tmp, pasta_bin, pasta_pidfile, dns_addr, whole_lan, allowed_json):
         self.passt_proc = None
+        self.owns_pidfile = not bool(pasta_pidfile)
         self.pasta_pidfile = Path(pasta_pidfile) if pasta_pidfile else (run_tmp / "pasta.pid")
         self.vmm_sock = None
         self.has_v6 = False
@@ -179,6 +206,7 @@ class HostPolicyNet:
             pasta_bin = shutil.which("pasta")
         if not pasta_bin or not os.access(pasta_bin, os.X_OK):
             fail("--microvm --net needs pasta (openSUSE: zypper in passt)")
+        self.pasta_bin = os.path.abspath(pasta_bin)
 
         ip_bin, self.has_v6, dns_args, batches = build_host_net_policy(
             dns_addr, whole_lan, allowed_json
@@ -208,12 +236,16 @@ class HostPolicyNet:
             passt_cmd += ["-4"]
 
         keeper_code = (
-            "import ctypes, json, os, sys\n"
-            "CLONE_NEWUSER, CLONE_NEWNET = 0x10000000, 0x40000000\n"
+            "import ctypes, json, os, signal, sys\n"
+            "CLONE_NEWUSER, CLONE_NEWNET, PR_SET_PDEATHSIG = 0x10000000, 0x40000000, 1\n"
             "uid, gid = os.getuid(), os.getgid()\n"
             "ready_w, go_r = int(sys.argv[1]), int(sys.argv[2])\n"
             "cmd = json.loads(sys.argv[3])\n"
+            "parent_pid = int(sys.argv[4])\n"
             "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)\n"
+            "if os.getppid() != parent_pid:\n"
+            "    sys.exit(0)\n"
             "if libc.unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0:\n"
             "    raise OSError(ctypes.get_errno(), 'unshare')\n"
             "open('/proc/self/setgroups', 'w').write('deny\\n')\n"
@@ -234,6 +266,9 @@ class HostPolicyNet:
             "open('/proc/self/gid_map', 'w').write(f'{gid} 0 1\\n')\n"
             "os.setresgid(gid, gid, gid)\n"
             "os.setresuid(uid, uid, uid)\n"
+            "libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)\n"
+            "if os.getppid() != parent_pid:\n"
+            "    sys.exit(0)\n"
             "os.execv(cmd[0], cmd)\n"
         )
 
@@ -243,7 +278,7 @@ class HostPolicyNet:
         try:
             self.passt_proc = subprocess.Popen(
                 [sys.executable, "-I", "-c", keeper_code,
-                 str(ready_w), str(go_r), json.dumps(passt_cmd)],
+                 str(ready_w), str(go_r), json.dumps(passt_cmd), str(os.getpid())],
                 stdin=subprocess.DEVNULL,
                 pass_fds=(passt_sock.fileno(), ready_w, go_r),
             )
@@ -328,9 +363,16 @@ class HostPolicyNet:
         try:
             pid_txt = self.pasta_pidfile.read_text().strip()
             if pid_txt.isdigit():
-                os.kill(int(pid_txt), signal.SIGTERM)
+                pid = int(pid_txt)
+                if _pid_matches_pasta(pid, self.pasta_bin):
+                    os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
+        if self.owns_pidfile:
+            try:
+                self.pasta_pidfile.unlink()
+            except OSError:
+                pass
 
 
 def fail(msg, code=1):
@@ -835,7 +877,7 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
             os.close(sec_fd)
 
 
-def terminate_proc(proc, grace=2.5):
+def terminate_proc(proc, grace=1.5):
     if proc is None or proc.poll() is not None:
         return
     try:
@@ -844,11 +886,96 @@ def terminate_proc(proc, grace=2.5):
     except subprocess.TimeoutExpired:
         try:
             proc.kill()
-            proc.wait(timeout=2.0)
+            proc.wait(timeout=1.0)
         except OSError:
             pass
     except OSError:
         pass
+
+
+def wait_for_guest_exit(conn, vmm_proc, rs_proc=None, passt_proc=None, poll_interval=0.25):
+    """Wait for the guest's 'EXIT N\\n' control line while monitoring helper processes.
+
+    If virgl_render_server or passt crashes mid-session, terminates vmm_proc
+    instead of blocking indefinitely on the control socket."""
+    sel = selectors.DefaultSelector()
+    buf = bytearray()
+    try:
+        conn.setblocking(False)
+        sel.register(conn, selectors.EVENT_READ)
+        while True:
+            for _key, _ in sel.select(timeout=poll_interval):
+                try:
+                    chunk = conn.recv(128 - len(buf))
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    return 1
+                buf += chunk
+                if b"\n" in buf or len(buf) >= 128:
+                    line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+                    if line.startswith("EXIT "):
+                        try:
+                            return int(line.split()[1])
+                        except (ValueError, IndexError):
+                            return 1
+                    return 1
+            if vmm_proc is not None and vmm_proc.poll() is not None:
+                return 1
+            if rs_proc is not None and rs_proc.poll() is not None:
+                print(
+                    f"sandbox-vm-supervisor: external virgl_render_server exited unexpectedly "
+                    f"(status {rs_proc.returncode}); terminating VM",
+                    file=sys.stderr,
+                )
+                terminate_proc(vmm_proc)
+                return 1
+            if passt_proc is not None and passt_proc.poll() is not None:
+                print(
+                    f"sandbox-vm-supervisor: passt exited unexpectedly "
+                    f"(status {passt_proc.returncode}); terminating VM",
+                    file=sys.stderr,
+                )
+                terminate_proc(vmm_proc)
+                return 1
+    finally:
+        sel.close()
+
+
+def stage_bind_ro_files(specs, rw_guest_targets, helpers_dir):
+    """Classify --bind-file-ro specs into stage-root copies, /tmp|/run helper
+    links, and nested bind_ro= manifest entries for files inside RW shares."""
+    stage_ro_files = []
+    tmp_ro_links = []
+    nested_manifest = []
+    for idx, spec in enumerate(specs):
+        parts = spec.split(":")
+        if len(parts) != 2 or not parts[0] or not parts[1].startswith("/"):
+            fail(f"invalid --bind-file-ro '{spec}' (expected HOST_FILE:GUEST_PATH without ':' in paths)", 2)
+        hpath = os.path.realpath(parts[0])
+        if not os.path.isfile(hpath):
+            fail(f"--bind-file-ro source not a file: {hpath}", 2)
+        gpath = parts[1]
+        if gpath.startswith(("/tmp/", "/run/")):
+            staged_name = f"rofile-{idx}-{os.path.basename(hpath)}"
+            shutil.copy2(hpath, helpers_dir / staged_name)
+            tmp_ro_links.append((f"/helpers/{staged_name}", gpath))
+            continue
+        g_norm = gpath.rstrip("/") or "/"
+        nested_in_rw = any(
+            g_norm == rw_t or g_norm.startswith(rw_t + "/")
+            for rw_t in rw_guest_targets if rw_t
+        )
+        if nested_in_rw:
+            safe_base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(hpath)) or "file"
+            stage_rel = f"/.ro-mounts/f{idx:02d}_{safe_base}"
+            stage_ro_files.append((hpath, stage_rel))
+            nested_manifest.append(f"bind_ro={stage_rel}:{gpath}")
+        else:
+            stage_ro_files.append((hpath, gpath))
+    return stage_ro_files, tmp_ro_links, nested_manifest
 
 
 def reset_overlay_work(work_dir):
@@ -1217,6 +1344,7 @@ def main():
         raise _Terminated()
 
     signal.signal(signal.SIGTERM, _on_sigterm)
+    signal.signal(signal.SIGHUP, _on_sigterm)
 
     try:
         stage_root = run_tmp / "root"
@@ -1338,9 +1466,9 @@ def main():
 
         has_tools = False
         for spec in args.share_ro:
-            parts = spec.split(":", 2)
-            if len(parts) != 3:
-                fail(f"invalid --share-ro '{spec}' (expected TAG:HOST_PATH:GUEST_PATH)", 2)
+            parts = spec.split(":")
+            if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2].startswith("/"):
+                fail(f"invalid --share-ro '{spec}' (expected TAG:HOST_PATH:GUEST_PATH without ':' in paths)", 2)
             shares_ro.append((parts[0], os.path.realpath(parts[1]), parts[2]))
             extra_mount_targets.append(parts[2])
             if parts[2] == "/tools":
@@ -1355,9 +1483,9 @@ def main():
             extra_mount_targets.append("/var/lib/ca-certificates")
 
         for spec in args.share_rw:
-            parts = spec.split(":", 2)
-            if len(parts) != 3:
-                fail(f"invalid --share-rw '{spec}' (expected TAG:HOST_PATH:GUEST_PATH)", 2)
+            parts = spec.split(":")
+            if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2].startswith("/"):
+                fail(f"invalid --share-rw '{spec}' (expected TAG:HOST_PATH:GUEST_PATH without ':' in paths)", 2)
             shares_rw.append((parts[0], os.path.realpath(parts[1]), parts[2]))
             extra_mount_targets.append(parts[2])
 
@@ -1418,22 +1546,10 @@ def main():
         if args.gpu_shm_mib > 0:
             manifest.append("gpu_probe=/helpers/sandbox-vm-gpu-probe")
 
-        stage_ro_files = []
-        tmp_ro_links = []
-        for idx, spec in enumerate(args.bind_file_ro):
-            parts = spec.split(":", 1)
-            if len(parts) != 2 or not parts[0] or not parts[1].startswith("/"):
-                fail(f"invalid --bind-file-ro '{spec}' (expected HOST_FILE:GUEST_PATH)", 2)
-            hpath = os.path.realpath(parts[0])
-            if not os.path.isfile(hpath):
-                fail(f"--bind-file-ro source not a file: {hpath}", 2)
-            gpath = parts[1]
-            if gpath.startswith(("/tmp/", "/run/")):
-                staged_name = f"rofile-{idx}-{os.path.basename(hpath)}"
-                shutil.copy2(hpath, helpers_dir / staged_name)
-                tmp_ro_links.append((f"/helpers/{staged_name}", gpath))
-            else:
-                stage_ro_files.append((hpath, gpath))
+        stage_ro_files, tmp_ro_links, nested_file_manifest = stage_bind_ro_files(
+            args.bind_file_ro, rw_guest_targets, helpers_dir
+        )
+        manifest.extend(nested_file_manifest)
 
         # Default guest environment + user --env applied exclusively inside guest.
         vk_icds = [
@@ -1620,16 +1736,14 @@ def main():
                     json.dump(rec, rf)
                 os.replace(tmp_rec, record_path)
 
-            # Wait for guest EXIT code (unlimited timeout while workload runs).
-            conn.settimeout(None)
-            exit_line = f.readline(128).decode("utf-8", errors="replace").strip()
-            if exit_line.startswith("EXIT "):
-                try:
-                    guest_rc = int(exit_line.split()[1])
-                except ValueError:
-                    guest_rc = 1
-            else:
-                guest_rc = 1
+            # Wait for guest EXIT code while monitoring VMM, render server, and passt.
+            f.close()
+            guest_rc = wait_for_guest_exit(
+                conn,
+                vmm_proc,
+                rs_proc=rs_proc,
+                passt_proc=(policy_net.passt_proc if policy_net is not None else None),
+            )
 
         try:
             vmm_proc.wait(timeout=5.0)
@@ -1641,11 +1755,26 @@ def main():
     except _Terminated:
         sys.exit(143)
     finally:
+        # Ignore signals during teardown so cleanup never aborts mid-way and
+        # leaves mounts, runtime records, or helper processes behind.
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            try:
+                signal.signal(sig, signal.SIG_IGN)
+            except OSError:
+                pass
         if record_path is not None:
             try:
                 record_path.unlink()
             except OSError:
                 pass
+        # Signal all child processes first so their grace periods overlap.
+        for proc in (vmm_proc, rs_proc,
+                     policy_net.passt_proc if policy_net is not None else None):
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
         terminate_proc(vmm_proc)
         if policy_net is not None:
             policy_net.stop()

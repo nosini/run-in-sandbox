@@ -391,6 +391,147 @@ class SupervisorHelperTests(unittest.TestCase):
             self.assertIn('kill "$AGENT_PID"', txt)
             self.assertIn('python3 -I /helpers/sandbox-vm-guest-agent --scope-exec -- "$@"', txt)
 
+    def test_build_host_net_policy_and_stop_verifies_pasta_exe(self):
+        from unittest import mock
+        fake_addrs = json.dumps([{
+            "ifname": "eth0",
+            "link_type": "ether",
+            "addr_info": [
+                {"local": "192.168.1.50", "prefixlen": 24, "scope": "global"},
+                {"local": "2001:db8::50", "prefixlen": 64, "scope": "global"},
+            ],
+        }])
+
+        def fake_run(cmd, **kwargs):
+            if "addr" in cmd:
+                return mock.Mock(stdout=fake_addrs)
+            return mock.Mock(stdout="[]")
+
+        with mock.patch.object(SUPERVISOR.shutil, "which", return_value="/usr/sbin/ip"), \
+             mock.patch.object(SUPERVISOR.subprocess, "run", side_effect=fake_run):
+            _ip, has_v6, _dns, batches = SUPERVISOR.build_host_net_policy(
+                "169.254.1.1", whole_lan=False,
+                allowed_json='[["192.168.1.10/32", "tcp", "443"], ["2001:db8::10/128", "udp", "5353"]]',
+            )
+            self.assertTrue(has_v6)
+            v4 = batches[4]
+            self.assertIn("rule add priority 90 to 169.254.1.1 ipproto udp dport 53 lookup main", v4)
+            self.assertIn("rule add priority 90 to 169.254.1.1 ipproto tcp dport 53 lookup main", v4)
+            self.assertIn("rule add priority 94 to 192.168.1.50 prohibit", v4)
+            self.assertIn("rule add priority 95 to 192.168.1.10/32 ipproto tcp dport 443 lookup main", v4)
+            self.assertIn("rule add priority 100 to 192.168.0.0/16 prohibit", v4)
+            v6 = batches[6]
+            self.assertIn("rule add priority 94 to 2001:db8::50 prohibit", v6)
+            self.assertIn("rule add priority 95 to 2001:db8::10/128 ipproto udp dport 5353 lookup main", v6)
+            self.assertIn("rule add priority 100 to fc00::/7 prohibit", v6)
+
+            # Even with whole_lan=True, host IPs remain prohibited at priority 94.
+            _ip2, _v6, _dns2, batches_lan = SUPERVISOR.build_host_net_policy(
+                "169.254.1.1", whole_lan=True, allowed_json="[]",
+            )
+            self.assertIn("rule add priority 94 to 192.168.1.50 prohibit", batches_lan[4])
+            self.assertIn("rule add priority 94 to 2001:db8::50 prohibit", batches_lan[6])
+
+        # Verify HostPolicyNet.stop() refuses to kill an unrelated process whose exe != pasta_bin,
+        # and kills + unlinks pidfile when exe matches pasta_bin.
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            unrelated = subprocess.Popen(["sleep", "30"], stdin=subprocess.DEVNULL)
+            self.addCleanup(lambda: (unrelated.kill(), unrelated.wait()) if unrelated.poll() is None else None)
+
+            fake_pasta = base / "my-pasta"
+            import shutil as _sh
+            _sh.copy2(_sh.which("sleep"), fake_pasta)
+            fake_pasta.chmod(0o755)
+            pasta_proc = subprocess.Popen([str(fake_pasta), "30"], stdin=subprocess.DEVNULL)
+            self.addCleanup(lambda: (pasta_proc.kill(), pasta_proc.wait()) if pasta_proc.poll() is None else None)
+
+            net = SUPERVISOR.HostPolicyNet.__new__(SUPERVISOR.HostPolicyNet)
+            net.vmm_sock = None
+            net.passt_proc = None
+            net.pasta_bin = str(fake_pasta)
+            net.owns_pidfile = False
+            net.pasta_pidfile = base / "pasta.pid"
+            net.pasta_pidfile.write_text(f"{unrelated.pid}\n")
+            net.stop()
+            time.sleep(0.1)
+            self.assertIsNone(unrelated.poll(), "stop() must not kill unrelated process with recycled PID")
+
+            net.owns_pidfile = True
+            net.pasta_pidfile.write_text(f"{pasta_proc.pid}\n")
+            net.stop()
+            self.assertIsNotNone(pasta_proc.wait(timeout=3.0))
+            self.assertFalse(net.pasta_pidfile.exists())
+
+    def test_stage_bind_ro_files_nested_under_rw_and_colon_rejection(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            helpers = base / "helpers"
+            helpers.mkdir()
+            f_game = base / "mod.ini"
+            f_game.write_text("k=v\n")
+            f_etc = base / "extra.conf"
+            f_etc.write_text("e=1\n")
+            f_tmp = base / "tmp.conf"
+            f_tmp.write_text("t=1\n")
+
+            stage_ro, tmp_links, nested = SUPERVISOR.stage_bind_ro_files(
+                [f"{f_game}:/game/sub/mod.ini", f"{f_etc}:/etc/extra.conf", f"{f_tmp}:/tmp/t.conf"],
+                ["/game", "/home/alice"],
+                helpers,
+            )
+            self.assertEqual(len(nested), 1)
+            self.assertTrue(nested[0].startswith("bind_ro=/.ro-mounts/f00_mod.ini:/game/sub/mod.ini"))
+            self.assertIn((str(f_game.resolve()), "/.ro-mounts/f00_mod.ini"), stage_ro)
+            self.assertIn((str(f_etc.resolve()), "/etc/extra.conf"), stage_ro)
+            self.assertEqual(len(tmp_links), 1)
+            self.assertEqual(tmp_links[0][1], "/tmp/t.conf")
+
+            # Colon in host path must fail closed instead of misparsing.
+            with self.assertRaises(SystemExit):
+                SUPERVISOR.stage_bind_ro_files(["/tmp/a:b:/etc/x"], ["/game"], helpers)
+
+    def test_wait_for_guest_exit_monitors_helper_crashes(self):
+        from unittest import mock
+        # 1. Normal EXIT code on control socket.
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        vmm = mock.Mock()
+        vmm.poll.return_value = None
+        rs = mock.Mock()
+        rs.poll.return_value = None
+        b.sendall(b"EXIT 7\n")
+        self.assertEqual(SUPERVISOR.wait_for_guest_exit(a, vmm, rs_proc=rs, poll_interval=0.02), 7)
+
+        # 2. virgl_render_server crash terminates VMM instead of hanging.
+        c, d = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(c.close)
+        self.addCleanup(d.close)
+        vmm2 = mock.Mock()
+        vmm2.poll.return_value = None
+        rs2 = mock.Mock()
+        rs2.poll.return_value = -11
+        rs2.returncode = -11
+        with mock.patch.object(SUPERVISOR, "terminate_proc") as term:
+            rc = SUPERVISOR.wait_for_guest_exit(c, vmm2, rs_proc=rs2, poll_interval=0.02)
+        self.assertEqual(rc, 1)
+        term.assert_called_once_with(vmm2)
+
+        # 3. passt crash terminates VMM instead of hanging.
+        e, f = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(e.close)
+        self.addCleanup(f.close)
+        vmm3 = mock.Mock()
+        vmm3.poll.return_value = None
+        passt3 = mock.Mock()
+        passt3.poll.return_value = 1
+        passt3.returncode = 1
+        with mock.patch.object(SUPERVISOR, "terminate_proc") as term:
+            rc = SUPERVISOR.wait_for_guest_exit(e, vmm3, passt_proc=passt3, poll_interval=0.02)
+        self.assertEqual(rc, 1)
+        term.assert_called_once_with(vmm3)
+
 
 class GuestAgentAndAttachTests(unittest.TestCase):
     def setUp(self):
@@ -793,6 +934,7 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             cases = [
                 (["--microvm", "--virtual-gpu"], "--microvm cannot be combined with --virtual-gpu"),
                 (["--microvm", "--host-x11"], "--microvm cannot be combined with --host-x11"),
+                (["--microvm", "--hosts-writable"], "--microvm does not support --hosts-writable"),
                 (["--microvm", "--wayland-x11"], "--microvm does not support --wayland-x11"),
                 (["--microvm", "--vm-memory", "abc"], "--vm-memory must be"),
                 (["--microvm", "--vm-memory", "256M"], "--vm-memory must be at least 512M"),
@@ -928,6 +1070,22 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             # --net --lan: appends --net-lan.
             argv3 = run_case(["--net", "--lan"])
             self.assertIn("--net-lan", argv3)
+
+            # --hdr forwards DXVK_HDR=1 via VIDEO_ENV.
+            argv4 = run_case(["--hdr"])
+            env_vals = [argv4[i + 1] for i in range(len(argv4) - 1) if argv4[i] == "--env"]
+            self.assertIn("DXVK_HDR=1", env_vals)
+
+            # --ro single file with ':' in host path is rejected cleanly.
+            bad_file = base / "a:b.ini"
+            bad_file.write_text("x=1\n")
+            r_colon = subprocess.run(
+                [str(sg), "--microvm", "--headless", "--name", "colontest",
+                 "--ro", str(bad_file), "/etc/ab.ini", str(gdir), "/bin/true"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r_colon.returncode, 0)
+            self.assertIn("path with ':' cannot be bound read-only", r_colon.stderr)
 
     def test_microvm_ro_bind_rejects_symlinks_in_game_and_compat(self):
         with tempfile.TemporaryDirectory() as td:

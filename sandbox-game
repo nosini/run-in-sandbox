@@ -1876,6 +1876,8 @@ if [ -n "$VM_CPUS" ]; then
 fi
 [ "$MICROVM" = 0 ] || [ "$HOST_X11" = 0 ] || {
     echo "--microvm cannot be combined with --host-x11" >&2; exit 1; }
+[ "$MICROVM" = 0 ] || [ "$HOSTS_RW" = 0 ] || {
+    echo "--microvm does not support --hosts-writable" >&2; exit 1; }
 # Split display is private X11 with the desktop's Wayland for the game, set
 # up in "landlock" alone. WAYLAND stays 0: everything --wayland asks of
 # gamescope (its own Wayland socket, Proton's Wayland setting) is not wanted.
@@ -2735,7 +2737,9 @@ cleanup() {
         w="$BW"; BW=""
         kill -TERM "$w" 2>/dev/null || true
         n=0
-        while [ "$n" -lt 40 ] && kill -0 "$w" 2>/dev/null; do
+        local max_wait=40
+        [ "${MICROVM:-0}" != 1 ] || max_wait=100
+        while [ "$n" -lt "$max_wait" ] && kill -0 "$w" 2>/dev/null; do
             sleep 0.05; n=$((n + 1))
         done
         pkill -KILL -P "$w" 2>/dev/null || true
@@ -5202,15 +5206,10 @@ if [ "$MICROVM" = 1 ]; then
         [ "$LAN_ALL" = 0 ] || MVM_CMD+=( --net-lan )
     fi
     [ ! -s "$CAP/machine-id" ] || MVM_CMD+=( --machine-id-file "$CAP/machine-id" )
-    MVM_HOSTS_TMP=""
     if [ "$HOSTS" = 1 ]; then
-        if [ "$HOSTS_RW" = 1 ] && [ -f "$CAP/hosts" ]; then
-            MVM_CMD+=( --hosts-file "$CAP/hosts" )
-        else
-            MVM_HOSTS_TMP="$(mktemp)" || exit 1
-            cat <&5 > "$MVM_HOSTS_TMP" 2>/dev/null || true
-            MVM_CMD+=( --hosts-file "$MVM_HOSTS_TMP" )
-        fi
+        HOSTS_TMP="$(mktemp)" || exit 1
+        cat <&5 > "$HOSTS_TMP" 2>/dev/null || true
+        MVM_CMD+=( --hosts-file "$HOSTS_TMP" )
     fi
     if [ -n "$PROTON" ]; then
         MVM_CMD+=( --proton-dir "$PROTON" --prefix-dir "$CAP/compat" --prefix-mount /compat )
@@ -5233,6 +5232,8 @@ if [ "$MICROVM" = 1 ]; then
                         # Proton's winewayland driver does not map windows over Sommelier;
                         # keep Xwayland unless the user explicitly requested it via --env.
                         PROTON_ENABLE_WAYLAND) [ "$is_user_env" = 1 ] || continue ;;
+                        STEAM_COMPAT_CONFIG)
+                            [ "$is_user_env" = 1 ] || [ "$val" != wayland ] || continue ;;
                     esac
                     MVM_CMD+=( --env "$key=$val" ) ;;
                 --ro-bind|--ro-bind-try)
@@ -5246,6 +5247,9 @@ if [ "$MICROVM" = 1 ]; then
                         MVM_TAG_IDX=$((MVM_TAG_IDX + 1))
                         MVM_CMD+=( --share-ro "ro$MVM_TAG_IDX:$src:$dst" )
                     elif [ -f "$src" ]; then
+                        [[ "$src" != *:* && "$dst" != *:* ]] || {
+                            echo "--microvm: path with ':' cannot be bound read-only: $src -> $dst" >&2
+                            exit 1; }
                         MVM_CMD+=( --bind-file-ro "$src:$dst" )
                     fi ;;
                 --bind|--bind-try)
@@ -5258,6 +5262,8 @@ if [ "$MICROVM" = 1 ]; then
                             exit 1; }
                         MVM_TAG_IDX=$((MVM_TAG_IDX + 1))
                         MVM_CMD+=( --share-rw "rw$MVM_TAG_IDX:$src:$dst" )
+                    elif [ -f "$src" ]; then
+                        echo "sandbox-game: warning: --microvm does not support single-file writable bind: $src -> $dst" >&2
                     fi ;;
                 --dir|--perms|--tmpfs) i=$((i + 2)) ;;
                 --symlink|--ro-bind-data) i=$((i + 3)) ;;
@@ -5267,6 +5273,7 @@ if [ "$MICROVM" = 1 ]; then
     }
     mvm_add_bwrap_args 0 \
         "${BASE_ENV[@]}" \
+        "${VIDEO_ENV[@]}" \
         "${TOOLS_ARGS[@]}" \
         "${EXTRA_RO[@]}" \
         "${RO_FOLDER_ARGS[@]}" \
@@ -5291,9 +5298,15 @@ if [ "$MICROVM" = 1 ]; then
     if [ "$DISCORD" != off ] && [ -z "$DISCORD_PID" ]; then
         start_discord_helper detect || true
     fi
+    _mvm_close_fds() {
+        exec 4<&- 5<&- 6<&- 7<&- 8<&- 9<&- 14<&- 18>&- 19<&- 20<&- 21<&-
+        if [[ "${WL_CONTEXT_FD:-}" =~ ^[0-9]+$ ]]; then
+            eval "exec ${WL_CONTEXT_FD}<&-"
+        fi
+    }
     PLAY_START="$(date +%s)"
     if [ "$HEADLESS" = 1 ]; then
-        ( trap - INT QUIT; exec "${SCOPE[@]}" "${MVM_CMD[@]}" -- "$@" ) 18>&- &
+        ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_CMD[@]}" -- "$@" ) &
         BW=$!
         wait "$BW" && rc=0 || rc=$?
         BW=""
@@ -5301,7 +5314,7 @@ if [ "$MICROVM" = 1 ]; then
         MVM_GS=( env WAYLAND_DISPLAY="$WL_HOST" gamescope "${GS_ARGS[@]}" )
         [[ " ${GS_ARGS[*]} " == *" --expose-wayland "* ]] || MVM_GS+=( --expose-wayland )
         [ "$HDR" != 1 ] || [[ " ${GS_ARGS[*]} " == *" --hdr-enabled "* ]] || MVM_GS+=( --hdr-enabled )
-        ( trap - INT QUIT; exec "${SCOPE[@]}" "${MVM_GS[@]}" -- /bin/sh -c '
+        ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_GS[@]}" -- /bin/sh -c '
             set -eu
             if [ -z "${WAYLAND_DISPLAY:-}" ] || [ -z "${XDG_RUNTIME_DIR:-}" ]; then
                 echo "sandbox-game: gamescope did not expose a Wayland socket for --microvm" >&2
@@ -5316,18 +5329,17 @@ if [ "$MICROVM" = 1 ]; then
             [ -S "$sock" ] || { echo "sandbox-game: gamescope socket missing: $sock" >&2; exit 1; }
             sup="$1"; shift
             exec "$sup" --wayland-socket "$sock" --xwayland --glamor "$@"
-        ' _ "${MVM_CMD[@]}" -- "$@" ) 18>&- &
+        ' _ "${MVM_CMD[@]}" -- "$@" ) &
         BW=$!
         wait "$BW" && rc=0 || rc=$?
         BW=""
     else
-        ( trap - INT QUIT; exec "${SCOPE[@]}" "${MVM_CMD[@]}" \
-            --wayland-socket "$WL_HOST" --xwayland --glamor -- "$@" ) 18>&- &
+        ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_CMD[@]}" \
+            --wayland-socket "$WL_HOST" --xwayland --glamor -- "$@" ) &
         BW=$!
         wait "$BW" && rc=0 || rc=$?
         BW=""
     fi
-    [ -z "$MVM_HOSTS_TMP" ] || rm -f -- "$MVM_HOSTS_TMP"
     cleanup; trap - EXIT INT TERM HUP
     if [ -n "$PROTON" ]; then keep_registry || true; fi
     if [ -e "$CAP/.stopped" ]; then rm -f "$CAP/.stopped"; rc=0; fi
