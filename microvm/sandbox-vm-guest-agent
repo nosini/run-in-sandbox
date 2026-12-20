@@ -269,7 +269,14 @@ def _wait_status_code(rc):
 
 
 def _run_attached_pty(conn, argv, env, size):
-    master_fd, slave_fd = pty.openpty()
+    try:
+        master_fd, slave_fd = pty.openpty()
+    except OSError as exc:
+        try:
+            send_frame(conn, MSG_ERROR, f"pty failed: {exc.strerror or exc}")
+        except OSError:
+            pass
+        return
     if isinstance(size, list) and len(size) == 2:
         _set_winsize(slave_fd, size[0], size[1])
 

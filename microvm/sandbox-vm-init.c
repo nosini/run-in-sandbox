@@ -61,6 +61,7 @@ static inline long sc6(long n, long a1, long a2, long a3, long a4, long a5, long
 #define MS_RDONLY 1
 #define MS_NOSUID 2
 #define MS_NODEV  4
+#define MS_NOEXEC 8
 #define MS_REMOUNT 32
 #define MS_BIND   4096
 #define MS_MOVE   8192
@@ -774,7 +775,11 @@ void _start(void) {
     }
 
     /* Grant unprivileged guest user access to /dev/dri/renderD128 and /dev/ntsync,
-     * and pre-create /tmp/.X11-unix (1777) so unprivileged Xwayland can bind :0. */
+     * mount devpts for PTY sessions (sandbox-attach), and pre-create /tmp/.X11-unix. */
+    sc6(SYS_mkdir, (long)"/dev/pts", 0755, 0, 0, 0, 0);
+    sc6(SYS_mount, (long)"devpts", (long)"/dev/pts", (long)"devpts",
+        MS_NOSUID | MS_NOEXEC, (long)"mode=0620,ptmxmode=0666", 0);
+    sc6(SYS_chmod, (long)"/dev/ptmx", 0666, 0, 0, 0, 0);
     sc6(SYS_chmod, (long)"/dev/dri/renderD128", 0666, 0, 0, 0, 0);
     sc6(SYS_chmod, (long)"/dev/ntsync", 0666, 0, 0, 0, 0);
     sc6(SYS_chmod, (long)"/tmp", 01777, 0, 0, 0, 0);
