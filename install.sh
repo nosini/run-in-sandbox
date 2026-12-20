@@ -211,6 +211,7 @@ if [ "$UNINSTALL" = 1 ]; then
     each remove_one
     each_old remove_one
     remove_one - sandbox-xwayland-satellite "$HELPERS"
+    remove_one - gamescope-app-id.so "$HELPERS"
     remove_one - satellite-LICENSE "$HELPERS"
     remove_one - microvm/sandbox-vm "$HELPERS"
     remove_one - microvm/sandbox-vm-init "$HELPERS"
@@ -332,6 +333,18 @@ elif [ "$SELINUX_MODE" = uninstall ]; then
 fi
 each_old remove_one
 each install_one
+# Optional libdecor override for gamescope. No graphics headers needed.
+if [ -f "$SRC/src/gamescope-app-id.c" ]; then
+    BUILD="$(mktemp -d)"; CLEANUP_DIRS+=("$BUILD")
+    if command -v cc >/dev/null && cc -O2 -fPIC -shared "$SRC/src/gamescope-app-id.c" \
+            -o "$BUILD/gamescope-app-id.so" -ldl; then
+        install -Dm644 "$BUILD/gamescope-app-id.so" "$HELPERS/gamescope-app-id.so"
+        say "installed $HELPERS/gamescope-app-id.so"
+    else
+        remove_one - gamescope-app-id.so "$HELPERS"
+        warn "could not build the optional gamescope taskbar helper (needs a C compiler and libc headers)"
+    fi
+fi
 # Optional compiled microVM helpers: build when toolchain/libkrun-devel are
 # present, or install prebuilt binaries from the checkout. Missing build deps
 # only leave --microvm unavailable rather than blocking normal installation.

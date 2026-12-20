@@ -1373,7 +1373,8 @@ godot_release() {
 # the desktop manager both build their command lines here, so one preference
 # never means two things. In: NAME, GAMEDIR, APPDIR (NW.js app or empty),
 # PROTON, MKXP, PGMMV (1 for the runtime chosen), ALLOW_MANGOHUD. Out: FLAG;
-# WL=1 when native Wayland was chosen; DOTNET_APP=1 for a .NET program.
+# WL=1 when native Wayland was chosen; DOTNET_APP=1 for a .NET program;
+# NW_CLASS for NW.js windows on the desktop.
 # shellcheck disable=SC2034  # outputs, read by whoever sourced this
 pref_flags() {
     local host_x11 split=0 gs=0 x11_exe x11_backend lan_allow e wp ga pv nv discord discord_app_id
@@ -1468,10 +1469,13 @@ pref_flags() {
             if [ "$PROTON" = 1 ] && [ "$x11_backend" = gamescope ]; then gs=1; fi
         else gs="$(cfg_get gamescope 0)"; fi
     fi
+    NW_CLASS=""
     if [ "$gs" = 1 ]; then
         # Empty means gamescope's own defaults.
         ga="$(cfg_get gamescope_args "")"
         if [ -n "$ga" ]; then FLAG+=( "--gamescope=$ga" ); else FLAG+=( --gamescope ); fi
+    elif [ -n "$APPDIR" ]; then
+        NW_CLASS="sandbox-game-$NAME"
     fi
     # env=K=V K=V ... -- a game launched from the file manager inherits its
     # environment, not a shell's, so anything the game needs has to be recorded.

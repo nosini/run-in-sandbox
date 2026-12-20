@@ -2081,8 +2081,13 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.assertIn(mount, [args[i:i + 3] for i in range(len(args))])
         self.assertEqual(args[-1], "x11")                     # nothing added
         (self.home / ".config" / "sandbox-game").mkdir(parents=True)
-        (self.home / ".config" / "sandbox-game" / "defaults").write_text("wayland=1\n")
-        self.assertEqual(launch()[-1], "wayland")             # not on Wayland either
+        defaults = self.home / ".config" / "sandbox-game" / "defaults"
+        defaults.write_text("host_x11=1\n")
+        self.assertEqual(launch()[-2:], ["x11", "--class=sandbox-game-game"])
+        defaults.write_text("wayland=1\ngamescope=1\n")
+        self.assertEqual(launch()[-1], "wayland")
+        defaults.write_text("wayland=1\n")
+        self.assertEqual(launch()[-2:], ["wayland", "--class=sandbox-game-game"])
         on = fix_package(args, "1")
         self.assertEqual((on["name"], on["inject_js_start"]), ("game", "/nwjs-casefold.js"))
         # Turned off after a launch that had it on: the entry comes out again.
@@ -2093,7 +2098,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         (config / name).write_text("casefold=0\nwayland=1\nwebgl=vulkan\n")
         args = launch()
         self.assertNotIn("/nwjs-casefold.js", args)
-        self.assertEqual(args[-3:], ["wayland", "--use-angle=vulkan",
+        self.assertEqual(args[-4:], ["wayland", "--class=sandbox-game-" + name, "--use-angle=vulkan",
                                      "--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"])
         self.assertNotIn("inject_js_start", fix_package(args, ""))
         # A script the game injects itself is never replaced or removed.
@@ -7796,6 +7801,22 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         for option in ("--unshare-user", "--disable-userns", "--seccomp"):
             self.assertIn(option, args)
 
+    def test_gamescope_taskbar_helper_only_reaches_the_outer_command(self):
+        helper = self.home / ".local/lib/sandbox-game/gamescope-app-id.so"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.touch()
+        args = self.recorded_args("--name", "Some-Game", "--env=LD_PRELOAD=/game/own.so")
+        inside = "/run/gamescope-app-id.so"
+        i = args.index(str(helper))
+        self.assertEqual(args[i - 1:i + 2], ["--ro-bind", str(helper), inside])
+        gs = args.index("gamescope")
+        self.assertEqual(args[gs - 2:gs], ["LD_PRELOAD=" + inside,
+                                          "SANDBOX_GAMESCOPE_APP_ID=sandbox-game-Some-Game"])
+        self.assertNotIn("LD_PRELOAD=/game/own.so", args[:gs])
+        self.assertEqual(self.env_values(args, "LD_PRELOAD"), ["/game/own.so"])
+        for mode in ("--wayland", "--headless", "--host-x11"):
+            self.assertNotIn(str(helper), self.recorded_args(mode))
+
     def test_gamescope_alone_is_told_of_the_desktop_socket(self):
         # Under gamescope the desktop's Wayland socket goes in away from the
         # runtime dir, named only in gamescope's environment, and the game's
@@ -11505,6 +11526,45 @@ class InstallScriptTests(unittest.TestCase):
         calls = systemctl_log.read_text().splitlines()
         self.assertEqual(calls.count("--user restart wireplumber"), 2)
         self.assertEqual(calls.count("--user restart sandbox-pulse.service"), 1)
+
+    def test_gamescope_taskbar_helper_build_failure_leaves_launcher_usable(self):
+        helper = self.home / ".local/lib/sandbox-game/gamescope-app-id.so"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("stale")
+        self.command("cc", "exit 1")
+        result = subprocess.run(["bash", str(ROOT / "install.sh")], env=self.env, cwd=self.base,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("optional gamescope taskbar helper", result.stderr)
+        self.assertFalse(helper.exists())
+        self.assertTrue((self.home / ".local/bin/sandbox-game").is_file())
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_gamescope_taskbar_helper_substitutes_only_the_fixed_id(self):
+        helper = self.home / ".local/lib/sandbox-game/gamescope-app-id.so"
+        def install(*args):
+            subprocess.run(["bash", str(ROOT / "install.sh"), *args], env=self.env,
+                           cwd=self.base, capture_output=True, check=True, timeout=30)
+        install()
+        self.assertTrue(helper.is_file())
+        # A libdecor stand-in records what the installed helper forwards.
+        lib = self.base / "decor.so"
+        subprocess.run(["cc", "-shared", "-fPIC", "-o", str(lib), "-xc", "-"], check=True,
+                       input=b'#include <stdio.h>\nvoid libdecor_frame_set_app_id(void *frame, const char *id)'
+                             b'{ puts(id); }\n')
+        result = subprocess.run([sys.executable, "-I", "-c", """
+import ctypes, os
+assert 'LD_PRELOAD' not in os.environ and 'SANDBOX_GAMESCOPE_APP_ID' not in os.environ
+set_id = ctypes.CDLL(None).libdecor_frame_set_app_id
+set_id.restype = None
+for value in (b'gamescope', b'other', b'gamescope'):
+    set_id(None, value)
+"""], env={**self.env, "LD_PRELOAD": f"{helper}:{lib}", "SANDBOX_GAMESCOPE_APP_ID": "sandbox-game-Test"},
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["sandbox-game-Test", "other", "sandbox-game-Test"])
+        install("--uninstall")
+        self.assertFalse(helper.exists())
 
     def test_install_and_uninstall_xwayland_no_glamor(self):
         if os.geteuid() == 0:

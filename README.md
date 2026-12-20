@@ -182,8 +182,10 @@ On stock GNOME, window matching depends on how the game draws its windows.
   `--host-x11` get the app ID or window class `sandbox-game-NAME`. The
   launcher sets `SDL_APP_ID` for SDL 3 and `SDL_VIDEO_WAYLAND_WMCLASS` or
   `SDL_VIDEO_X11_WMCLASS` for SDL 2. A game can ignore these hints, and
-  explicit `--env` values take precedence. Other native toolkits keep their
-  own window identities.
+  explicit `--env` values take precedence.
+- For NW.js games launched directly on Wayland or host X11, the manager
+  and file manager pass `--class=sandbox-game-NAME` to Chromium. The game
+  keeps its existing profile and save locations.
 - For Proton windows drawn directly on the desktop,
   `StartupWMClass=steam_app_NAME` matches the ID set by compatible Wine
   builds (see [Windows games — Proton](#windows-games--proton)).
@@ -191,13 +193,27 @@ On stock GNOME, window matching depends on how the game draws its windows.
   the [private satellite helper](docs/satellite.md) gives X11 windows the
   app ID `sandbox-game-NAME`. Upstream satellite forwards each window's
   X11 class instead.
-- Gamescope, the default display, gives its desktop window the fixed app ID
-  `gamescope`, so games running inside it show up together as gamescope.
+- Gamescope's Wayland backend normally uses the same app ID, `gamescope`,
+  for every game. When a C compiler and libc headers are available,
+  `./install.sh` builds an optional helper, `gamescope-app-id.so`. The
+  launcher preloads it into sandboxed gamescope to replace that ID with
+  `sandbox-game-NAME` when gamescope calls libdecor. Gamescope keeps its
+  usual ID without the helper, with builds that bypass libdecor, or with
+  `--microvm`, which runs gamescope on the host.
 
-Visible shortcuts can be edited by hand: the manager updates only the name, the `Exec` and
-`TryExec` lines, and the icon (unless another one was chosen), adds a missing
-`StartupWMClass` without changing one that is there, and leaves every other
-line as written.
+For other games with a missing or incorrect icon, open **Overview → Game
+details → Taskbar window class**. Enter the exact Wayland app ID or X11
+window class and choose **Save game details**, then relaunch the game.
+On GNOME, press **Alt+F2**, enter `lg`, and check the game's class in
+**Windows**. This setting writes `StartupWMClass` to the desktop entry.
+It can group other copies of the game under the same icon, including
+unsandboxed copies. Avoid shared classes such as `gamescope`. Clear the
+field to restore automatic matching.
+
+Visible shortcuts can be edited by hand. The manager updates the name,
+`Exec`, `TryExec`, and the icon unless another icon was chosen. It updates
+the window class set through Game details and preserves a class edited
+by hand.
 
 Choose **Add game → Add an existing game** for an unpacked game. Select its
 folder or launcher; its original files stay in place, and saves and changes
@@ -355,6 +371,7 @@ working directory.
 | `--mangohud` | `mangohud` | |
 | MangoHud in a 32-bit game | the 32-bit libraries | `lib32-mangohud`, `mangohud-32bit`, `mangohud.i686`, `mangohud:i386` — the distribution's spelling |
 | `--gamescope` | `gamescope` | |
+| Per-game taskbar icons for gamescope without security contexts | `cc` and libc headers at install time | On openSUSE, install `gcc` and `glibc-devel` and rerun `./install.sh` |
 | `--wayland-x11 --x11-backend=satellite` | `xwayland-satellite`, `Xwayland` | separate desktop windows for X11 launchers |
 | `--gamescope` **and** `--mangohud` | `mangoapp` | bundled with `mangohud` on some distributions, a separate package on others |
 | resolution list in the gamescope dialog | `xrandr` or `wlr-randr` | `xrandr` may live in `xorg-xrandr` or `x11-xserver-utils` |

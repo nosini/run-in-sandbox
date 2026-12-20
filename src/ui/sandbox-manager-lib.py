@@ -137,6 +137,14 @@ def desktop_string(text):
     return "\\s" + text[1:] if text.startswith(" ") else text
 
 
+def window_class(entry):
+    """An optional exact match for a window's own class or Wayland app ID."""
+    value = entry.get("window_class", "")
+    if not isinstance(value, str) or "\0" in value or (value and value.splitlines() != [value]):
+        raise ValueError("The window class must be a single line")
+    return value.strip()
+
+
 # Characters the desktop entry spec says an Exec argument must be quoted for.
 EXEC_RESERVED = re.compile(r"""[\s"'\\><~|&;$*?#()`]""")
 
@@ -265,6 +273,11 @@ class Library:
         entry.setdefault("directory", source.get("directory", ""))
         entry.setdefault("program", "")
         entry.setdefault("arguments", "")
+        if "window_class" in entry:
+            try:
+                entry["window_class"] = window_class(entry)
+            except ValueError:
+                del entry["window_class"]
         if display:
             entry["title"] = self.display_title(entry)
         return entry
@@ -295,6 +308,7 @@ class Library:
                 raise ValueError(f"Invalid {key}")
         if not entry["title"].strip():
             raise ValueError("Give the sandbox a name")
+        window_class(entry)
         shlex.split(entry.get("arguments", ""))
         capture = self.capture(entry["name"])
         with self.lock:
@@ -1836,6 +1850,13 @@ done
 
     def shortcut_text(self, entry, icon=None):
         manager = self.manager_command()
+        match = window_class(entry)
+        classes = []
+        if match:
+            classes = ["StartupWMClass=" + desktop_string(match),
+                       self.CLASS_MARKER + "=" + desktop_string(match)]
+        elif self.uses_proton(entry):
+            classes = ["StartupWMClass=steam_app_" + entry["name"]]
         return "".join(line + "\n" for line in (
             "[Desktop Entry]", "Type=Application",
             "Name=" + desktop_string(entry["title"]),
@@ -1844,16 +1865,14 @@ done
             # Hidden from menus once the manager is uninstalled.
             "TryExec=" + desktop_string(str(manager)),
             "Icon=" + desktop_string(str(icon) if icon else "applications-games"),
-            "Terminal=false", "Categories=Game;",
-            # The app ID sandbox-game has Proton's Wine give the game's
-            # windows, so the desktop shows them as this game.
-            *(["StartupWMClass=steam_app_" + entry["name"]] if self.uses_proton(entry) else [])))
+            "Terminal=false", "Categories=Game;", *classes))
 
     # Kept up to date in a shortcut that exists; anything else in it, such as
     # a StartupWMClass added by hand, is the user's.
     MANAGED_KEYS = ("Name", "Exec", "TryExec", "Icon")
-    # Added to a shortcut that lacks them, never changed.
-    ADDED_KEYS = ("StartupWMClass",)
+    # Remember the exact class written from Game details. A later manual
+    # edit takes precedence, even when the setting is changed or cleared.
+    CLASS_MARKER = "X-RunInSandbox-WindowClass"
 
     def merged_shortcut(self, current, text, name):
         """TEXT's managed keys over CURRENT, a shortcut as it is now, and its
@@ -1867,12 +1886,20 @@ done
         generated = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
         wanted = {key: value for key, value in generated.items() if key in self.MANAGED_KEYS}
         icons = self.capture(name) / "icons"
+        body = lines[start + 1:end]
+        previous = next((line.partition("=")[2] for line in body
+                         if line.startswith(self.CLASS_MARKER + "=")), None)
         group, seen = [], set()
-        for line in lines[start + 1:end]:
+        for line in body:
             key, sep, value = line.partition("=")
             key = key.strip()
-            if sep and not line.lstrip().startswith("#") and key in self.ADDED_KEYS:
+            if sep and key == self.CLASS_MARKER:
+                continue
+            if sep and key == "StartupWMClass":
+                if value == previous or (self.CLASS_MARKER in generated and value == "steam_app_" + name):
+                    continue
                 seen.add(key)
+                seen.add(self.CLASS_MARKER)
             if not sep or key not in wanted or line.lstrip().startswith("#"):
                 group.append(line)
             elif key in seen:
@@ -1887,7 +1914,7 @@ done
         while at and not group[at - 1].strip():
             at -= 1
         group[at:at] = [f"{key}={value}" for key, value in generated.items()
-                        if key in (*self.MANAGED_KEYS, *self.ADDED_KEYS) and key not in seen]
+                        if key in (*self.MANAGED_KEYS, "StartupWMClass", self.CLASS_MARKER) and key not in seen]
         return "".join(line + "\n" for line in lines[:start + 1] + group + lines[end:])
 
     def write_shortcut(self, path, text, where, name):

@@ -154,10 +154,14 @@ Automated (`tests/test_security.py`, against a faked compositor):
   context in the runtime directory.
 - `test_check_reports_the_security_context`: the `--check` line for a
   compositor that gives one and for one that has none.
-- `tests/test_manager.py`:
-  `test_hidden_taskbar_entry_matches_by_window_class_only_under_proton`:
-  every game gets a hidden taskbar entry, but only a Proton game's carries
-  `StartupWMClass=steam_app_NAME`. Native entries match by desktop file ID.
+- In `tests/test_manager.py`, `test_hidden_taskbar_entry_defaults_to_window_class_only_under_proton`
+  checks the default `StartupWMClass=steam_app_NAME` for Proton.
+  `test_taskbar_class_follows_game_details_and_respects_manual_edits` checks
+  explicit classes, clearing the setting and preserving hand edits.
+- `test_gamescope_taskbar_helper_only_reaches_the_outer_command` checks the
+  read-only library bind and that a game-supplied preload stays in the
+  inner command. `test_gamescope_taskbar_helper_substitutes_only_the_fixed_id`
+  checks ID substitution and removal of the helper's environment variables.
 - `test_direct_sdl_windows_match_the_taskbar_entry` checks the SDL 2 and
   SDL 3 hints for direct Wayland and host X11 windows and the precedence
   of explicit overrides. `test_nested_and_headless_games_keep_their_own_sdl_identity`

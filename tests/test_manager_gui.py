@@ -457,6 +457,10 @@ def tick():
                 return True
             display = next(w for w in children(manager.overview) if isinstance(w, Gtk.Entry) and
                             w.get_placeholder_text() == "Display name")
+            window_class = next(w for w in children(manager.overview) if isinstance(w, Gtk.Entry) and
+                                w.get_placeholder_text() == "Automatic")
+            window_class.set_text("Example.Game")
+            assert manager.overview_edited()
             display.set_text("Renamed while busy")
             # A refresh holds the library's lock: saving the details must
             # not freeze the window while the save waits for it.
@@ -480,6 +484,7 @@ def tick():
         else:
             if manager.library.entry(manager.selected["name"])["title"] != "Renamed while busy":
                 return True
+            assert manager.library.entry(manager.selected["name"])["window_class"] == "Example.Game"
             manager.window.close()
             print("Slow save passed", flush=True)
             return False

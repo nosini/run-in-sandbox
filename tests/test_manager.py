@@ -2481,7 +2481,34 @@ has_windows_exe() {
         self.assertTrue((legacy.parent / "sandbox-game-other.desktop").exists())
         self.assertFalse(library.shortcut_path(name, "menu").exists())
 
-    def test_hidden_taskbar_entry_matches_by_window_class_only_under_proton(self):
+    def test_taskbar_class_follows_game_details_and_respects_manual_edits(self):
+        library = self.library
+        entry = library.add_existing(self.native_game(self.home / "Native Game"))
+        name = entry["name"]
+        path = library.taskbar_path(name)
+
+        def change(value):
+            library.refresh_shortcuts(library.update_entry(name, window_class=value))
+            return path.read_text()
+
+        self.assertIn("StartupWMClass=Example.Game\n", change("Example.Game"))
+        self.assertTrue(library.hidden_entry(path))
+        library.set_shortcut(name, "menu", True)
+        self.assertIn("StartupWMClass=New Game\n", change("New Game"))
+        self.assertNotIn("StartupWMClass", change(""))
+        self.assertNotIn(library.CLASS_MARKER, path.read_text())
+        text = change("Example.Game")
+        path.write_text(text.replace("StartupWMClass=Example.Game", "StartupWMClass=hand-written"))
+        self.assertIn("StartupWMClass=hand-written\n", change("New Game"))
+        self.assertNotIn(library.CLASS_MARKER, path.read_text())
+        library.set_shortcut(name, "menu", False)
+        self.assertIn("StartupWMClass=New Game\n", path.read_text())
+        self.assertNotIn("StartupWMClass", change(""))
+        for invalid in ("Game\nExec=bad", "Game\rHidden=true", "Game\0", "Game\u2028Exec=bad"):
+            with self.assertRaises(ValueError):
+                change(invalid)
+
+    def test_hidden_taskbar_entry_defaults_to_window_class_only_under_proton(self):
         # Native games get one too, for KDE, which names a sandbox's windows
         # after the entry's file; only Proton's carries the window class.
         library = self.library

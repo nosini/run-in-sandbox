@@ -3979,6 +3979,7 @@ print(max(m["x"] + m["w"] for m in monitors) - min(m["x"] for m in monitors),
       max(m["y"] + m["h"] for m in monitors) - min(m["y"] for m in monitors))
 EOF
 
+GS_APP_ID_LIB=""
 if [ "$GS" = 1 ]; then
     command -v gamescope >/dev/null || {
         echo "gamescope not found (openSUSE: zypper in gamescope)" >&2; exit 1; }
@@ -4022,7 +4023,17 @@ if [ "$GS" = 1 ]; then
             fi
         fi
     fi
-    GS_CMD=( env WAYLAND_DISPLAY="$HOST_WL" gamescope "${GS_ARGS[@]}" )
+    GS_CMD=( env WAYLAND_DISPLAY="$HOST_WL" )
+    # Only the sandboxed gamescope gets this fixed preload. Its constructor
+    # drops both variables before gamescope starts any children. Never look
+    # up a shared library on PATH or load one into the host's VM launcher.
+    if [ "$MICROVM" = 0 ]; then
+        GS_APP_ID_LIB="$(sandbox_helper gamescope-app-id.so || true)"
+        if [ -n "$GS_APP_ID_LIB" ]; then
+            GS_CMD+=( LD_PRELOAD=/run/gamescope-app-id.so "SANDBOX_GAMESCOPE_APP_ID=sandbox-game-$NAME" )
+        fi
+    fi
+    GS_CMD+=( gamescope "${GS_ARGS[@]}" )
     # gamescope serves no Wayland socket to its children unless asked, and
     # Proton only reaches for winewayland.drv when it can see WAYLAND_DISPLAY.
     # Without this the game quietly lands back on winex11.drv inside gamescope,
@@ -4205,6 +4216,9 @@ if [ "$HEADLESS" = 0 ]; then
             # the game may write, grants nothing; and only gamescope's
             # environment names it.
             DISPLAY_ARGS=( --ro-bind "$SOCKET_BIND" "$HOST_WL" )
+            if [ -n "$GS_APP_ID_LIB" ]; then
+                DISPLAY_ARGS+=( --ro-bind "$GS_APP_ID_LIB" /run/gamescope-app-id.so )
+            fi
         else
             DISPLAY_ARGS=( --ro-bind "$SOCKET_BIND" "$RT/wayland-0" )
             VIDEO_ENV+=( --setenv WAYLAND_DISPLAY wayland-0 )

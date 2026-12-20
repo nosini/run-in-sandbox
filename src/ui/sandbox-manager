@@ -671,13 +671,17 @@ def main():
             name = Gtk.Entry(text=entry["title"], placeholder_text="Display name")
             self.control(details, "Display name", name,
                          "Shown in the library. Your sandbox folder and saves keep their existing locations.")
+            window_class = Gtk.Entry(text=entry.get("window_class", ""), placeholder_text="Automatic")
+            self.control(details, "Taskbar window class", window_class,
+                         "For a game with the wrong icon, enter its exact Wayland app ID or X11 class. "
+                         "All windows with that class may group together. Leave blank for automatic matching.")
             launch = self.section(self.overview, "Launch")
             self.info(launch, "Game or launcher", entry.get("program") or entry.get("selection") or
                       "Locate this game's folder to enable launching.")
             args = Gtk.Entry(text=entry.get("arguments", ""), placeholder_text="Launch arguments (optional)")
             args_row = self.control(launch, "Launch arguments (optional)", args)
             args_row.set_visible(entry["kind"] == "windows")
-            self.overview_editor = (entry["name"], name, args)
+            self.overview_editor = (entry["name"], name, args, window_class)
             def save(*_):
                 # Only what was edited, over the entry as saved now: a search
                 # may have reconnected the game since this page was built. A
@@ -687,6 +691,8 @@ def main():
                     changes.update(title=name.get_text().strip(), title_custom=True)
                 if args.get_text() != entry.get("arguments", ""):
                     changes["arguments"] = args.get_text()
+                if window_class.get_text().strip() != entry.get("window_class", ""):
+                    changes["window_class"] = window_class.get_text().strip()
                 if not changes:
                     return
                 # Saving can wait for the library's lock or a slow disk: save
@@ -1078,9 +1084,10 @@ def main():
             editor = getattr(self, "overview_editor", None)
             if editor is None or not self.selected or editor[0] != self.selected["name"]:
                 return False
-            _, title, arguments = editor
+            _, title, arguments, window_class = editor
             return (title.get_text().strip() != self.selected["title"]
-                    or arguments.get_text() != self.selected.get("arguments", ""))
+                    or arguments.get_text() != self.selected.get("arguments", "")
+                    or window_class.get_text().strip() != self.selected.get("window_class", ""))
 
         def poll(self, force=False):
             if self.closed:

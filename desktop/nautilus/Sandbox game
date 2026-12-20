@@ -517,6 +517,9 @@ fi
 # depends on the GPU and driver.
 if [ -n "$APPDIR" ]; then
     if [ "$WL" = 1 ]; then CMD+=( wayland ); else CMD+=( x11 ); fi
+    # Chromium's desktop identity is independent of the package name that
+    # selects the game's profile and saves.
+    [ -z "$NW_CLASS" ] || CMD+=( "--class=$NW_CLASS" )
     if [ "$(cfg_get webgl auto)" = vulkan ]; then
         CMD+=( --use-angle=vulkan
                "--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE" )
