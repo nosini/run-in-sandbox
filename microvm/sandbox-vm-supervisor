@@ -893,7 +893,7 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
     if use_xwayland:
         lines += [
             f"/helpers/sommelier -X --virtgpu-channel --enable-linux-dmabuf "
-            f"--scale=1 --only-client-can-exit-fullscreen --force-drm-device=/dev/dri/renderD128 "
+            f"--direct-scale --scale=1 --only-client-can-exit-fullscreen --force-drm-device=/dev/dri/renderD128 "
             f"--x-display=0 --no-clipboard-manager "
             f"--xwayland-path=/usr/bin/Xwayland{glamor_flag} -- /usr/bin/sleep infinity &",
             "SOM_X11_PID=$!",

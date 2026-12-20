@@ -48,6 +48,15 @@ git -C "$WORK/src" checkout -q FETCH_HEAD
 #    requests on non-Aura compositors: if the host compositor sent a sized
 #    xdg_toplevel.configure(W, H) (e.g. GNOME Mutter, KWin), do nothing; if it
 #    did not (e.g. gamescope 3.16.x), apply output-sized X11 geometry locally.
+# 4. Make --direct-scale safe and accurate on non-ChromeOS Wayland compositors
+#    (GNOME Mutter, KWin, Sway, gamescope): fall back cleanly when the host
+#    lacks wp_viewporter or zxdg_output_manager_v1 (e.g. gamescope), wait for
+#    zxdg_output.logical_size before publishing virtual output dimensions,
+#    handle v1/v2 zxdg_output.done and late zxdg_output_manager_v1 binding,
+#    push updated virt_x coordinates to all outputs so multi-monitor setups do
+#    not stack at (0, 0), reset stale per-window fractional scale on new
+#    compositor configures, and place fullscreen windows at output origin even
+#    when P_POSITION/US_POSITION was set in windowed mode.
 python3 - "$WORK/src/vm_tools/sommelier" <<'PY'
 import sys
 from pathlib import Path
@@ -97,6 +106,286 @@ patch_once(
     "  struct wl_buffer* proxy_buffer;\n"
     "  struct wl_buffer* last_attached_buffer;\n"
     "  bool detached_before_configure;\n",
+)
+
+patch_once(
+    "sommelier.h",
+    "void sl_output_send_host_output_state(struct sl_host_output* host);\n",
+    "void sl_output_send_host_output_state(struct sl_host_output* host);\n"
+    "void sl_output_bind_xdg_output(struct sl_host_output* host);\n",
+)
+
+patch_once(
+    "sommelier-output.cc",
+    "  sl_output_get_logical_dimensions(host, /*rotated=*/false, &logical_width,\n"
+    "                                   &logical_height);\n",
+    "  sl_output_get_logical_dimensions(host, /*rotated=*/false, &logical_width,\n"
+    "                                   &logical_height);\n"
+    "  if (logical_width <= 0 || logical_height <= 0) {\n"
+    "    logical_width = virtual_width;\n"
+    "    logical_height = virtual_height;\n"
+    "  }\n",
+)
+
+patch_once(
+    "sommelier-output.cc",
+    "  if (host->ctx->use_direct_scale) {\n"
+    "    sl_output_init_dimensions_direct(host, &scale, &virt_physical_width,\n"
+    "                                     &virt_physical_height, &virt_width,\n"
+    "                                     &virt_height);\n"
+    "  } else {\n"
+    "    sl_output_get_dimensions_original(host, &scale, &virt_physical_width,\n"
+    "                                      &virt_physical_height, &virt_width,\n"
+    "                                      &virt_height);\n"
+    "  }\n",
+    "  if (host->ctx->use_direct_scale && host->ctx->viewporter &&\n"
+    "      host->ctx->xdg_output_manager && !host->expecting_logical_size) {\n"
+    "    sl_output_init_dimensions_direct(host, &scale, &virt_physical_width,\n"
+    "                                     &virt_physical_height, &virt_width,\n"
+    "                                     &virt_height);\n"
+    "  } else {\n"
+    "    sl_output_get_dimensions_original(host, &scale, &virt_physical_width,\n"
+    "                                      &virt_physical_height, &virt_width,\n"
+    "                                      &virt_height);\n"
+    "    host->virt_scale_x = 1.0;\n"
+    "    host->virt_scale_y = 1.0;\n"
+    "    host->xdg_scale_x = 1.0;\n"
+    "    host->xdg_scale_y = 1.0;\n"
+    "    if (host->internal) {\n"
+    "      host->ctx->virt_scale_x = 1.0;\n"
+    "      host->ctx->virt_scale_y = 1.0;\n"
+    "      host->ctx->xdg_scale_x = 1.0;\n"
+    "      host->ctx->xdg_scale_y = 1.0;\n"
+    "    }\n"
+    "  }\n",
+)
+
+patch_once(
+    "sommelier-output.cc",
+    "  // Early out if scale is expected but not yet know.\n"
+    "  if (host->expecting_scale) {\n"
+    "    return;\n"
+    "  }\n\n"
+    "  // Recalculate according to any information that's been modified.\n"
+    "  sl_output_calculate_virtual_dimensions(host);\n"
+    "  // Shift all outputs that are to the right of host to the right if needed.\n"
+    "  sl_output_update_output_x(host->ctx);\n"
+    "  sl_output_send_host_output_state(host);\n",
+    "  // Early out if scale or xdg_output logical size is expected but not yet known.\n"
+    "  if (host->expecting_scale || host->expecting_logical_size) {\n"
+    "    return;\n"
+    "  }\n\n"
+    "  // Recalculate according to any information that's been modified.\n"
+    "  sl_output_calculate_virtual_dimensions(host);\n"
+    "  // Shift all outputs that are to the right of host to the right if needed.\n"
+    "  sl_output_update_output_x(host->ctx);\n"
+    "  for (auto o : host->ctx->host_outputs) {\n"
+    "    if (!o->expecting_scale && !o->expecting_logical_size &&\n"
+    "        o->virt_rotated_width > 0 && o->virt_rotated_height > 0) {\n"
+    "      sl_output_send_host_output_state(o);\n"
+    "    }\n"
+    "  }\n",
+)
+
+patch_once(
+    "sommelier-output.cc",
+    "  if (host->aura_output) {\n"
+    "    zaura_output_destroy(host->aura_output);\n"
+    "  }\n",
+    "  if (host->zxdg_output) {\n"
+    "    zxdg_output_v1_destroy(host->zxdg_output);\n"
+    "  }\n"
+    "  if (host->aura_output) {\n"
+    "    zaura_output_destroy(host->aura_output);\n"
+    "  }\n",
+)
+
+patch_once(
+    "sommelier-output.cc",
+    "static const struct zxdg_output_v1_listener sl_xdg_output_listener = {\n"
+    "    sl_xdg_output_logical_position, sl_xdg_output_logical_size,\n"
+    "    /*done=*/DoNothing,\n"
+    "    /*name=*/DoNothing, /*desc=*/DoNothing};\n",
+    "static void sl_xdg_output_done(void* data,\n"
+    "                               struct zxdg_output_v1* zxdg_output_v1) {\n"
+    "  struct sl_host_output* host = static_cast<sl_host_output*>(\n"
+    "      zxdg_output_v1_get_user_data(zxdg_output_v1));\n"
+    "  if (!host->expecting_scale && !host->expecting_logical_size) {\n"
+    "    sl_output_calculate_virtual_dimensions(host);\n"
+    "    sl_output_update_output_x(host->ctx);\n"
+    "    for (auto o : host->ctx->host_outputs) {\n"
+    "      if (!o->expecting_scale && !o->expecting_logical_size &&\n"
+    "          o->virt_rotated_width > 0 && o->virt_rotated_height > 0) {\n"
+    "        sl_output_send_host_output_state(o);\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "}\n\n"
+    "static const struct zxdg_output_v1_listener sl_xdg_output_listener = {\n"
+    "    sl_xdg_output_logical_position, sl_xdg_output_logical_size,\n"
+    "    sl_xdg_output_done,\n"
+    "    /*name=*/DoNothing, /*desc=*/DoNothing};\n\n"
+    "void sl_output_bind_xdg_output(struct sl_host_output* host) {\n"
+    "  if (!host->ctx->xdg_output_manager || host->zxdg_output) {\n"
+    "    return;\n"
+    "  }\n"
+    "  host->expecting_logical_size = true;\n"
+    "  host->zxdg_output = zxdg_output_manager_v1_get_xdg_output(\n"
+    "      host->ctx->xdg_output_manager->internal, host->proxy);\n"
+    "  zxdg_output_v1_add_listener(host->zxdg_output, &sl_xdg_output_listener,\n"
+    "                              host);\n"
+    "}\n",
+)
+
+patch_once(
+    "sommelier-output.cc",
+    "  host->expecting_scale = 0;\n"
+    "  host->expecting_logical_size = false;\n"
+    "  ctx->host_outputs.push_back(host);\n",
+    "  host->zxdg_output = nullptr;\n"
+    "  host->virt_scale_x = 1.0;\n"
+    "  host->virt_scale_y = 1.0;\n"
+    "  host->xdg_scale_x = 1.0;\n"
+    "  host->xdg_scale_y = 1.0;\n"
+    "  host->expecting_scale = 0;\n"
+    "  host->expecting_logical_size = false;\n"
+    "  ctx->host_outputs.push_back(host);\n",
+)
+
+patch_once(
+    "sommelier-output.cc",
+    "  if (ctx->xdg_output_manager) {\n"
+    "    host->expecting_logical_size = true;\n"
+    "    host->zxdg_output = zxdg_output_manager_v1_get_xdg_output(\n"
+    "        ctx->xdg_output_manager->internal, host->proxy);\n"
+    "    zxdg_output_v1_add_listener(host->zxdg_output, &sl_xdg_output_listener,\n"
+    "                                host);\n"
+    "  }\n",
+    "  sl_output_bind_xdg_output(host);\n",
+)
+
+patch_once(
+    "sommelier-transform.cc",
+    "    double x_whole = (surface && surface->scale_round_on_x) ? lround(input_x)\n"
+    "                                                            : trunc(input_x);\n\n"
+    "    double y_whole = (surface && surface->scale_round_on_y) ? lround(input_y)\n"
+    "                                                            : trunc(input_y);\n",
+    "    double x_whole = (surface && surface->scale_round_on_x) ||\n"
+    "                             fabs(input_x - round(input_x)) < 1e-6\n"
+    "                         ? lround(input_x)\n"
+    "                         : trunc(input_x);\n\n"
+    "    double y_whole = (surface && surface->scale_round_on_y) ||\n"
+    "                             fabs(input_y - round(input_y)) < 1e-6\n"
+    "                         ? lround(input_y)\n"
+    "                         : trunc(input_y);\n",
+)
+
+patch_once(
+    "sommelier-transform.cc",
+    "    double x_whole = trunc(static_cast<double>(*x) / scale_x);\n"
+    "    double y_whole = trunc(static_cast<double>(*y) / scale_y);\n\n"
+    "    *x = static_cast<int32_t>(x_whole);\n"
+    "    *y = static_cast<int32_t>(y_whole);\n",
+    "    double raw_x = static_cast<double>(*x) / scale_x;\n"
+    "    double raw_y = static_cast<double>(*y) / scale_y;\n"
+    "    double x_whole =\n"
+    "        fabs(raw_x - round(raw_x)) < 1e-6 ? lround(raw_x) : trunc(raw_x);\n"
+    "    double y_whole =\n"
+    "        fabs(raw_y - round(raw_y)) < 1e-6 ? lround(raw_y) : trunc(raw_y);\n\n"
+    "    *x = static_cast<int32_t>(x_whole);\n"
+    "    *y = static_cast<int32_t>(y_whole);\n",
+)
+
+patch_once(
+    "sommelier-window.cc",
+    "    if (paired_surface && paired_surface->has_own_scale) {\n"
+    "      if (width != paired_surface->cached_logical_width ||\n"
+    "          height != paired_surface->cached_logical_height) {\n"
+    "        sl_transform_try_window_scale(window->ctx, paired_surface,\n"
+    "                                      window->width, window->height);\n"
+    "      }\n"
+    "    }\n"
+    "    sl_transform_host_to_guest(window->ctx, window->paired_surface,\n"
+    "                               &width_in_pixels, &height_in_pixels);\n",
+    "    if (paired_surface && paired_surface->has_own_scale) {\n"
+    "      if (width != paired_surface->cached_logical_width ||\n"
+    "          height != paired_surface->cached_logical_height) {\n"
+    "        sl_transform_reset_surface_scale(window->ctx, paired_surface);\n"
+    "      }\n"
+    "    }\n"
+    "    sl_transform_host_to_guest(window->ctx, window->paired_surface,\n"
+    "                               &width_in_pixels, &height_in_pixels);\n"
+    "    const sl_host_output* cfg_output =\n"
+    "        paired_surface && paired_surface->output\n"
+    "            ? paired_surface->output.get()\n"
+    "            : (!window->ctx->host_outputs.empty() ? window->ctx->host_outputs[0]\n"
+    "                                                  : nullptr);\n"
+    "    if (window->ctx->use_direct_scale && cfg_output &&\n"
+    "        cfg_output->logical_width > 0 && cfg_output->logical_height > 0 &&\n"
+    "        width == cfg_output->logical_width &&\n"
+    "        height == cfg_output->logical_height) {\n"
+    "      width_in_pixels = cfg_output->virt_rotated_width;\n"
+    "      height_in_pixels = cfg_output->virt_rotated_height;\n"
+    "    }\n",
+)
+
+patch_once(
+    "sommelier-window.cc",
+    "  } else if (!(window->size_flags & (US_POSITION | P_POSITION))) {\n"
+    "    uint32_t new_x = 0;\n"
+    "    uint32_t new_y = 0;\n\n"
+    "    const sl_host_output* output =\n"
+    "        window->paired_surface ? window->paired_surface->output.get() : nullptr;\n",
+    "  } else if (!window->ctx->aura_shell && window->fullscreen) {\n"
+    "    const sl_host_output* output =\n"
+    "        window->paired_surface ? window->paired_surface->output.get() : nullptr;\n"
+    "    if (!output && !window->ctx->host_outputs.empty()) {\n"
+    "      output = window->ctx->host_outputs[0];\n"
+    "    }\n"
+    "    uint32_t new_x = output ? output->virt_x : 0;\n"
+    "    uint32_t new_y = output ? output->virt_y : 0;\n"
+    "    window->next_config.mask |= XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y;\n"
+    "    window->next_config.values[mut_config_idx++] = new_x;\n"
+    "    window->next_config.values[mut_config_idx++] = new_y;\n"
+    "  } else if (!(window->size_flags & (US_POSITION | P_POSITION))) {\n"
+    "    uint32_t new_x = 0;\n"
+    "    uint32_t new_y = 0;\n\n"
+    "    const sl_host_output* output =\n"
+    "        window->paired_surface ? window->paired_surface->output.get() : nullptr;\n",
+)
+
+patch_once(
+    "sommelier.cc",
+    "    ctx->xdg_output_manager = output_manager;\n",
+    "    ctx->xdg_output_manager = output_manager;\n"
+    "    for (auto o : ctx->host_outputs) {\n"
+    "      sl_output_bind_xdg_output(o);\n"
+    "    }\n",
+)
+
+patch_once(
+    "sommelier.cc",
+    "  // Scale affects output state. Send updated output state to xwayland.\n"
+    "  for (auto output : ctx->host_outputs) {\n"
+    "    sl_output_calculate_virtual_dimensions(output);\n"
+    "  }\n"
+    "  sl_output_update_output_x(ctx);\n"
+    "  for (auto output : ctx->host_outputs) {\n"
+    "    sl_output_send_host_output_state(output);\n"
+    "  }\n",
+    "  // Scale affects output state. Send updated output state to xwayland.\n"
+    "  for (auto output : ctx->host_outputs) {\n"
+    "    if (!output->expecting_scale && !output->expecting_logical_size) {\n"
+    "      sl_output_calculate_virtual_dimensions(output);\n"
+    "    }\n"
+    "  }\n"
+    "  sl_output_update_output_x(ctx);\n"
+    "  for (auto output : ctx->host_outputs) {\n"
+    "    if (!output->expecting_scale && !output->expecting_logical_size &&\n"
+    "        output->virt_rotated_width > 0 && output->virt_rotated_height > 0) {\n"
+    "      sl_output_send_host_output_state(output);\n"
+    "    }\n"
+    "  }\n",
 )
 
 patch_once(
