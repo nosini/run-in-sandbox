@@ -299,7 +299,7 @@ def run_attached(argv, env, stdio, terminal):
         finally:
             for fd in temporary:
                 os.close(fd)
-        os.closerange(3, 1 << 20)
+        os.closerange(3, 0x7fffffff)
         os.chdir("/")
         reset_signals()
         os.execvpe(argv[0], argv, env)
@@ -1042,6 +1042,7 @@ def main():
     if args == ["--has-unix-connect"]:  # for sandbox-game --check
         sys.exit(0 if has_unix else 1)
     rules, unix, abstract, attach_dir, on_demand, x11_server = [], False, True, None, False, None
+    close_fds = False
     required = set()
     while args and args[0] != "--":
         if args[0] == "--require" and len(args) > 1:
@@ -1049,6 +1050,10 @@ def main():
             if not required <= {"fs", "scope", "unix"}:
                 sys.exit(__doc__.split("\n\n")[0])
             args = args[2:]
+            continue
+        if args[0] == "--close-fds":
+            close_fds = True
+            args = args[1:]
             continue
         if args[0] == "--x11-server" or args[0].startswith("--x11-server="):
             seconds = args[0].partition("=")[2] or str(X11_START_TIMEOUT)
@@ -1077,6 +1082,12 @@ def main():
     cmd = args[1:]
     if not cmd or sum((on_demand, x11_server is not None, attach_dir is not None)) > 1:
         sys.exit(__doc__.split("\n\n")[0])
+    if attach_dir is not None or close_fds:
+        # Close any descriptors inherited from an outer display domain (e.g.
+        # gamescope or GPU driver libraries omitting O_CLOEXEC) before opening
+        # attach sockets or starting the game: Landlock cannot restrict ioctls
+        # on already-open file descriptors.
+        os.closerange(3, 0x7fffffff)
     if attach_dir is not None:
         # Until each starter's serve() passes them on: a Ctrl-C or a SIGTERM
         # before that would otherwise end a starter -- as a KeyboardInterrupt,

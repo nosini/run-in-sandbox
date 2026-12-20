@@ -1038,6 +1038,40 @@ class EarlySignalTests(unittest.TestCase):
             self.assertEqual(starter.returncode, -signal.SIGINT, err)
             self.assertNotIn(b"starter for Windows programs", err)
 
+    def test_attach_closes_inherited_fds_from_outer_domain(self):
+        # Inheritable fds >= 3 from an outer display server (such as a DRM or
+        # Wayland fd left without O_CLOEXEC) must be closed by sandbox-landlock
+        # --attach before starting the game or attach starters.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            leaked_file = base / "secret-node"
+            leaked_file.write_text("render-node")
+            raw = os.open(leaked_file, os.O_RDONLY)
+            fd = 42
+            os.dup2(raw, fd, inheritable=True)
+            os.close(raw)
+            try:
+                probe = (
+                    "import json, os, sys\n"
+                    "fds = {}\n"
+                    "for f in os.listdir('/proc/self/fd'):\n"
+                    "    try: fds[int(f)] = os.readlink(f'/proc/self/fd/{f}')\n"
+                    "    except OSError: pass\n"
+                    "open(sys.argv[1], 'w').write(json.dumps(fds))\n"
+                )
+                out = base / "fds.json"
+                res = subprocess.run(
+                    [str(ROOT / "sandbox-landlock"), "--rw", "/", "--attach", str(base), "--",
+                     sys.executable, "-I", "-c", probe, str(out)],
+                    pass_fds=(fd,), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr.decode())
+                seen = json.loads(out.read_text())
+                self.assertNotIn(str(fd), seen, f"inherited fd {fd} leaked into game: {seen}")
+                self.assertNotIn(str(leaked_file), seen.values())
+            finally:
+                os.close(fd)
+
 
 if __name__ == "__main__":
     unittest.main()
