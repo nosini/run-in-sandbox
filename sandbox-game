@@ -2462,7 +2462,7 @@ CHDIR=/game
 # that can create it: the EXIT trap is already active when the runtime sockets,
 # the security context and the fuse overlays are made.
 OVERLAY_ARGS=(); CLEANUP=(); PROTON_LAYER=""; PASTA_PID=""; PASTA_BIN=""; DISCORD_PID=""
-VENUS_DIR=""; VENUS_HOST_SOCK=""
+VENUS_BASE=""; VENUS_DIR=""; VENUS_SOCK_DIR=""; VENUS_HOST_SOCK=""
 PLAY_START=""; FIFOS=""; BW=""; CHILD=""; NET_FAILED=""
 WL_CONTEXT_HELPER=""; WL_CONTEXT_FD=""
 HOSTS_TMP=""; CLEANED=0
@@ -2587,7 +2587,8 @@ cleanup() {
     # keep the next server from binding its place.
     if [ -n "$VENUS_DIR" ]; then
         rm -rf -- "$VENUS_DIR"
-        VENUS_DIR=""; VENUS_HOST_SOCK=""
+        rmdir -- "${VENUS_DIR%/*}" 2>/dev/null || true
+        VENUS_DIR=""; VENUS_SOCK_DIR=""; VENUS_HOST_SOCK=""
     fi
     # Under a uid of its own, what the game changed in its own folder, copied
     # up with that folder's permissions, is opened to you again: see share in
@@ -4206,8 +4207,7 @@ fi
 # virtual-gpu/xwayland-no-glamor: without glamor it offers no DRI3, whose Open
 # answer would hand X11 clients a render node descriptor opened outside the
 # game's domain, past Landlock's path rules (virtual-gpu/dri3_open_probe.py).
-VENUS_BWRAP=(); VENUS_ENV=(); VENUS_RULES=(); VENUS_LAUNCH=(); VENUS_DIR=""
-VENUS_HOST_SOCK=""
+VENUS_BWRAP=(); VENUS_ENV=(); VENUS_LAUNCH=()
 if [ "$VENUS" = 1 ]; then
     [ -e "$VIRTIO_ICD" ] || {
         echo "--virtual-gpu needs Mesa's Venus driver (openSUSE: zypper in libvulkan_virtio)" >&2
@@ -4217,48 +4217,30 @@ if [ "$VENUS" = 1 ]; then
         echo "(openSUSE: zypper in virglrenderer-test-server)" >&2; exit 1; }
     VENUS_ENV=( VK_DRIVER_FILES="$VIRTIO_ICD"
                 VN_DEBUG=vtest VTEST_SOCKET_NAME=/run/sandbox-venus/venus.sock )
-    [ -d "$RT/sandbox-game" ] || mkdir -m 0700 "$RT/sandbox-game"
-    # A folder of this launch's own, so the server's Landlock rules can end at
-    # it: nothing else in the runtime dir is its to write. The socket path
-    # must fit in sun_path, 108 bytes with the terminating NUL. Made once
-    # cleanup is in place (see "overlay"), so a refusal before then leaves
-    # nothing behind.
-    VENUS_DIR="$RT/sandbox-game/venus-$NAME"
-    if [ "$(printf '%s' "$VENUS_DIR/venus.sock" | wc -c)" -gt 107 ]; then
-        VENUS_DIR="$RT/sandbox-game/venus-$(printf '%s' "$NAME" | sha256sum | cut -c1-16)"
+    # A folder of this launch's own, apart from sandbox-game/ (which --net
+    # delegates whole under the systemd backend). The socket lives in a
+    # subfolder so the render server can bind it without ever seeing server.py
+    # or server.json. The socket path must fit in sun_path (108 bytes with the
+    # terminating NUL); literal and hashed names use distinct prefixes so they
+    # cannot collide.
+    VENUS_BASE="$RT/sandbox-venus"
+    VENUS_DIR="$VENUS_BASE/n-$NAME"
+    if [ "$(printf '%s' "$VENUS_DIR/sock/venus.sock" | wc -c)" -gt 107 ]; then
+        VENUS_DIR="$VENUS_BASE/h-$(printf '%s' "$NAME" | sha256sum | cut -c1-16)"
     fi
-    [ "$(printf '%s' "$VENUS_DIR/venus.sock" | wc -c)" -le 107 ] || {
+    [ "$(printf '%s' "$VENUS_DIR/sock/venus.sock" | wc -c)" -le 107 ] || {
         echo "--virtual-gpu: this runtime directory's path is too long for a Unix socket" >&2
         exit 1; }
-    VENUS_HOST_SOCK="$VENUS_DIR/venus.sock"
+    VENUS_SOCK_DIR="$VENUS_DIR/sock"
+    VENUS_HOST_SOCK="$VENUS_SOCK_DIR/venus.sock"
     VENUS_BWRAP+=( --perms 0700 --dir /run/sandbox-venus
-                   --bind "$VENUS_HOST_SOCK" /run/sandbox-venus/venus.sock )
+                   --ro-bind "$VENUS_HOST_SOCK" /run/sandbox-venus/venus.sock )
     # The host driver compiles every pipeline the game asks for; its cache
     # keeps that from being redone each launch. One per game, in the
     # sandbox's folder but not in anything bound into it, so a game cannot
     # plant entries for the server to load.
     VENUS_CACHE="$CAP/venus-cache"
     mkdir -p -m 0700 -- "$VENUS_CACHE"
-    # What the server itself may reach: its libraries and Vulkan driver, the
-    # devices and kernel files that name the GPU, the nodes it draws through,
-    # its own folder for the socket and its shader cache. Deliberately no
-    # $HOME, no /tmp, no display or sound socket, no /run: a compromised
-    # server then has what a render node gives it anyway, not the desktop
-    # too. /proc and /dev/shm are its own (see "the render server"): the
-    # driver runs in workers the server forks, whose /proc/self no rule made
-    # beforehand could name.
-    VENUS_RULES=( --ls / --ls /dev --ls /dev/dri
-                  --ro /usr --ro /etc
-                  --ro /sys/block --ro /sys/bus --ro /sys/class --ro /sys/dev \
-                  --ro /sys/devices
-                  --ro /proc
-                  --ro "$(realpath "$VENUS_SERVER")"
-                  --rw /dev/null --rw /dev/urandom --rw /dev/random --rw /dev/zero
-                  --rw /dev/shm --rw "$VENUS_DIR" --rw "$VENUS_CACHE" )
-    for _d in /dev/dri/renderD* /dev/nvidia[0-9]* /dev/nvidiactl \
-              /dev/nvidia-modeset /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
-        [ ! -c "$_d" ] || VENUS_RULES+=( --rw "$_d" )
-    done
     if [ "$OUTER_DISPLAY" = 1 ]; then
         # The variables must reach the game only: gamescope, which draws on
         # the GPU itself, would read them as its own -- so they are set for
@@ -4329,8 +4311,9 @@ fi
 # ---- overlay for the game's own install dir --------------------------------
 # The render server's folder; a killed earlier launch may have left one.
 if [ -n "$VENUS_DIR" ]; then
+    [ -d "$VENUS_BASE" ] || mkdir -m 0700 -- "$VENUS_BASE"
     rm -rf -- "$VENUS_DIR"
-    mkdir -m 0700 -- "$VENUS_DIR"
+    mkdir -m 0700 -- "$VENUS_DIR" "$VENUS_SOCK_DIR"
 fi
 # Prefer bwrap's built-in --overlay; many distro builds compile it out, so fall
 # back to a pre-mounted fuse-overlayfs that we bind into the sandbox.
@@ -4888,6 +4871,7 @@ if [ "$SEPARATE_UID" = 1 ]; then
     [ -n "$UIDHELPER" ] || { echo "sandbox-uid not found; run install.sh" >&2; exit 1; }
     command -v setfacl >/dev/null || { echo "SANDBOX_SEPARATE_UID needs setfacl (the acl package)" >&2; exit 1; }
     IDS="$("$UIDHELPER" ids "$CAP")" || exit 1
+    SB_UID="${IDS%% *}"
     SB_CLIENTS="${IDS#* }"
     for s in "${WL_HOST:-}" "$SANDBOX_PULSE" "${DISCORD_LISTEN:-}"; do
         [ -S "$s" ] || continue
@@ -4995,16 +4979,81 @@ fi
 # pid namespace takes every worker with it.
 if [ "$VENUS" = 1 ]; then
     VENUS_ACL=""
-    [ "$SEPARATE_UID" != 1 ] || VENUS_ACL="$SB_CLIENTS"
-    python3 -I - "$VENUS_DIR/server.json" "$VENUS_HOST_SOCK" "$CAP/venus-server.log" \
-        "$(command -v bwrap)" "$LANDLOCK" "$SECCOMP" "$VENUS_SERVER" "$VENUS_CACHE" \
-        "$VENUS_ACL" "${SANDBOX_SECCOMP_POLICY:-}" "${VENUS_RULES[@]}" 18>&- <<'PY'
-import json, sys
-path, sock, log, bwrap, landlock, seccomp, server, cache, acl, policy = sys.argv[1:11]
-with open(path, "w") as stream:
-    json.dump({"socket": sock, "log": log, "bwrap": bwrap, "landlock": landlock,
-               "seccomp": seccomp, "server": server, "cache": cache, "acl": acl,
-               "policy": policy, "rules": sys.argv[11:]}, stream)
+    [ "$SEPARATE_UID" != 1 ] || VENUS_ACL="$SB_UID"
+    VENUS_ETC_KEEP=(
+        ld.so.cache ld.so.conf ld.so.conf.d
+        alternatives
+        os-release localtime
+        vulkan glvnd egl drirc nvidia
+    )
+    VENUS_ETC_LIST="$(python3 -I -c "$ETC_HELPER" "${VENUS_ETC_KEEP[@]}" -- 18>&-)" || {
+        echo "could not work out the render server's /etc; not starting the game" >&2; exit 1; }
+    VENUS_ETC_ARGS=()
+    [ -z "$VENUS_ETC_LIST" ] || mapfile -t VENUS_ETC_ARGS <<<"$VENUS_ETC_LIST"
+    VENUS_ETC_ARGS=( --perms 0755 --tmpfs /etc "${VENUS_ETC_ARGS[@]}" --remount-ro /etc )
+    # A minimal rootfs for the render server: only its libraries, driver
+    # configs, GPU sysfs/device nodes, socket subfolder and shader cache. No
+    # host /home, /tmp, /run, desktop sockets, or server.py/server.json exist
+    # in its mount namespace; Landlock enforces the same paths plus Unix
+    # connect restriction and signal/abstract-socket scoping from inside.
+    VENUS_SERVER_REAL="$(realpath -- "$VENUS_SERVER")"
+    VENUS_SERVER_BWRAP=(
+        --unshare-all --unshare-user --disable-userns
+        --die-with-parent --new-session
+        --ro-bind /usr /usr
+        --symlink usr/lib   /lib
+        --symlink usr/lib64 /lib64
+        --symlink usr/bin   /bin
+        --symlink usr/sbin  /sbin
+        "${VENUS_ETC_ARGS[@]}"
+        --ro-bind-try /sys/bus /sys/bus
+        --ro-bind-try /sys/class/drm /sys/class/drm
+        --ro-bind-try /sys/dev/char /sys/dev/char
+        --ro-bind-try /sys/devices /sys/devices
+        --proc /proc
+        --dev /dev
+        --tmpfs /dev/shm
+        --ro-bind "$SECCOMP" /run/sandbox-seccomp
+        --ro-bind "$LANDLOCK" /run/sandbox-landlock
+        --bind "$VENUS_SOCK_DIR" /run/venus-sock
+        --bind "$VENUS_CACHE" /run/venus-cache
+    )
+    case "$VENUS_SERVER_REAL" in
+        /usr/*) VENUS_SERVER_EXEC="$VENUS_SERVER_REAL" ;;
+        *)
+            VENUS_SERVER_BWRAP+=( --ro-bind "$VENUS_SERVER_REAL" /run/virgl_test_server )
+            VENUS_SERVER_EXEC="/run/virgl_test_server" ;;
+    esac
+    VENUS_RULES=( --ls / --ls /dev --ls /dev/dri
+                  --ro /usr --ro /etc --ro /proc
+                  --ro /sys/bus --ro /sys/class/drm --ro /sys/dev/char --ro /sys/devices
+                  --ro /run/sandbox-landlock
+                  --rw /dev/null --rw /dev/urandom --rw /dev/random --rw /dev/zero
+                  --rw /dev/shm --rw /run/venus-sock --rw /run/venus-cache )
+    [ "$VENUS_SERVER_EXEC" != /run/virgl_test_server ] || VENUS_RULES+=( --ro /run/virgl_test_server )
+    for _d in /dev/dri/renderD* /dev/nvidia[0-9]* /dev/nvidiactl \
+              /dev/nvidia-modeset /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+        [ ! -c "$_d" ] || {
+            VENUS_SERVER_BWRAP+=( --dev-bind "$_d" "$_d" )
+            VENUS_RULES+=( --rw "$_d" )
+        }
+    done
+    VENUS_SERVER_BWRAP+=( --chdir / )
+    python3 -I - "$VENUS_DIR/server.json" "$VENUS_HOST_SOCK" /run/venus-sock/venus.sock \
+        /run/venus-cache "$CAP/venus-server.log" "$(command -v bwrap)" "$VENUS_SERVER_EXEC" \
+        "$VENUS_ACL" "${SANDBOX_SECCOMP_POLICY:-}" "${#VENUS_SERVER_BWRAP[@]}" \
+        "${VENUS_SERVER_BWRAP[@]}" "${VENUS_RULES[@]}" 18>&- <<'PY'
+import json, os, sys
+path, sock, server_sock, server_cache, log, bwrap, server_exec, acl, policy, n = sys.argv[1:11]
+n = int(n)
+bwrap_args = sys.argv[11:11 + n]
+rules = sys.argv[11 + n:]
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as stream:
+    json.dump({"socket": sock, "server_socket": server_sock,
+               "server_cache": server_cache, "log": log, "bwrap": bwrap,
+               "bwrap_args": bwrap_args, "server_exec": server_exec,
+               "acl": acl, "policy": policy, "rules": rules}, stream)
 PY
     cat > "$VENUS_DIR/server.py" 18>&- <<'PY'
 #!/usr/bin/python3
@@ -5016,6 +5065,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -5055,6 +5105,7 @@ def die_with(parent):
 
 def start(config):
     die_with(os.getppid())          # the wrapper, which stays above bwrap
+    os.umask(0o077)
     os.chdir("/")
     log = os.open(config["log"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.dup2(log, 1)
@@ -5072,20 +5123,16 @@ def start(config):
     os.closerange(3, 65536)         # bwrap's seccomp fd, the X authority, pipes
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TMPDIR": "/dev/shm",
            "VK_LOADER_DRIVERS_DISABLE": "*lvp*",
-           "MESA_SHADER_CACHE_DIR": config["cache"],
-           "__GL_SHADER_DISK_CACHE_PATH": config["cache"]}
+           "MESA_SHADER_CACHE_DIR": config["server_cache"],
+           "__GL_SHADER_DISK_CACHE_PATH": config["server_cache"]}
     if config["policy"]:
         env["SANDBOX_SECCOMP_POLICY"] = config["policy"]
-    # bwrap first: the seccomp filter would refuse it the namespaces. Every
-    # path stays where it is -- Landlock decides what the server may open --
-    # except /proc and /dev/shm, which become its own.
-    argv = [config["bwrap"], "--unshare-all", "--unshare-user", "--disable-userns",
-            "--die-with-parent", "--new-session",
-            "--dev-bind", "/", "/", "--proc", "/proc", "--tmpfs", "/dev/shm",
-            "--chdir", "/", "--",
-            config["seccomp"], config["landlock"], "--require", "fs",
-            *config["rules"], "--", config["server"],
-            "--venus", "--no-virgl", "--socket-path", config["socket"]]
+    # bwrap first: the seccomp filter would refuse it the namespaces.
+    argv = [config["bwrap"], *config["bwrap_args"], "--",
+            "/run/sandbox-seccomp", "/run/sandbox-landlock",
+            "--require", "fs,scope", "--unix-connect-where-writable",
+            *config["rules"], "--", config["server_exec"],
+            "--venus", "--no-virgl", "--socket-path", config["server_socket"]]
     os.execve(config["bwrap"], argv, env)
 
 
@@ -5177,15 +5224,19 @@ def main():
         ended(pid)
         return 1
     try:
+        if not stat.S_ISSOCK(os.lstat(config["socket"]).st_mode):
+            raise OSError("not a socket")
         os.chmod(config["socket"], 0o600)   # the ACL, if any, is all that opens it
     except OSError:
-        pass
+        sys.stderr.write("could not secure the render server's socket\n")
+        ended(pid)
+        return 1
     if config["acl"]:
-        # Connecting takes write permission on the socket, which is yours; the
-        # sandbox's uid gets it like the display's (see "a uid of its own").
+        # Connecting takes write permission on the socket, which is yours; this
+        # sandbox's own subordinate uid gets it alone.
         setfacl = shutil.which("setfacl")
         if not setfacl or subprocess.run(
-                [setfacl, "-m", f"g:{config['acl']}:rw", config["socket"]],
+                [setfacl, "-P", "-m", f"u:{config['acl']}:rw", "--", config["socket"]],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
             sys.stderr.write("could not let the sandbox's uid connect to the"
                              " render server's socket\n")
