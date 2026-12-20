@@ -3851,8 +3851,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         mods = "winhttp,version,winmm,dinput8,dsound,dwmapi=n,b"
         def overrides(*options):
             args = self.recorded_args("--proton=" + str(proton), *options)
-            return [args[i + 2] for i, a in enumerate(args)
-                    if a == "--setenv" and args[i + 1] == "WINEDLLOVERRIDES"]
+            return self.env_values(args, "WINEDLLOVERRIDES")
         self.assertEqual(overrides(), [])
         self.assertEqual(overrides("--mod-loaders"), [mods])
         self.assertEqual(overrides("--mod-loaders", "--env", "WINEDLLOVERRIDES=winhttp=b"),
@@ -3872,8 +3871,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         (proton / "proton").chmod(0o755)
         def umu_ids(*options):
             args = self.recorded_args("--proton=" + str(proton), *options)
-            return [args[i + 2] for i, a in enumerate(args)
-                    if a == "--setenv" and args[i + 1] == "UMU_ID"]
+            return self.env_values(args, "UMU_ID")
         self.assertEqual(umu_ids(), ["umu-default"])
         self.assertEqual(umu_ids("--steam"), [])
         self.assertEqual(umu_ids("--env", "UMU_ID=umu-123"), ["umu-default", "umu-123"])
@@ -3888,8 +3886,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         (proton / "proton").chmod(0o755)
         def classes(*options):
             args = self.recorded_args("--proton=" + str(proton), "--name", "named", *options)
-            return [args[i + 2] for i, a in enumerate(args)
-                    if a == "--setenv" and args[i + 1] == "WINE_WMCLASS"]
+            return self.env_values(args, "WINE_WMCLASS")
         self.assertEqual(classes(), ["named"])
         self.assertEqual(classes("--env", "WINE_WMCLASS=mine"), ["named", "mine"])
         self.assertNotIn("WINE_WMCLASS", self.recorded_args())
@@ -3987,8 +3984,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
                           if a == "--setenv" and args[i + 1] == "GST_PLUGIN_PATH_1_0"]
                 self.assertEqual(values, [":".join(found)] if found else [])
                 args = self.recorded_args(mode + str(proton), "--env", "GST_PLUGIN_PATH_1_0=/game/plugins")
-                values = [args[i + 2] for i, a in enumerate(args)
-                          if a == "--setenv" and args[i + 1] == "GST_PLUGIN_PATH_1_0"]
+                values = self.env_values(args, "GST_PLUGIN_PATH_1_0")
                 self.assertEqual(values[-1], "/game/plugins")
         self.assertNotIn("GST_PLUGIN_PATH_1_0", self.recorded_args())
         result = self.cli("--headless", "--steam", self.game, "/bin/true", check=False)
@@ -4390,15 +4386,12 @@ main().catch((error) => { console.error(error); process.exit(1); });
 
     def test_appimages_unpack_instead_of_mounting(self):
         # No FUSE in the sandbox: an AppImage's runtime is told to unpack itself.
-        def setenv(args, key):
-            return [args[i + 2] for i, a in enumerate(args) if a == "--setenv" and args[i + 1] == key]
-
         for display in ([], ["--headless"], ["--wayland"]):
             with self.subTest(display=display):
-                self.assertEqual(setenv(self.recorded_args(*display), "APPIMAGE_EXTRACT_AND_RUN"), ["1"])
+                self.assertEqual(self.env_values(self.recorded_args(*display), "APPIMAGE_EXTRACT_AND_RUN"), ["1"])
         # A game's own --env still wins.
         args = self.recorded_args("--env=APPIMAGE_EXTRACT_AND_RUN=0")
-        self.assertEqual(setenv(args, "APPIMAGE_EXTRACT_AND_RUN"), ["1", "0"])
+        self.assertEqual(self.env_values(args, "APPIMAGE_EXTRACT_AND_RUN"), ["1", "0"])
 
     def test_hdr_reaches_dxvk_and_gamescope(self):
         proton = self.base / "proton"
@@ -4406,8 +4399,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
         (proton / "proton").chmod(0o755)
 
-        def setenv(args, key):
-            return [args[i + 2] for i, a in enumerate(args) if a == "--setenv" and args[i + 1] == key]
+        setenv = self.env_values
 
         def gamescope(args):
             gs = args.index("gamescope")
@@ -4449,8 +4441,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
 
         def game_ids(*options):
             args = self.recorded_args(use, *options)
-            return [args[i + 2] for i, a in enumerate(args)
-                    if a == "--setenv" and args[i + 1] == "SteamGameId"]
+            return self.env_values(args, "SteamGameId")
 
         self.assertEqual(game_ids("--gamescope-frames"), ["613830"])
         self.assertEqual(game_ids("--gamescope-frames", "--gamescope=-f -W 1920 -H 1080"), ["613830"])
@@ -4861,11 +4852,11 @@ sys.exit(int(sys.argv[2]))
 
         def settings(*options):
             args = self.recorded_args("--proton=" + str(proton), *options)
-            values = {args[i + 1]: args[i + 2] for i, a in enumerate(args) if a == "--setenv"}
             if "--mangohud" in options:
                 self.assertIn("mangohud", args)
                 self.assertIn(str(config), args)
-            return values.get("MANGOHUD_CONFIG")
+            vals = self.env_values(args, "MANGOHUD_CONFIG")
+            return vals[-1] if vals else None
 
         bindings = {"toggle_hud", "toggle_hud_position", "toggle_preset", "reset_fps_metrics",
                     "toggle_fps_limit", "toggle_logging", "reload_cfg", "upload_log", "upload_logs"}
@@ -4929,9 +4920,8 @@ sys.exit(int(sys.argv[2]))
         args = self.recorded_args("--wayland-x11", "--x11-backend=satellite", "--mangohud", "--hdr",
                                   "--env=MANGOHUD_CONFIG=read_cfg,toggle_hud=F12",
                                   "--proton=" + str(proton))
-        values = {args[i + 1]: args[i + 2] for i, a in enumerate(args) if a == "--setenv"}
-        self.assertEqual(values["MANGOHUD_CONFIG"], "read_cfg,toggle_hud=F12")
-        self.assertEqual(values["DXVK_HDR"], "1")
+        self.assertEqual(self.env_values(args, "MANGOHUD_CONFIG")[-1], "read_cfg,toggle_hud=F12")
+        self.assertEqual(self.env_values(args, "DXVK_HDR")[-1], "1")
         self.assertNotIn("--hdr-enabled", args)
 
         # A locally built helper is mounted read-only, ahead of the system
@@ -7342,6 +7332,22 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
                          ("Match exactly", "Vulkan"))
         self.assertEqual((saved["casefold"], saved["webgl"]), ("0", "vulkan"))  # kept
 
+    def env_values(self, args, key):
+        """Values assigned to KEY for the game in order: bwrap --setenv first,
+        then any inner-domain env KEY=VALUE assignments right before the inner
+        sandbox-landlock."""
+        vals = [args[i + 2] for i, a in enumerate(args)
+                if a == "--setenv" and args[i + 1] == key]
+        layers = [i for i, a in enumerate(args)
+                  if a == "/run/sandbox-landlock" and args[i + 1:i + 2] == ["--ls"]]
+        if len(layers) == 2:
+            sep = max(i for i in range(layers[0], layers[1]) if args[i] == "--")
+            inner_env = args[sep + 1:layers[1]]
+            if inner_env[:1] == ["env"]:
+                prefix = key + "="
+                vals.extend(a[len(prefix):] for a in inner_env[1:] if a.startswith(prefix))
+        return vals
+
     def recorded_args(self, *options):
         """Record the final bwrap invocation; no display/audio service is used."""
         bindir = self.base / "bin"
@@ -8418,7 +8424,63 @@ time.sleep(600)
         self.assertFalse([a for a in args if "MESA_VK_WSI_DEBUG" in a],
                          "the sandbox chose a WSI for the whole game")
         over = self.recorded_args(*options, "--env=MESA_VK_WSI_DEBUG=sw")
-        self.assertIn(("--setenv", "MESA_VK_WSI_DEBUG", "sw"), list(zip(over, over[1:], over[2:])))
+        self.assertEqual(self.env_values(over, "MESA_VK_WSI_DEBUG"), ["sw"])
+        # User --env must not reach gamescope in the outer domain.
+        gs_end = over.index("--", over.index("gamescope"))
+        self.assertFalse([a for a in over[:gs_end] if "MESA_VK_WSI_DEBUG" in a],
+                         f"MESA_VK_WSI_DEBUG leaked to gamescope: {over[:gs_end]}")
+
+    def test_virtualized_gpu_user_env_stays_in_inner_domain_and_merges_vn_debug(self):
+        # In two-domain launches (default gamescope and --wayland-x11), user
+        # --env variables must never appear before gamescope/satellite (which
+        # hold direct GPU/Wayland access), and must appear after VENUS_ENV in
+        # the inner env with VN_DEBUG preserving vtest.
+        bindir = self.venus_stub()
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        for mode in (("--virtual-gpu",),
+                     ("--virtual-gpu", "--wayland-x11", "--proton=" + str(proton))):
+            with self.subTest(mode=mode):
+                args = self.recorded_args(
+                    *mode,
+                    "--env=LD_PRELOAD=/game/x.so",
+                    "--env=MESA_VK_WSI_DEBUG=sw",
+                    "--env=VN_DEBUG=mem_budget")
+                gs = args.index("gamescope")
+                game_at = args.index("--", gs) + 1
+                inner = args.index("/run/sandbox-landlock", gs)
+                outer, game = args[:game_at], args[game_at:inner]
+                for key in ("LD_PRELOAD", "MESA_VK_WSI_DEBUG", "VN_DEBUG",
+                            "VK_DRIVER_FILES", "VTEST_SOCKET_NAME"):
+                    self.assertFalse(
+                        [a for a in outer if a == key or a.startswith(key + "=")],
+                        f"{key} leaked into outer display domain: {outer}")
+                self.assertIn("LD_PRELOAD=/game/x.so", game)
+                self.assertIn("MESA_VK_WSI_DEBUG=sw", game)
+                self.assertEqual(self.env_values(args, "VN_DEBUG")[-1], "vtest,mem_budget")
+                self.assertGreater(game.index("VN_DEBUG=vtest,mem_budget"),
+                                   game.index("VN_DEBUG=vtest"))
+
+        # Single-domain --wayland mode also merges vtest into VN_DEBUG.
+        wl = self.recorded_args("--virtual-gpu", "--wayland", "--env=VN_DEBUG=mem_budget")
+        self.assertEqual(self.env_values(wl, "VN_DEBUG"), ["vtest", "vtest,mem_budget"])
+
+        # Under MHUD_VIA_APP=1, only MANGOHUD_CONFIG is forwarded to GS_CMD;
+        # loader variables stay strictly in the inner domain.
+        mangoapp = bindir / "mangoapp"
+        mangoapp.write_text("#!/bin/sh\nexit 0\n")
+        mangoapp.chmod(0o755)
+        mh = self.recorded_args("--virtual-gpu", "--mangohud",
+                                "--env=MANGOHUD_CONFIG=fps_limit=60",
+                                "--env=LD_PRELOAD=/game/evil.so")
+        gs = mh.index("gamescope")
+        game_at = mh.index("--", gs) + 1
+        outer_cmd = mh[mh.index("/run/sandbox-landlock"):game_at]
+        self.assertIn("MANGOHUD_CONFIG=fps_limit=60", outer_cmd)
+        self.assertFalse([a for a in mh[:game_at] if "LD_PRELOAD" in a])
+        self.assertEqual(self.env_values(mh, "LD_PRELOAD"), ["/game/evil.so"])
 
     def test_virtualized_gpu_single_domain_keeps_the_nodes_out(self):
         # Without a private display server there is no domain to keep the
