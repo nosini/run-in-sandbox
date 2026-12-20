@@ -2070,6 +2070,7 @@ done
             if not selection.exists():
                 raise ValueError("The game folder is missing. Use Locate game to reconnect it.")
             return [str(self.launcher)], {**os.environ,
+                **({"SANDBOX_DISPLAY_RELAY": "0"} if entry.get("window_class") else {}),
                 "NAUTILUS_SCRIPT_SELECTED_FILE_PATHS": str(selection),
                 "SANDBOX_BACKEND": str(self.backend),
                 "SANDBOX_GAME_NAME": entry["name"]}

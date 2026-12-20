@@ -2492,6 +2492,8 @@ has_windows_exe() {
             return path.read_text()
 
         self.assertIn("StartupWMClass=Example.Game\n", change("Example.Game"))
+        _, env = library.command(library.entry(name))
+        self.assertEqual(env["SANDBOX_DISPLAY_RELAY"], "0")
         self.assertTrue(library.hidden_entry(path))
         library.set_shortcut(name, "menu", True)
         self.assertIn("StartupWMClass=New Game\n", change("New Game"))

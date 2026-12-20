@@ -519,7 +519,10 @@ if [ -n "$APPDIR" ]; then
     if [ "$WL" = 1 ]; then CMD+=( wayland ); else CMD+=( x11 ); fi
     # Chromium's desktop identity is independent of the package name that
     # selects the game's profile and saves.
-    [ -z "$NW_CLASS" ] || CMD+=( "--class=$NW_CLASS" )
+    if [ -n "$NW_CLASS" ]; then
+        CMD+=( "--class=$NW_CLASS" )
+        export SANDBOX_DISPLAY_RELAY="${SANDBOX_DISPLAY_RELAY:-0}"
+    fi
     if [ "$(cfg_get webgl auto)" = vulkan ]; then
         CMD+=( --use-angle=vulkan
                "--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE" )

@@ -1,0 +1,442 @@
+"""Wayland and X11 taskbar matching against local sockets."""
+import os
+from pathlib import Path
+import runpy
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+HELPER = Path(__file__).resolve().parents[1] / "src/sandbox-display"
+relay = runpy.run_path(str(HELPER))
+APP_ID = "sandbox-game-Test"
+
+
+def words(*values):
+    return struct.pack(f"={len(values)}I", *values)
+
+
+def string(value):
+    raw = value.encode() + b"\0"
+    return words(len(raw)) + raw + b"\0" * (-len(raw) % 4)
+
+
+def message(obj, opcode, args=b""):
+    return words(obj, ((8 + len(args)) << 16) | opcode) + args
+
+
+REGISTRY = message(1, 1, words(2))
+BASE = message(2, 0, words(17) + string("xdg_wm_base") + words(6, 3))
+SURFACE = message(3, 2, words(4, 8))
+TOPLEVEL = message(4, 1, words(5))
+CREATE = REGISTRY + BASE + SURFACE + TOPLEVEL
+SET_ID = message(5, 3, string(APP_ID))
+
+
+def x11_pad(data):
+    return data + b"\0" * (-len(data) % 4)
+
+
+def x11_setup_req(order="<", auth_name=b"", auth_data=b""):
+    byte = ord("l") if order == "<" else ord("B")
+    return (struct.pack(order + "BxHHHHxx", byte, 11, 0, len(auth_name), len(auth_data))
+            + x11_pad(auth_name) + x11_pad(auth_data))
+
+
+def x11_setup_reply(order="<", base=0x00400000, mask=0x001fffff, roots=(0x00000100,)):
+    vendor = x11_pad(b"TestX")
+    screens = bytearray()
+    for root in roots:
+        # 40-byte SCREEN header (ndepths = 1 at offset 39) + 1 DEPTH (0 visuals)
+        screen = bytearray(40)
+        struct.pack_into(order + "I", screen, 0, root)
+        screen[39] = 1
+        screens.extend(screen)
+        screens.extend(struct.pack(order + "BxHxxxx", 24, 0))
+    body = (struct.pack(order + "IIIIHHBBBBBBBBxxxx",
+                        1, base, mask, 256, 5, 0xffff, len(roots), 0,
+                        0, 0, 32, 32, 8, 255)
+            + vendor + screens)
+    return struct.pack(order + "BxHHH", 1, 11, 0, len(body) // 4) + body
+
+
+def x11_create_window(wid, parent, order="<"):
+    return struct.pack(order + "BBHIIhhHHHHII",
+                       1, 24, 8, wid, parent, 0, 0, 100, 100, 0, 1, 0, 0)
+
+
+def x11_destroy_window(wid, order="<"):
+    return struct.pack(order + "BBHI", 4, 0, 2, wid)
+
+
+def x11_map_window(wid, order="<"):
+    return struct.pack(order + "BBHI", 8, 0, 2, wid)
+
+
+def x11_change_prop(wid, prop, kind, fmt, data, order="<", mode=0, big=False):
+    padded = x11_pad(data)
+    units = len(data) // (fmt // 8)
+    if big:
+        return (struct.pack(order + "BBHIIIIB3xI",
+                            18, mode, 0, 7 + len(padded) // 4,
+                            wid, prop, kind, fmt, units) + padded)
+    return (struct.pack(order + "BBHIIIB3xI",
+                        18, mode, 6 + len(padded) // 4,
+                        wid, prop, kind, fmt, units) + padded)
+
+
+def x11_delete_prop(wid, prop, order="<"):
+    return struct.pack(order + "BBHII", 19, 0, 3, wid, prop)
+
+
+def x11_get_input_focus(order="<"):
+    return struct.pack(order + "BBH", 43, 0, 1)
+
+
+def x11_reply(seq, extra=b"", order="<"):
+    padded = x11_pad(extra)
+    return struct.pack(order + "BBHI", 1, 0, seq & 0xffff, len(padded) // 4) + bytes(24) + padded
+
+
+def x11_error(seq, code=3, order="<"):
+    return struct.pack(order + "BBH", 0, code, seq & 0xffff) + bytes(28)
+
+
+def x11_event(code, seq, order="<"):
+    return struct.pack(order + "BBH", code, 0, seq & 0xffff) + bytes(28)
+
+
+def x11_xge(seq, extra=b"", order="<"):
+    padded = x11_pad(extra)
+    return struct.pack(order + "BBHI", 35, 131, seq & 0xffff, len(padded) // 4) + bytes(24) + padded
+
+
+class WaylandTests(unittest.TestCase):
+    def test_fragmented_and_combined_requests_and_late_changes(self):
+        title = message(5, 2, string("Example"))
+        commit = message(8, 6)
+        requests = CREATE + title + commit + message(5, 3, string("old")) + message(5, 3, string("new"))
+        expected = CREATE + SET_ID + title + commit + SET_ID + SET_ID
+        for split in range(len(requests) + 1):
+            stream = relay["WaylandRequests"](APP_ID)
+            self.assertEqual(stream.feed(requests[:split]) + stream.feed(requests[split:]), expected)
+
+    def test_unrelated_objects_and_reused_ids_pass_through(self):
+        stream = relay["WaylandRequests"](APP_ID)
+        self.assertEqual(stream.feed(CREATE), CREATE + SET_ID)
+        destroy = message(5, 0) + message(4, 0) + message(3, 0)
+        other = message(2, 0, words(18) + string("wl_shm") + words(1, 3))
+        data = destroy + other + SURFACE + TOPLEVEL + message(5, 3, words(7))
+        self.assertEqual(stream.feed(data), data)
+
+    def test_malformed_request_is_rejected(self):
+        for size in (0, 7, 9):
+            with self.assertRaises(ValueError):
+                relay["WaylandRequests"](APP_ID).feed(words(1, size << 16))
+
+    def test_descriptors_survive_both_directions_and_partial_headers(self):
+        for outbound in (True, False):
+            with self.subTest(outbound=outbound), tempfile.TemporaryFile() as file:
+                file.write(b"payload")
+                file.flush()
+                source, incoming = socket.socketpair()
+                outgoing, target = socket.socketpair()
+                with source, incoming, outgoing, target:
+                    target.settimeout(3)
+                    transform = relay["WaylandRequests"](APP_ID).feed if outbound else None
+                    worker = threading.Thread(target=relay["relay"], args=(incoming, outgoing, transform),
+                                              daemon=True)
+                    worker.start()
+                    socket.send_fds(source, [CREATE[:3]], [file.fileno()])
+                    source.sendall(CREATE[3:])
+                    data, fds, _, _ = socket.recv_fds(target, 4096, 4)
+                    try:
+                        self.assertEqual(len(fds), 1)
+                        self.assertEqual(os.pread(fds[0], 7, 0), b"payload")
+                    finally:
+                        for fd in fds:
+                            os.close(fd)
+                    source.shutdown(socket.SHUT_WR)
+                    worker.join(3)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(data + target.recv(4096), CREATE + SET_ID if outbound else CREATE)
+
+    def test_listener_handles_independent_clients_and_preserves_exit_status(self):
+        with tempfile.TemporaryDirectory() as runtime, socket.socket(socket.AF_UNIX) as server:
+            server.bind(runtime + "/wayland-0")
+            server.listen()
+            server.settimeout(5)
+            script = """
+import os, socket, sys
+clients = [socket.socket(socket.AF_UNIX) for _ in range(2)]
+for client in clients:
+    client.connect(os.path.join(os.environ['XDG_RUNTIME_DIR'], os.environ['WAYLAND_DISPLAY']))
+    client.sendall(bytes.fromhex(sys.argv[1]))
+for client in clients:
+    assert client.recv(1) == b'!'
+sys.exit(37)
+"""
+            with subprocess.Popen([sys.executable, "-I", HELPER, "wayland", APP_ID, sys.executable, "-c",
+                                   script, CREATE.hex()], env={**os.environ, "XDG_RUNTIME_DIR": runtime,
+                                                              "WAYLAND_DISPLAY": "wayland-0"}) as proc:
+                try:
+                    for _ in range(2):
+                        with server.accept()[0] as desktop:
+                            desktop.settimeout(3)
+                            expected = CREATE + SET_ID
+                            self.assertEqual(desktop.recv(len(expected), socket.MSG_WAITALL), expected)
+                            desktop.sendall(b"!")
+                    self.assertEqual(proc.wait(timeout=5), 37)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+
+    def test_child_signal_is_preserved(self):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with tempfile.TemporaryDirectory() as runtime:
+                result = subprocess.run([sys.executable, "-I", HELPER, "wayland", APP_ID, "/bin/sh", "-c",
+                                         f"kill -{int(sig)} $$"], timeout=5,
+                                        env={**os.environ, "XDG_RUNTIME_DIR": runtime,
+                                             "WAYLAND_DISPLAY": "wayland-0"})
+                self.assertEqual(result.returncode, -sig)
+
+
+class X11Tests(unittest.TestCase):
+    def _ready(self, order="<", base=0x00400000, mask=0x001fffff, roots=(0x100,), scope=None):
+        stream = relay["X11Requests"](APP_ID, scope)
+        req = x11_setup_req(order, b"MIT-MAGIC-COOKIE-1", b"1234567890abcdef")
+        self.assertEqual(stream.feed(req), req)
+        rep = x11_setup_reply(order, base=base, mask=mask, roots=roots)
+        self.assertEqual(stream.events(rep), rep)
+        return stream
+
+    def test_fragmented_and_combined_change_property_rewritten_both_endians(self):
+        wid = 0x00400001
+        root = 0x100
+        want_val = (APP_ID.encode() + b"\0") * 2
+        for order in ("<", ">"):
+            with self.subTest(order=order):
+                create = x11_create_window(wid, root, order)
+                title = x11_change_prop(wid, 39, 31, 8, b"Title", order)
+                old_cls = x11_change_prop(wid, 67, 31, 8, b"old\0Old\0", order)
+                new_cls = x11_change_prop(wid, 67, 31, 8, want_val, order)
+                late_cls = x11_change_prop(wid, 67, 31, 8, b"later\0Later\0", order)
+                mapped = x11_map_window(wid, order)
+                requests = create + title + old_cls + mapped + late_cls
+                expected = create + title + new_cls + mapped + new_cls
+                for split in range(len(requests) + 1):
+                    stream = self._ready(order=order, roots=(root,))
+                    out = stream.feed(requests[:split]) + stream.feed(requests[split:])
+                    self.assertEqual(out, expected)
+                    # Sequence numbers did not shift when WM_CLASS was already set.
+                    self.assertEqual(stream.inserted, [])
+                    self.assertEqual(stream.retired, 0)
+
+    def test_big_requests_foreign_windows_and_malformed_properties(self):
+        stream = self._ready()
+        wid = 0x00400002
+        foreign = 0x00800002
+        want_val = (APP_ID.encode() + b"\0") * 2
+        big_cls = x11_change_prop(wid, 67, 31, 8, b"a\0B\0", big=True)
+        expected_cls = x11_change_prop(wid, 67, 31, 8, want_val)
+        foreign_cls = x11_change_prop(foreign, 67, 31, 8, b"other\0Other\0")
+        wrong_type = x11_change_prop(wid, 67, 30, 8, b"a\0B\0")
+        wrong_mode = x11_change_prop(wid, 67, 31, 8, b"a\0B\0", mode=2)
+        # Malformed units field (claims 99 bytes in a 28-byte packet) passes unchanged.
+        malformed = struct.pack("<BBHIIIB3xI", 18, 0, 7, wid, 67, 31, 8, 99) + b"abcd"
+        # Large BIG-REQUESTS payload (PutImage-like opcode 72) streams intact.
+        big_other = struct.pack("<BBHI", 72, 0, 0, 2 + 100) + b"\xab" * 400
+        self.assertEqual(stream.feed(big_cls), expected_cls)
+        self.assertEqual(stream.feed(foreign_cls), foreign_cls)
+        self.assertEqual(stream.feed(wrong_type), wrong_type)
+        self.assertEqual(stream.feed(wrong_mode), wrong_mode)
+        self.assertEqual(stream.feed(malformed), malformed)
+        self.assertEqual(stream.feed(big_other[:11]) + stream.feed(big_other[11:]), big_other)
+
+    def test_missing_wm_class_injected_before_map_with_sequence_tracking(self):
+        root = 0x100
+        top = 0x00400010
+        child = 0x00400011
+        want_val = (APP_ID.encode() + b"\0") * 2
+        injected = x11_change_prop(top, 67, 31, 8, want_val)
+        stream = self._ready(roots=(root,))
+
+        # seq 1: CreateWindow(top, root)
+        # seq 2: CreateWindow(child, top)
+        # seq 3: MapWindow(child) -> subwindow, no injection
+        # seq 4: MapWindow(top) -> injects ChangeProperty at server seq 4, MapWindow at server seq 5
+        # seq 5 (client): MapWindow(top) again -> already classed, server seq 6
+        # seq 6 (client): GetInputFocus -> server seq 7
+        c_top = x11_create_window(top, root)
+        c_child = x11_create_window(child, top)
+        m_child = x11_map_window(child)
+        m_top = x11_map_window(top)
+        focus = x11_get_input_focus()
+        reqs = c_top + c_child + m_child + m_top + m_top + focus
+        expected = c_top + c_child + m_child + injected + m_top + m_top + focus
+        self.assertEqual(stream.feed(reqs), expected)
+        self.assertEqual(stream.inserted, [4])
+
+        # Verify events/replies/errors sequence translation across fragmented chunks.
+        ev_stream = (
+            x11_reply(3, b"pre!")                  # before insertion -> seq 3
+            + x11_error(4)                         # error for inserted ChangeProperty -> dropped
+            + x11_event(28, 4)                     # PropertyNotify at server seq 4 -> client seq 3
+            + x11_event(19, 5)                     # MapNotify at server seq 5 -> client seq 4
+            + x11_event(11, 0xbeef)                # KeymapNotify -> bytes 2..4 untouched
+            + x11_event(139, 0xcafe)               # SendEvent KeymapNotify -> untouched
+            + x11_xge(6, b"xge-extra-data!!")      # GenericEvent >32 bytes -> client seq 5
+            + x11_reply(7, b"post-reply-data!")    # Reply >32 bytes -> client seq 6
+        )
+        expected_ev = (
+            x11_reply(3, b"pre!")
+            + x11_event(28, 3)
+            + x11_event(19, 4)
+            + x11_event(11, 0xbeef)
+            + x11_event(139, 0xcafe)
+            + x11_xge(5, b"xge-extra-data!!")
+            + x11_reply(6, b"post-reply-data!")
+        )
+        # Feed 7 bytes at a time to exercise partial headers and extra payloads.
+        got = bytearray()
+        for i in range(0, len(ev_stream), 7):
+            got.extend(stream.events(ev_stream[i:i + 7]))
+        self.assertEqual(got, expected_ev)
+
+        # DeleteProperty(WM_CLASS) clears classed state, so next MapWindow re-injects.
+        dp = x11_delete_prop(top, 67)
+        self.assertEqual(stream.feed(dp + m_top), dp + injected + m_top)
+        # DestroyWindow allows the XID to be reused cleanly.
+        dw = x11_destroy_window(top)
+        self.assertEqual(stream.feed(dw + c_top + m_top), dw + c_top + injected + m_top)
+
+    def test_sequence_wraparound_across_65536(self):
+        root = 0x100
+        top = 0x00400020
+        stream = self._ready(roots=(root,))
+        # Simulate 65534 prior requests, then CreateWindow (65535) and MapWindow
+        # (inserts ChangeProperty at 65536 -> wire 0, MapWindow at 65537 -> wire 1).
+        stream.server_seq = 65534
+        self.assertEqual(
+            stream.feed(x11_create_window(top, root) + x11_map_window(top)),
+            x11_create_window(top, root)
+            + x11_change_prop(top, 67, 31, 8, (APP_ID.encode() + b"\0") * 2)
+            + x11_map_window(top),
+        )
+        self.assertEqual(stream.inserted, [65536])
+        self.assertEqual(stream.events(x11_reply(65535)), x11_reply(65535))
+        self.assertEqual(stream.events(x11_error(0)), b"")
+        self.assertEqual(stream.events(x11_reply(1)), x11_reply(0))
+
+    def test_cross_connection_window_owned_by_same_sandbox(self):
+        scope = relay["X11Scope"]()
+        conn_a = self._ready(base=0x00400000, mask=0x001fffff, scope=scope)
+        conn_b = self._ready(base=0x00600000, mask=0x001fffff, scope=scope)
+        win_a = 0x00400005
+        old_cls = x11_change_prop(win_a, 67, 31, 8, b"a\0A\0")
+        new_cls = x11_change_prop(win_a, 67, 31, 8, (APP_ID.encode() + b"\0") * 2)
+        self.assertEqual(conn_b.feed(old_cls), new_cls)
+        conn_a.close()
+        self.assertEqual(conn_b.feed(old_cls), old_cls)
+
+    def test_malformed_x11_requests_rejected(self):
+        with self.assertRaises(ValueError):
+            relay["X11Requests"](APP_ID).feed(b"x" + bytes(11))
+        stream = self._ready()
+        with self.assertRaises(ValueError):
+            stream.feed(struct.pack("<BBHI", 18, 0, 0, 1))
+
+    def test_x11_descriptors_survive_both_directions(self):
+        for outbound in (True, False):
+            with self.subTest(outbound=outbound), tempfile.TemporaryFile() as file:
+                file.write(b"dmabuf!")
+                file.flush()
+                stream = self._ready()
+                payload = x11_get_input_focus() if outbound else x11_reply(1, b"abcd")
+                transform = stream.feed if outbound else stream.events
+                source, incoming = socket.socketpair()
+                outgoing, target = socket.socketpair()
+                with source, incoming, outgoing, target:
+                    target.settimeout(3)
+                    worker = threading.Thread(target=relay["relay"], args=(incoming, outgoing, transform),
+                                              daemon=True)
+                    worker.start()
+                    socket.send_fds(source, [payload[:2]], [file.fileno()])
+                    source.sendall(payload[2:])
+                    data, fds, _, _ = socket.recv_fds(target, 4096, 4)
+                    try:
+                        self.assertEqual(len(fds), 1)
+                        self.assertEqual(os.pread(fds[0], 7, 0), b"dmabuf!")
+                    finally:
+                        for fd in fds:
+                            os.close(fd)
+                    source.shutdown(socket.SHUT_WR)
+                    worker.join(3)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(data + target.recv(4096), payload)
+
+    def test_x11_listener_end_to_end_and_bind_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host_sock = tmp + "/host-X0"
+            listen_sock = tmp + "/listen-X0"
+            root = 0x100
+            wid = 0x00400001
+            want_val = (APP_ID.encode() + b"\0") * 2
+            setup_req = x11_setup_req()
+            setup_rep = x11_setup_reply(roots=(root,))
+            create_req = x11_create_window(wid, root)
+            map_req = x11_map_window(wid)
+            injected_req = x11_change_prop(wid, 67, 31, 8, want_val)
+            client_script = """
+import socket, struct, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.sendall(bytes.fromhex(sys.argv[2]))
+rep = s.recv(len(bytes.fromhex(sys.argv[3])), socket.MSG_WAITALL)
+assert rep == bytes.fromhex(sys.argv[3])
+s.sendall(bytes.fromhex(sys.argv[4]))
+ev = s.recv(32, socket.MSG_WAITALL)
+# MapWindow was client seq 2; server saw injected ChangeProperty at 2 and MapWindow at 3.
+assert struct.unpack_from('<H', ev, 2)[0] == 2, ev.hex()
+sys.exit(29)
+"""
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(host_sock)
+                server.listen()
+                server.settimeout(5)
+                with subprocess.Popen(
+                    [sys.executable, "-I", HELPER, "x11", host_sock, listen_sock, APP_ID,
+                     sys.executable, "-c", client_script, listen_sock,
+                     setup_req.hex(), setup_rep.hex(), (create_req + map_req).hex()],
+                ) as proc:
+                    try:
+                        with server.accept()[0] as peer:
+                            peer.settimeout(3)
+                            self.assertEqual(peer.recv(len(setup_req), socket.MSG_WAITALL), setup_req)
+                            peer.sendall(setup_rep)
+                            expected = create_req + injected_req + map_req
+                            self.assertEqual(peer.recv(len(expected), socket.MSG_WAITALL), expected)
+                            peer.sendall(x11_event(19, 3))
+                        self.assertEqual(proc.wait(timeout=5), 29)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+
+            # Existing path causes bind to fail; fallback runs the command anyway.
+            fallback_sock = tmp + "/occupied-X0"
+            Path(fallback_sock).write_text("busy")
+            res = subprocess.run(
+                [sys.executable, "-I", HELPER, "x11", host_sock, fallback_sock, APP_ID,
+                 "/bin/sh", "-c", "exit 13"],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(res.returncode, 13)
+            self.assertIn("using the original display", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4592,6 +4592,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         for options, inside in ((("--wayland",), str(self.runtime / "wayland-0")),
                                 ((), "/run/host-wayland/wayland-0")):
             args = self.recorded_args("--name", name, *options)
+            self.assertNotIn("/run/sandbox-display", args)
             binds = [args[i + 1] for i in range(len(args) - 2)
                      if args[i] == "--ro-bind" and args[i + 2] == inside]
             self.assertEqual(len(binds), 1)
@@ -9420,6 +9421,41 @@ time.sleep(60)
         i = args.index("/tmp/.Xauthority")
         self.assertEqual(args[i - 2], "--ro-bind-data")
 
+    def test_host_x11_authority_rewrites_family_local_to_wild(self):
+        # FamilyLocal entries carry the host's real hostname, which would not
+        # match --hostname localhost inside the sandbox.
+        import struct
+
+        def rec(family, addr, num, name, data):
+            parts = [struct.pack(">H", family)]
+            for part in (addr, num, name, data):
+                parts.append(struct.pack(">H", len(part)) + part)
+            return b"".join(parts)
+
+        auth = self.home / ".Xauthority"
+        cookie = b"\x11" * 16
+        auth.write_bytes(rec(256, b"real-host.example", b"0", b"MIT-MAGIC-COOKIE-1", cookie))
+        auth.chmod(0o600)
+        self.env.pop("XAUTHORITY", None)
+        # Capture FD 14 as bwrap would receive it.
+        bindir = self.base / "bin"
+        bindir.mkdir(exist_ok=True)
+        out = self.base / "fd14.bin"
+        recorder = bindir / "bwrap"
+        recorder.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "if '--help' in sys.argv:\n"
+            "    print('--overlay --disable-userns --ro-bind-data')\n"
+            "else:\n"
+            f"    pathlib.Path({str(out)!r}).write_bytes(os.read(14, 4096))\n"
+        )
+        recorder.chmod(0o755)
+        self.env["PATH"] = str(bindir) + ":/usr/bin:/bin"
+        self.env["DISPLAY"] = ":0"
+        self.cli("--host-x11", self.game, "/bin/true")
+        self.assertEqual(out.read_bytes(), rec(65535, b"", b"0", b"MIT-MAGIC-COOKIE-1", cookie))
+
     def test_host_x11_game_reads_the_authority(self):
         if not Path("/tmp/.X11-unix").is_dir():
             self.skipTest("no /tmp/.X11-unix to bind")
@@ -9433,6 +9469,66 @@ time.sleep(60)
                           'od -An -c "$XAUTHORITY"')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.split(), ["001", "\\0", "c", "o", "o", "k", "i", "e"])
+
+    def test_display_relay_runs_only_inside_direct_native_games(self):
+        helper = "/run/sandbox-display"
+        args = self.recorded_args("--name", "Some-Game", "--wayland")
+        self.assertEqual(args[-6:], [
+            "/usr/bin/python3", "-I", helper, "wayland", "sandbox-game-Some-Game", "/bin/true"
+        ])
+        self.assertLess(args.index("--attach"), len(args) - 6)
+        self.assertEqual(args[args.index(helper) - 2], "--ro-bind")
+
+        x11_args = self.recorded_args("--name", "Some-Game", "--host-x11")
+        self.assertEqual(x11_args[-8:], [
+            "/usr/bin/python3", "-I", helper, "x11",
+            "/run/sandbox-host-x11/X123", "/tmp/.X11-unix/X123",
+            "sandbox-game-Some-Game", "/bin/true",
+        ])
+        self.assertLess(x11_args.index("--attach"), len(x11_args) - 8)
+        self.assertEqual(x11_args[x11_args.index("/run/sandbox-host-x11") - 2], "--ro-bind")
+        self.assertEqual(x11_args[x11_args.index("/tmp/.X11-unix") - 1], "--dir")
+
+        # Local DISPLAY with screen suffix (.0) and unix: prefix both map to X<n>.
+        for display, sock in ((":7.0", "X7"), ("unix:4.1", "X4")):
+            with self.subTest(display=display):
+                self.env["DISPLAY"] = display
+                local_args = json.loads(
+                    self.cli("--name", "Some-Game", "--host-x11", self.game, "/bin/true").stdout
+                )
+                self.assertEqual(local_args[-8:], [
+                    "/usr/bin/python3", "-I", helper, "x11",
+                    f"/run/sandbox-host-x11/{sock}", f"/tmp/.X11-unix/{sock}",
+                    "sandbox-game-Some-Game", "/bin/true",
+                ])
+
+        for options in (("--headless",), ("--wayland", "--gamescope"),
+                        ("--wayland", "--env=SANDBOX_DISPLAY_RELAY=0"),
+                        ("--wayland", "--env=WAYLAND_DISPLAY=custom"),
+                        ("--wayland", "--env=SDL_APP_ID=custom"),
+                        ("--wayland", "--env=SDL_VIDEO_WAYLAND_WMCLASS=custom"),
+                        ("--host-x11", "--env=SANDBOX_DISPLAY_RELAY=0"),
+                        ("--host-x11", "--env=DISPLAY=:9"),
+                        ("--host-x11", "--env=SDL_APP_ID=custom"),
+                        ("--host-x11", "--env=SDL_VIDEO_X11_WMCLASS=custom")):
+            with self.subTest(options=options):
+                self.assertNotIn(helper, self.recorded_args(*options))
+
+        # Non-local TCP DISPLAY skips the socket relay and keeps host /tmp/.X11-unix read-only.
+        self.env["DISPLAY"] = "localhost:10.0"
+        tcp_args = json.loads(self.cli("--host-x11", self.game, "/bin/true").stdout)
+        self.assertNotIn(helper, tcp_args)
+        self.assertEqual(tcp_args[tcp_args.index("/tmp/.X11-unix") - 1], "--ro-bind")
+
+    def test_wayland_relay_can_use_the_security_context_socket(self):
+        contexts = []
+        self.fake_compositor([(1920, 1080, 0, 0, 0, 1920, 1080)], contexts)
+        args = self.recorded_args("--wayland", "--env=SANDBOX_DISPLAY_RELAY=1")
+        context = contexts.pop()
+        for fd in ("listen", "close"):
+            self.addCleanup(os.close, context[fd])
+        self.assertEqual(args[-4:-1], ["/run/sandbox-display", "wayland", context["app_id"]])
+        self.assertTrue(any("sandbox-game-wayland." in a for a in args))
 
     def test_native_wayland_does_not_expose_host_x(self):
         args = self.recorded_args("--wayland")
@@ -11566,22 +11662,25 @@ for value in (b'gamescope', b'other', b'gamescope'):
         install("--uninstall")
         self.assertFalse(helper.exists())
 
-    def test_install_and_uninstall_xwayland_no_glamor(self):
+    def test_install_and_uninstall_display_helpers(self):
         if os.geteuid() == 0:
             self.skipTest("the per-user install refuses root")
         installed = self.home / ".local/lib/sandbox-game/virtual-gpu/xwayland-no-glamor"
+        relay = self.home / ".local/lib/sandbox-game/sandbox-display"
         res = subprocess.run(["bash", str(ROOT / "install.sh")],
                              text=True, env=self.env, cwd=self.base,
                              capture_output=True, timeout=30)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(installed.is_file())
         self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(relay.read_bytes(), (ROOT / "src/sandbox-display").read_bytes())
         un = subprocess.run(["bash", str(ROOT / "install.sh"), "--uninstall"],
                             text=True, env=self.env, cwd=self.base,
                             capture_output=True, timeout=30)
         self.assertEqual(un.returncode, 0, un.stderr)
         self.assertFalse(installed.exists())
         self.assertFalse(installed.parent.exists())
+        self.assertFalse(relay.exists())
 
     def test_piped_install_supports_pre_restructure_flat_archive(self):
         if os.geteuid() == 0:

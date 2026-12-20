@@ -58,6 +58,10 @@ each() {
     "$@" 755 src/security/sandbox-landlock               "$HELPERS"           sandbox-landlock
     "$@" 755 src/security/sandbox-uid                    "$HELPERS"           sandbox-uid
     "$@" 644 src/sandbox-game-lib                        "$HELPERS"           sandbox-game-lib
+    # Older source archives predate the optional display relay.
+    if [ "$UNINSTALL" = 1 ] || [ -f "$SRC/src/sandbox-display" ]; then
+        "$@" 644 src/sandbox-display                     "$HELPERS"           sandbox-display
+    fi
     "$@" 755 src/ui/sandbox-game-dialog                  "$HELPERS"           sandbox-game-dialog
     "$@" 644 src/ui/sandbox-manager-lib.py               "$HELPERS"           sandbox-manager-lib.py
     "$@" 755 src/ui/sandbox-game-icon                    "$HELPERS"           sandbox-game-icon

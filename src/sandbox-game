@@ -1683,7 +1683,8 @@ Examples
 
 Read on the host: PROTON_DIR, MKXP_DIR, KAWARIKI_DIR, PGMMV_DIR, NWJS_DIR, DOTNET_ROOT, RENPY_SDK_DIR, GODOT_RUNTIME, KRKRSDL3, SANDBOX_TOOLS_DIR,
 SANDBOX_SECCOMP=log, SANDBOX_SECCOMP_POLICY=allowlist, SANDBOX_GPU_CARD=1,
-SANDBOX_SEPARATE_UID=1, SANDBOX_X11_TIMEOUT=SECONDS, MANGOHUD=1. Sound is playback only
+SANDBOX_SEPARATE_UID=1, SANDBOX_X11_TIMEOUT=SECONDS, SANDBOX_DISPLAY_RELAY=0|1,
+MANGOHUD=1. Sound is playback only
 once `install.sh --restrict-audio` has set that up.
 Saved separate_uid, seccomp_policy and seccomp preferences override their
 environment variables (per-game settings, then defaults).
@@ -2663,7 +2664,7 @@ VENUS_BASE=""; VENUS_DIR=""; VENUS_SOCK_DIR=""; VENUS_HOST_SOCK=""
 PLAY_START=""; FIFOS=""; BW=""; CHILD=""; NET_FAILED=""
 WL_CONTEXT_HELPER=""; WL_CONTEXT_FD=""
 HOSTS_TMP=""; CLEANED=0
-RUNTIME_SOCKETS=""; SOCKET_BIND=""; DISCORD_SOCKETS=""
+RUNTIME_SOCKETS=""; SOCKET_BIND=""; DISCORD_SOCKETS=""; HOST_X11_LINK_DIR=""; HOST_X11_SOCK=""
 
 remove_runtime_sockets() {
     [ -z "$RUNTIME_SOCKETS" ] || {
@@ -2762,6 +2763,7 @@ cleanup() {
     end_discord_helper
     remove_runtime_sockets
     remove_discord_sockets
+    if [ -n "$HOST_X11_LINK_DIR" ]; then rm -rf -- "$HOST_X11_LINK_DIR"; HOST_X11_LINK_DIR=""; fi
     end_security_context
     if [ -n "$FIFOS" ]; then rm -rf -- "$FIFOS"; FIFOS=""; fi
     if [ -n "$HOSTS_TMP" ]; then rm -f -- "$HOSTS_TMP"; HOSTS_TMP=""; fi
@@ -4186,16 +4188,79 @@ if [ "$HEADLESS" = 0 ]; then
         [ ! -c "$device" ] || DEVICE_ARGS+=( --dev-bind "$device" "$device" )
     done
     if [ "$HOST_X11" = 1 ]; then
-        XSOCK_ARGS=( --ro-bind /tmp/.X11-unix /tmp/.X11-unix )
         VIDEO_ENV+=( --setenv DISPLAY "${DISPLAY:?--host-x11 needs DISPLAY}" )
+        HOST_X11_BIND="/tmp/.X11-unix"
+        HOST_X11_NAME=""
+        if [[ "$DISPLAY" =~ ^(unix)?:([0-9]+)(\.[0-9]+)?$ ]]; then
+            HOST_X11_NAME="X${BASH_REMATCH[2]}"
+            HOST_X11_SOCK="/tmp/.X11-unix/$HOST_X11_NAME"
+            # Under SANDBOX_SEPARATE_UID=systemd, /tmp/.X11-unix is root-owned
+            # so mountfsd cannot idmap it. Hard-link a user-owned X socket into
+            # a private folder on /tmp so the transient uid connects as its owner.
+            if [ "$SEPARATE_UID" = systemd ] && [ -S "$HOST_X11_SOCK" ] && [ -O "$HOST_X11_SOCK" ]; then
+                HOST_X11_LINK_DIR="$(mktemp -d /tmp/sandbox-game-x11.XXXXXX)" || exit 1
+                chmod 0700 -- "$HOST_X11_LINK_DIR"
+                if ln -L -- "$HOST_X11_SOCK" "$HOST_X11_LINK_DIR/$HOST_X11_NAME" 2>/dev/null; then
+                    HOST_X11_BIND="$HOST_X11_LINK_DIR"
+                else
+                    rm -rf -- "$HOST_X11_LINK_DIR"
+                    HOST_X11_LINK_DIR=""
+                fi
+            fi
+        fi
         # A copy, not the file: yours is 0600, which a uid of the sandbox's
         # own cannot read, and the systemd backend would have to share its
         # folder -- your home, for ~/.Xauthority -- to bind it at all.
+        # Rewrite FamilyLocal records to FamilyWild so --hostname localhost
+        # still matches the host's Xauthority cookies without leaking the real
+        # hostname.
+        XAUTH_ARGS=()
         XAUTH_HOST="${XAUTHORITY:-$HOME/.Xauthority}"
-        if [ -f "$XAUTH_HOST" ] && command exec 14< "$XAUTH_HOST"; then
-            XSOCK_ARGS+=( --ro-bind-data 14 /tmp/.Xauthority
-                          --setenv XAUTHORITY /tmp/.Xauthority )
+        if [ -f "$XAUTH_HOST" ] && [ -r "$XAUTH_HOST" ]; then
+            xauth_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+            [ -d "$xauth_dir" ] && [ -w "$xauth_dir" ] || xauth_dir="${TMPDIR:-/tmp}"
+            xauth_tmp="$(mktemp "$xauth_dir/.sandbox-xauth.XXXXXX")" || exit 1
+            if python3 -I -c '
+import struct, sys
+raw = open(sys.argv[1], "rb").read()
+pos, out, count = 0, bytearray(), 0
+ok = bool(raw)
+while ok and pos < len(raw):
+    if pos + 2 > len(raw):
+        ok = False; break
+    family = struct.unpack_from(">H", raw, pos)[0]; pos += 2
+    fields = []
+    for _ in range(4):
+        if pos + 2 > len(raw):
+            ok = False; break
+        n = struct.unpack_from(">H", raw, pos)[0]; pos += 2
+        if pos + n > len(raw):
+            ok = False; break
+        fields.append(raw[pos:pos + n]); pos += n
+    if not ok:
+        break
+    addr, num, name, data = fields
+    if family == 256:
+        family, addr = 65535, b""
+    out.extend(struct.pack(">H", family))
+    for part in (addr, num, name, data):
+        out.extend(struct.pack(">H", len(part)) + part)
+    count += 1
+with open(sys.argv[2], "wb") as f:
+    f.write(out if ok and count else raw)
+' "$XAUTH_HOST" "$xauth_tmp" 2>/dev/null && command exec 14< "$xauth_tmp"; then
+                rm -f -- "$xauth_tmp"
+                XAUTH_ARGS=( --ro-bind-data 14 /tmp/.Xauthority
+                             --setenv XAUTHORITY /tmp/.Xauthority )
+            else
+                rm -f -- "$xauth_tmp"
+                if command exec 14< "$XAUTH_HOST"; then
+                    XAUTH_ARGS=( --ro-bind-data 14 /tmp/.Xauthority
+                                 --setenv XAUTHORITY /tmp/.Xauthority )
+                fi
+            fi
         fi
+        XSOCK_ARGS=( --ro-bind "$HOST_X11_BIND" /tmp/.X11-unix "${XAUTH_ARGS[@]}" )
     else
         # Normalize absolute WAYLAND_DISPLAY values to a private socket path.
         case "$WL" in /*) WL_HOST="$WL" ;; *) WL_HOST="$RT/$WL" ;; esac
@@ -4264,6 +4329,42 @@ if [ "$OUTER_DISPLAY" = 0 ] && [ "$HEADLESS" = 0 ] && [ -z "$PROTON" ]; then
         VIDEO_ENV+=( --setenv SDL_VIDEO_X11_WMCLASS "sandbox-game-$NAME" )
     else
         VIDEO_ENV+=( --setenv SDL_VIDEO_WAYLAND_WMCLASS "sandbox-game-$NAME" )
+    fi
+fi
+# Direct native clients may supply an arbitrary app ID or WM_CLASS, or none at
+# all. Where the compositor cannot name them for us, put the display relay
+# inside the game's own domain, after the last sandbox-landlock. Known SDL
+# runtimes already have the hints above. Preserve explicit display and ID
+# choices.
+if [ "$OUTER_DISPLAY" = 0 ] && [ "$HEADLESS" = 0 ] && [ -z "$PROTON" ] && [ "$MICROVM" = 0 ]; then
+    relay="${SANDBOX_DISPLAY_RELAY:-auto}"
+    explicit_display=0
+    for ((i = 0; i < ${#ENV_ARGS[@]}; i += 3)); do
+        case "${ENV_ARGS[i + 1]}" in
+            SANDBOX_DISPLAY_RELAY) relay="${ENV_ARGS[i + 2]}" ;;
+            WAYLAND_DISPLAY|WAYLAND_SOCKET|XDG_RUNTIME_DIR|SDL_VIDEO_WAYLAND_WMCLASS)
+                [ "$WAYLAND" = 1 ] && explicit_display=1 ;;
+            DISPLAY|SDL_VIDEO_X11_WMCLASS)
+                [ "$HOST_X11" = 1 ] && explicit_display=1 ;;
+            SDL_APP_ID)
+                explicit_display=1 ;;
+        esac
+    done
+    if [ "$relay" = auto ] && [ -z "$WL_CONTEXT_HELPER$RENPY_SPEC$MKXP_SPEC$KIRI_SPEC$PGMMV_SPEC" ]; then
+        relay=1
+    fi
+    if [ "$relay" = 1 ] && [ "$explicit_display" = 0 ] && relay_path="$(sandbox_helper sandbox-display)"; then
+        if [ "$WAYLAND" = 1 ]; then
+            DISPLAY_ARGS+=( --ro-bind "$relay_path" /run/sandbox-display )
+            set -- /usr/bin/python3 -I /run/sandbox-display wayland "sandbox-game-$NAME" "$@"
+        elif [ "$HOST_X11" = 1 ] && [ -n "${HOST_X11_NAME:-}" ]; then
+            XSOCK_ARGS=( --dir /tmp/.X11-unix "${XAUTH_ARGS[@]}" )
+            DISPLAY_ARGS+=( --ro-bind "$HOST_X11_BIND" /run/sandbox-host-x11
+                            --ro-bind "$relay_path" /run/sandbox-display )
+            set -- /usr/bin/python3 -I /run/sandbox-display x11 \
+                "/run/sandbox-host-x11/$HOST_X11_NAME" "/tmp/.X11-unix/$HOST_X11_NAME" \
+                "sandbox-game-$NAME" "$@"
+        fi
     fi
 fi
 # DXVK reports a screen without HDR to the game unless told otherwise, whatever
@@ -5401,6 +5502,9 @@ if [ "$SEPARATE_UID" = 1 ]; then
         [ -S "$s" ] || continue
         setfacl -m "g:$SB_CLIENTS:rw" "$s" || { echo "could not let the sandbox connect to $s" >&2; exit 1; }
     done
+    if [ -n "$HOST_X11_SOCK" ] && [ -S "$HOST_X11_SOCK" ] && [ -O "$HOST_X11_SOCK" ]; then
+        setfacl -m "g:$SB_CLIENTS:rw" "$HOST_X11_SOCK" || { echo "could not let the sandbox connect to $HOST_X11_SOCK" >&2; exit 1; }
+    fi
     # The desktop's own sound sockets would carry recording too, and its
     # PipeWire socket is open to every uid: none of them, only the
     # playback-only server.

@@ -1,0 +1,480 @@
+"""Run a native game with a per-sandbox Wayland app ID or X11 WM_CLASS.
+
+Runs inside the game's final Landlock domain. The original socket remains
+available to the game. This is window matching, never an isolation boundary.
+"""
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+# Bound the threads, partial requests, object tables and descriptors held for
+# a client that stalls or sends invalid requests. Linux allows up to 253 fds
+# in one SCM_RIGHTS message.
+MAX_CLIENTS = 32
+MAX_OBJECTS = 4096
+MAX_FDS = 253
+
+
+class WaylandRequests:
+    """Track only the constructors leading to xdg_toplevel, per connection."""
+
+    events = None
+
+    def __init__(self, app_id, _scope=None):
+        raw = app_id.encode() + b"\0"
+        self.payload = struct.pack("=I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+        self.objects = {1: "display"}
+        self.buffer = bytearray()
+
+    def close(self):
+        pass
+
+    def set_id(self, obj):
+        return struct.pack("=II", obj, ((8 + len(self.payload)) << 16) | 3) + self.payload
+
+    def feed(self, data):
+        self.buffer.extend(data)
+        out = bytearray()
+        pos = 0
+        while len(self.buffer) - pos >= 8:
+            obj, word = struct.unpack_from("=II", self.buffer, pos)
+            size, opcode = word >> 16, word & 0xffff
+            if size < 8 or size % 4:
+                raise ValueError("invalid Wayland request size")
+            if pos + size > len(self.buffer):
+                break
+            msg = self.buffer[pos:pos + size]
+            pos += size
+            kind = self.objects.get(obj)
+            if kind == "toplevel" and opcode == 3:  # set_app_id
+                out.extend(self.set_id(obj))
+                continue
+            out.extend(msg)
+            if kind == "display" and opcode == 1 and size == 12:  # get_registry
+                self.objects[struct.unpack_from("=I", msg, 8)[0]] = "registry"
+            elif kind == "registry" and opcode == 0 and size == 36:  # bind
+                if msg[12:28] == struct.pack("=I", 12) + b"xdg_wm_base\0":
+                    self.objects[struct.unpack_from("=I", msg, 32)[0]] = "base"
+            elif kind == "base" and opcode == 2 and size == 16:  # get_xdg_surface
+                self.objects[struct.unpack_from("=I", msg, 8)[0]] = "surface"
+            elif kind == "surface" and opcode == 1 and size == 12:  # get_toplevel
+                new = struct.unpack_from("=I", msg, 8)[0]
+                self.objects[new] = "toplevel"
+                # Some clients never set an ID. Set it before the first commit.
+                out.extend(self.set_id(new))
+            elif kind in ("base", "surface", "toplevel") and opcode == 0:
+                del self.objects[obj]  # destroy, the ID may be reused
+            if len(self.objects) > MAX_OBJECTS:
+                raise ValueError("too many Wayland objects")
+        del self.buffer[:pos]
+        return out
+
+
+class X11Scope:
+    """Active resource-ID ranges owned by connections in this sandbox."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ranges = {}
+
+    def add(self, token, base, mask):
+        with self.lock:
+            self.ranges[token] = (base, mask)
+
+    def remove(self, token):
+        with self.lock:
+            self.ranges.pop(token, None)
+
+    def owns(self, window):
+        with self.lock:
+            return any((window & ~mask) == base for base, mask in self.ranges.values())
+
+
+class X11Requests:
+    """Set WM_CLASS on a client's own windows on a shared X11 server.
+
+    Rewrites ChangeProperty(WM_CLASS) in place without changing sequence
+    numbers. When a client maps one of its own top-level windows without
+    having set WM_CLASS, inserts ChangeProperty before MapWindow and adjusts
+    subsequent server sequence numbers to match. Other clients' windows are
+    outside the assigned resource-ID ranges and are left untouched.
+    """
+
+    def __init__(self, app_id, scope=None):
+        self.value = (app_id.encode() + b"\0") * 2  # instance and class
+        self.scope = scope
+        self.lock = threading.Lock()
+        self.order = None
+        self.setup_done = False
+        self.setup_ok = False
+        self.base = None
+        self.mask = 0
+        self.roots = set()
+        self.buffer = bytearray()
+        self.remaining = 0
+        self.discard = False
+        self.toplevels = set()
+        self.classed = set()
+        self.server_seq = 0
+        self.inserted = []
+        self.retired = 0
+        self.ev_buffer = bytearray()
+        self.ev_remaining = 0
+
+    def close(self):
+        if self.scope is not None:
+            self.scope.remove(id(self))
+
+    def _owns(self, window):
+        if self.base is not None and (window & ~self.mask) == self.base:
+            return True
+        return self.scope is not None and self.scope.owns(window)
+
+    def _parse_setup(self, setup):
+        if len(setup) < 40:
+            return
+        base, mask = struct.unpack_from(self.order + "II", setup, 12)
+        vlen = struct.unpack_from(self.order + "H", setup, 24)[0]
+        nscreens, nformats = setup[28], setup[29]
+        pos = 40 + ((vlen + 3) // 4) * 4 + nformats * 8
+        roots = set()
+        for _ in range(nscreens):
+            if pos + 40 > len(setup):
+                break
+            roots.add(struct.unpack_from(self.order + "I", setup, pos)[0])
+            ndepths = setup[pos + 39]
+            pos += 40
+            for _ in range(ndepths):
+                if pos + 8 > len(setup):
+                    break
+                nvisuals = struct.unpack_from(self.order + "H", setup, pos + 2)[0]
+                pos += 8 + nvisuals * 24
+        self.base = base
+        self.mask = mask
+        self.roots = roots
+        self.setup_ok = True
+        if self.scope is not None:
+            self.scope.add(id(self), base, mask)
+
+    def _prune_inserted(self):
+        while self.inserted and self.server_seq - self.inserted[0] >= 0x10000:
+            self.inserted.pop(0)
+            self.retired += 1
+
+    def _make_change_class(self, window):
+        words = (len(self.value) + 3) // 4
+        return (struct.pack(self.order + "BBHIIIB3xI", 18, 0, 6 + words, window,
+                            67, 31, 8, len(self.value))
+                + self.value.ljust(words * 4, b"\0"))
+
+    def events(self, data):
+        self.ev_buffer.extend(data)
+        out = bytearray()
+        if not self.setup_done:
+            if len(self.ev_buffer) < 8:
+                return out
+            if self.order is None:
+                raise ValueError("unexpected X11 server data")
+            extra = struct.unpack_from(self.order + "H", self.ev_buffer, 6)[0]
+            total = 8 + extra * 4
+            if len(self.ev_buffer) < total:
+                return out
+            setup = bytes(self.ev_buffer[:total])
+            del self.ev_buffer[:total]
+            self.setup_done = True
+            if setup[0] == 1:
+                self._parse_setup(setup)
+            out.extend(setup)
+        if not self.setup_ok:
+            out.extend(self.ev_buffer)
+            self.ev_buffer.clear()
+            return out
+        pos = 0
+        while pos < len(self.ev_buffer):
+            if self.ev_remaining:
+                n = min(self.ev_remaining, len(self.ev_buffer) - pos)
+                out.extend(self.ev_buffer[pos:pos + n])
+                self.ev_remaining -= n
+                pos += n
+                continue
+            if len(self.ev_buffer) - pos < 32:
+                break
+            code = self.ev_buffer[pos]
+            extra = 0
+            if code in (1, 35):  # Reply or GenericEvent (XGE)
+                extra = struct.unpack_from(self.order + "I", self.ev_buffer, pos + 4)[0]
+            header = self.ev_buffer[pos:pos + 32]
+            drop = False
+            if (code & 0x7f) != 11:  # KeymapNotify carries no sequence number
+                with self.lock:
+                    if self.retired or self.inserted:
+                        seq16 = struct.unpack_from(self.order + "H", header, 2)[0]
+                        full = self.server_seq - ((self.server_seq - seq16) & 0xffff)
+                        if code == 0 and full in self.inserted:
+                            drop = True
+                        else:
+                            offset = self.retired + sum(1 for s in self.inserted if s <= full)
+                            if offset:
+                                header = (header[:2]
+                                          + struct.pack(self.order + "H", (full - offset) & 0xffff)
+                                          + header[4:])
+                        self._prune_inserted()
+            pos += 32
+            if not drop:
+                out.extend(header)
+                self.ev_remaining = extra * 4
+        del self.ev_buffer[:pos]
+        return out
+
+    def feed(self, data):
+        self.buffer.extend(data)
+        out = bytearray()
+        if self.order is None:
+            if len(self.buffer) < 12:
+                return out
+            self.order = {ord("l"): "<", ord("B"): ">"}.get(self.buffer[0])
+            if not self.order:
+                raise ValueError("invalid X11 byte order")
+            # Pass setup and both padded authentication strings unchanged.
+            a, b = struct.unpack_from(self.order + "HH", self.buffer, 6)
+            self.remaining = 12 + ((a + 3) // 4 + (b + 3) // 4) * 4
+
+        # Stream payloads, including BIG-REQUESTS images. Only a partial
+        # header (at most 27 bytes) needs to survive between reads.
+        pos = 0
+        while pos < len(self.buffer):
+            if self.remaining:
+                n = min(self.remaining, len(self.buffer) - pos)
+                if not self.discard:
+                    out.extend(self.buffer[pos:pos + n])
+                self.remaining -= n
+                pos += n
+                continue
+            avail = len(self.buffer) - pos
+            if avail < 4:
+                break
+            opcode, mode, size = struct.unpack_from(self.order + "BBH", self.buffer, pos)
+            header = 4
+            if not size:  # BIG-REQUESTS inserts the full length after the header
+                if avail < 8:
+                    break
+                header = 8
+                size = struct.unpack_from(self.order + "I", self.buffer, pos + 4)[0]
+                if size < 2:
+                    raise ValueError("invalid X11 extended request size")
+            req_len = size * 4
+            self.discard = False
+            if self.setup_ok:
+                if opcode == 1 and req_len >= header + 28:  # CreateWindow
+                    if avail < header + 8:
+                        break
+                    wid, parent = struct.unpack_from(self.order + "II", self.buffer, pos + header)
+                    if self._owns(wid) and parent in self.roots:
+                        if len(self.toplevels) < MAX_OBJECTS:
+                            self.toplevels.add(wid)
+                        self.classed.discard(wid)
+                elif opcode == 4 and req_len == header + 4:  # DestroyWindow
+                    if avail < header + 4:
+                        break
+                    wid = struct.unpack_from(self.order + "I", self.buffer, pos + header)[0]
+                    self.toplevels.discard(wid)
+                    self.classed.discard(wid)
+                elif opcode == 7 and req_len == header + 12:  # ReparentWindow
+                    if avail < header + 8:
+                        break
+                    wid, parent = struct.unpack_from(self.order + "II", self.buffer, pos + header)
+                    if self._owns(wid):
+                        if parent in self.roots:
+                            if len(self.toplevels) < MAX_OBJECTS:
+                                self.toplevels.add(wid)
+                        else:
+                            self.toplevels.discard(wid)
+                elif opcode == 8 and req_len == header + 4:  # MapWindow
+                    if avail < header + 4:
+                        break
+                    wid = struct.unpack_from(self.order + "I", self.buffer, pos + header)[0]
+                    if wid in self.toplevels and wid not in self.classed:
+                        out.extend(self._make_change_class(wid))
+                        if len(self.classed) < MAX_OBJECTS:
+                            self.classed.add(wid)
+                        with self.lock:
+                            self._prune_inserted()
+                            if len(self.inserted) >= MAX_OBJECTS:
+                                raise ValueError("too many pending X11 requests")
+                            self.server_seq += 1
+                            self.inserted.append(self.server_seq)
+                elif opcode == 18 and mode == 0 and req_len >= header + 20:  # ChangeProperty
+                    if avail < header + 20:
+                        break
+                    window, prop, kind, fmt, units = struct.unpack_from(
+                        self.order + "IIIB3xI", self.buffer, pos + header)
+                    # XA_WM_CLASS, XA_STRING, format 8. Ignore malformed properties.
+                    if (self._owns(window) and prop == 67 and kind == 31 and fmt == 8
+                            and header + 20 + ((units + 3) // 4) * 4 == req_len):
+                        out.extend(self._make_change_class(window))
+                        self.discard = True
+                        if len(self.classed) < MAX_OBJECTS:
+                            self.classed.add(window)
+                elif opcode == 19 and req_len == header + 8:  # DeleteProperty
+                    if avail < header + 8:
+                        break
+                    window, prop = struct.unpack_from(self.order + "II", self.buffer, pos + header)
+                    if prop == 67:
+                        self.classed.discard(window)
+            with self.lock:
+                self.server_seq += 1
+                self._prune_inserted()
+            self.remaining = req_len
+        del self.buffer[:pos]
+        return out
+
+
+def relay(source, target, transform=None):
+    # Both protocols transport fds alongside the byte stream. None of the
+    # requests inserted or replaced here carries an fd. Send rights once,
+    # even when sendmsg writes only part of the bytes.
+    pending = []
+    try:
+        while True:
+            data, fds, flags, _ = socket.recv_fds(source, 16384, MAX_FDS)
+            pending.extend(fds)
+            if not data or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or len(pending) > MAX_FDS:
+                return
+            if transform is not None:
+                data = transform(data)
+                if not data:
+                    continue
+            if pending:
+                sent = socket.send_fds(target, [data], pending)
+                while pending:
+                    os.close(pending.pop())
+                data = memoryview(data)[sent:]
+            target.sendall(data)
+    except (OSError, ValueError):
+        pass  # client disconnected or malformed, other connections stay up
+    finally:
+        for fd in pending:
+            os.close(fd)
+        for sock in (source, target):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def connection(client, desktop, requests, slots):
+    try:
+        with client, socket.socket(socket.AF_UNIX) as server:
+            server.settimeout(2)
+            try:
+                server.connect(desktop)
+            except OSError as error:
+                print(f"sandbox-display: {desktop}: {error}", file=sys.stderr)
+                return
+            server.settimeout(None)
+            events = threading.Thread(target=relay, args=(server, client, requests.events), daemon=True)
+            events.start()
+            relay(client, server, requests.feed)
+            events.join()
+    except (OSError, RuntimeError):
+        pass
+    finally:
+        requests.close()
+        slots.release()
+
+
+def accept_clients(listener, desktop, app_id, protocol, scope):
+    slots = threading.BoundedSemaphore(MAX_CLIENTS)
+    while True:
+        slots.acquire()
+        try:
+            client, _ = listener.accept()
+        except OSError:
+            slots.release()
+            # A temporary fd shortage should not spin or end the whole relay.
+            time.sleep(0.1)
+            continue
+        try:
+            threading.Thread(
+                target=connection,
+                args=(client, desktop, protocol(app_id, scope), slots),
+                daemon=True,
+            ).start()
+        except RuntimeError:
+            client.close()
+            slots.release()
+
+
+def main(argv):
+    if len(argv) < 3:
+        print("usage: sandbox-display wayland APP_ID CMD... | x11 DESKTOP LISTEN APP_ID CMD...",
+              file=sys.stderr)
+        return 2
+    mode = argv[0]
+    env = os.environ.copy()
+    if mode == "wayland":
+        protocol = WaylandRequests
+        scope = None
+        app_id, cmd = argv[1], argv[2:]
+        runtime = env["XDG_RUNTIME_DIR"]
+        desktop = os.path.join(runtime, env["WAYLAND_DISPLAY"])
+        env["WAYLAND_DISPLAY"] = "wayland-sandbox"
+        path = os.path.join(runtime, env["WAYLAND_DISPLAY"])
+    elif mode == "x11" and len(argv) >= 5:
+        protocol = X11Requests
+        scope = X11Scope()
+        desktop, path, app_id, cmd = argv[1], argv[2], argv[3], argv[4:]
+    else:
+        print(f"sandbox-display: invalid arguments: {mode}", file=sys.stderr)
+        return 2
+    with socket.socket(socket.AF_UNIX) as listener:
+        try:
+            listener.bind(path)
+            listener.listen(MAX_CLIENTS)
+        except OSError as error:
+            if protocol is X11Requests:
+                try:
+                    os.symlink(desktop, path)
+                except OSError:
+                    pass
+            print(f"sandbox-display: {error}, using the original display", file=sys.stderr)
+            try:
+                os.execvp(cmd[0], cmd)
+            except OSError as exec_error:
+                print(f"sandbox-display: {exec_error}", file=sys.stderr)
+                return 127
+        try:
+            game = subprocess.Popen(cmd, env=env)
+        except OSError as error:
+            print(f"sandbox-display: {error}", file=sys.stderr)
+            return 127
+
+        def forward(signum, _frame):
+            try:
+                os.kill(game.pid, signum)
+            except ProcessLookupError:
+                pass
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT,
+                    signal.SIGUSR1, signal.SIGUSR2):
+            signal.signal(sig, forward)
+        threading.Thread(
+            target=accept_clients,
+            args=(listener, desktop, app_id, protocol, scope),
+            daemon=True,
+        ).start()
+        code = game.wait()
+        if code < 0:
+            if -code != signal.SIGKILL:
+                signal.signal(-code, signal.SIG_DFL)
+            os.kill(os.getpid(), -code)
+        return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

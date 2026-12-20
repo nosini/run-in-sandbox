@@ -178,6 +178,16 @@ desktop file ID, which is why the entries sit directly in `applications/`.
 
 On stock GNOME, window matching depends on how the game draws its windows.
 
+- For direct native Wayland and host X11 games such as Godot,
+  `sandbox-display` gives each standard Wayland window (`xdg_toplevel`)
+  the app ID `sandbox-game-NAME` and each top-level X11 window owned by
+  the sandbox the `WM_CLASS` `sandbox-game-NAME`. This also works when a
+  game supplies no ID or changes it later; other host X11 clients'
+  windows are left untouched. The relay runs inside the sandbox and
+  passes protocol messages and file descriptors between the game and the
+  display server. It adds a process and can increase latency. Wayland
+  desktops that provide a security context skip it for `--wayland`, and
+  games using the dedicated SDL or NW.js runners skip it by default.
 - Native SDL games running directly on the desktop with `--wayland` or
   `--host-x11` get the app ID or window class `sandbox-game-NAME`. The
   launcher sets `SDL_APP_ID` for SDL 3 and `SDL_VIDEO_WAYLAND_WMCLASS` or
@@ -201,6 +211,14 @@ On stock GNOME, window matching depends on how the game draws its windows.
   usual ID without the helper, with builds that bypass libdecor, or with
   `--microvm`, which runs gamescope on the host.
 
+To disable the relay for a game, add `SANDBOX_DISPLAY_RELAY=0` to its
+environment in **Settings**. Set it to `1` to force the relay even on a
+desktop with Wayland security contexts or for an SDL runner. The CLI
+accepts `--wayland --env SANDBOX_DISPLAY_RELAY=1` or
+`--host-x11 --env SANDBOX_DISPLAY_RELAY=0`. Explicit display or SDL ID
+overrides take precedence. The relay never runs for Proton, gamescope,
+headless or microVM launches, or for TCP X11 `DISPLAY` addresses.
+
 For other games with a missing or incorrect icon, open **Overview → Game
 details → Taskbar window class**. Enter the exact Wayland app ID or X11
 window class and choose **Save game details**, then relaunch the game.
@@ -208,7 +226,8 @@ On GNOME, press **Alt+F2**, enter `lg`, and check the game's class in
 **Windows**. This setting writes `StartupWMClass` to the desktop entry.
 It can group other copies of the game under the same icon, including
 unsandboxed copies. Avoid shared classes such as `gamescope`. Clear the
-field to restore automatic matching.
+field to restore automatic matching. The manager skips the relay by
+default when this field is filled in.
 
 Visible shortcuts can be edited by hand. The manager updates the name,
 `Exec`, `TryExec`, and the icon unless another icon was chosen. It updates
@@ -1766,7 +1785,7 @@ loader overrides are not inherited; pass necessary game-specific settings with
 `--env KEY=VALUE`. Variables read on the host still work: the runtime
 discovery ones (`PROTON_DIR`, `MKXP_DIR`, `KAWARIKI_DIR`, `NWJS_DIR`,
 `RENPY_SDK_DIR`, `GODOT_RUNTIME`), `SANDBOX_TOOLS_DIR`,
-`SANDBOX_SECCOMP`, `SANDBOX_GPU_CARD` and `SANDBOX_X11_TIMEOUT`, and
+`SANDBOX_SECCOMP`, `SANDBOX_GPU_CARD`, `SANDBOX_DISPLAY_RELAY` and `SANDBOX_X11_TIMEOUT`, and
 `MANGOHUD=1` still selects the overlay.
 
 Under ordinary gamescope mode (the default display, and `--gamescope`) the game never
@@ -1783,8 +1802,9 @@ and whatever gamescope passes on. The socket restriction needs a kernel whose
 Landlock can restrict connecting to sockets (7.2 can; `sandbox-game --check`
 says); on an older one the launch warns and goes ahead.
 
-Native `--wayland` without gamescope talks to the desktop's compositor
-directly: quicker, but the compositor is then within the game's reach. It
+Native `--wayland` without gamescope gives the game access to the desktop's
+compositor. The taskbar relay leaves the original socket available inside
+the sandbox and provides no additional isolation. This mode
 exposes no host X socket or cookie, including for Proton: builds lacking
 winewayland must use gamescope instead.
 `--wayland-x11` explicitly combines direct desktop Wayland access with

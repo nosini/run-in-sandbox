@@ -166,6 +166,16 @@ Automated (`tests/test_security.py`, against a faked compositor):
   SDL 3 hints for direct Wayland and host X11 windows and the precedence
   of explicit overrides. `test_nested_and_headless_games_keep_their_own_sdl_identity`
   checks that gamescope and headless launches receive neither hint.
+- `test_display_relay_runs_only_inside_direct_native_games` checks the
+  placement of the relay after the final Landlock helper for both direct
+  Wayland and local host X11 launches, the host X11 socket mount, and the
+  overrides that bypass it. `test_wayland_relay_can_use_the_security_context_socket`
+  checks forced matching with a security context. `tests/test_display.py`
+  covers Wayland and X11 protocol rewriting (fragmented requests, object
+  reuse, `BIG-REQUESTS`, foreign-window preservation, missing `WM_CLASS`
+  injection with sequence-number rewriting and synthetic-error dropping,
+  descriptor passing in both directions, concurrent clients, fallback on
+  bind failure, and exit status).
 
 By hand on the test machine:
 
