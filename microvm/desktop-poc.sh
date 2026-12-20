@@ -21,6 +21,8 @@ RENDER_NODE="/dev/dri/renderD128"
 GPU_SHM_MIB=8192
 SOMMELIER=""
 MANGOAPP=0
+FULLSCREEN=0
+FORCE_GRAB_CURSOR=0
 EXTRA_SUP=()
 
 # Sensible defaults matching the plan: 50% physical RAM, logical CPUs - 2.
@@ -40,8 +42,10 @@ while [ $# -gt 0 ]; do
         --render-node) RENDER_NODE="$2"; shift 2 ;;
         --sommelier)   SOMMELIER="$2"; shift 2 ;;
         --mangoapp)    MANGOAPP=1; shift ;;
+        -f|--fullscreen) FULLSCREEN=1; shift ;;
+        --force-grab-cursor) FORCE_GRAB_CURSOR=1; shift ;;
         --xwayland|--glamor) EXTRA_SUP+=( "$1" ); shift ;;
-        --game-dir|--capture-dir|--home-dir|--proton-dir|--prefix-dir|--workdir|--env|--share-ro|--share-rw|--log-level)
+        --game-dir|--capture-dir|--home-dir|--proton-dir|--prefix-dir|--prefix-lower|--workdir|--env|--share-ro|--share-rw|--log-level)
             EXTRA_SUP+=( "$1" "$2" ); shift 2 ;;
         --)            shift; break ;;
         -h|--help)
@@ -64,6 +68,8 @@ GS_ARGS=(
     --expose-wayland
 )
 [ "$MANGOAPP" = 1 ] && GS_ARGS+=( --mangoapp )
+[ "$FULLSCREEN" = 1 ] && GS_ARGS+=( -f )
+[ "$FORCE_GRAB_CURSOR" = 1 ] && GS_ARGS+=( --force-grab-cursor )
 
 # gamescope creates its private Wayland socket ($XDG_RUNTIME_DIR/$WAYLAND_DISPLAY)
 # and passes it to this inner launcher, which forwards ONLY that one socket into
@@ -82,7 +88,10 @@ exec "${GS_ARGS[@]}" -- /bin/sh -c '
         sleep 0.05
     done
     [ -S "$sock" ] || { echo "desktop-poc.sh: gamescope socket missing: $sock" >&2; exit 1; }
-    exec "$sup" --wayland-socket "$sock" "$@"
+    rc=0
+    "$sup" --wayland-socket "$sock" "$@" || rc=$?
+    echo "desktop-poc: guest exited with status $rc" >&2
+    exit "$rc"
 ' _ "$SUP" \
     --vcpus "$VCPUS" \
     --ram-mib "$RAM_MIB" \

@@ -152,6 +152,7 @@ def write_synthetic_etc(etc_dir, uid, gid):
     )
     (etc_dir / "hosts").write_text("127.0.0.1 localhost\n::1 localhost\n")
     (etc_dir / "hostname").write_text("sandbox\n")
+    (etc_dir / "machine-id").write_text("0123456789abcdef0123456789abcdef\n")
     (etc_dir / "nsswitch.conf").write_text("passwd: files\ngroup: files\nhosts: files\n")
     # Provide ld.so.cache if available on host so dynamic binaries find /usr/lib64 fast.
     host_ldcache = Path("/etc/ld.so.cache")
@@ -160,6 +161,12 @@ def write_synthetic_etc(etc_dir, uid, gid):
     host_localtime = Path("/etc/localtime")
     if host_localtime.is_file():
         shutil.copy2(host_localtime, etc_dir / "localtime")
+    host_os_release = Path("/etc/os-release")
+    if host_os_release.is_file():
+        shutil.copy2(host_os_release, etc_dir / "os-release")
+    host_fonts = Path("/etc/fonts")
+    if host_fonts.is_dir():
+        shutil.copytree(host_fonts, etc_dir / "fonts", symlinks=True, dirs_exist_ok=True)
 
 
 def prepare_guest_root(stage_dir, uid, gid, manifest_lines, mount_targets=()):
@@ -475,24 +482,25 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
             '    fi',
         ]
     lines += [
-        '    [ -n "$SOM_X11_PID" ] && kill "$SOM_X11_PID" 2>/dev/null || true',
-        '    [ -n "$SOM_WL_PID" ] && kill "$SOM_WL_PID" 2>/dev/null || true',
-        "    wait 2>/dev/null || true",
+        '    if [ -n "$SOM_X11_PID" ]; then kill "$SOM_X11_PID" 2>/dev/null || true; wait "$SOM_X11_PID" 2>/dev/null || true; fi',
+        '    if [ -n "$SOM_WL_PID" ]; then kill "$SOM_WL_PID" 2>/dev/null || true; wait "$SOM_WL_PID" 2>/dev/null || true; fi',
         '    exit "$rc"',
         "}",
         "trap cleanup EXIT INT TERM",
+        "mkdir -p /tmp/xdg-runtime && chmod 700 /tmp/xdg-runtime",
+        "export XDG_RUNTIME_DIR=/tmp/xdg-runtime",
     ]
     if use_sommelier:
         lines += [
             "/helpers/sommelier --parent --virtgpu-channel --enable-linux-dmabuf "
-            "--force-drm-device=/dev/dri/renderD128 --socket=wayland-0 &",
+            "--scale=1 --force-drm-device=/dev/dri/renderD128 --socket=wayland-0 &",
             "SOM_WL_PID=$!",
             "i=0",
-            'while [ ! -S "${XDG_RUNTIME_DIR:-/run}/wayland-0" ] && [ "$i" -lt 100 ]; do',
+            'while [ ! -S "$XDG_RUNTIME_DIR/wayland-0" ] && [ "$i" -lt 100 ]; do',
             "    i=$((i + 1))",
             "    sleep 0.05",
             "done",
-            'if [ ! -S "${XDG_RUNTIME_DIR:-/run}/wayland-0" ]; then',
+            'if [ ! -S "$XDG_RUNTIME_DIR/wayland-0" ]; then',
             '    echo "sandbox-vm: sommelier Wayland socket did not appear" >&2',
             "    exit 1",
             "fi",
@@ -501,7 +509,8 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
     if use_xwayland:
         lines += [
             f"/helpers/sommelier -X --virtgpu-channel --enable-linux-dmabuf "
-            f"--force-drm-device=/dev/dri/renderD128 --x-display=0 --no-clipboard-manager "
+            f"--scale=1 --only-client-can-exit-fullscreen --force-drm-device=/dev/dri/renderD128 "
+            f"--x-display=0 --no-clipboard-manager "
             f"--xwayland-path=/usr/bin/Xwayland{glamor_flag} -- /usr/bin/sleep infinity &",
             "SOM_X11_PID=$!",
             "i=0",
@@ -571,6 +580,8 @@ def main():
                    help="Host Proton directory (mounted via disposable fuse-overlayfs at /proton)")
     p.add_argument("--prefix-dir", default="",
                    help="Writable Proton/Wine compatdata directory mounted at /prefix")
+    p.add_argument("--prefix-lower", default="",
+                   help="Read-only Proton/Wine compatdata mounted via disposable fuse-overlayfs at /prefix (source untouched)")
     p.add_argument("--uid", type=int, default=1000)
     p.add_argument("--gid", type=int, default=1000)
     p.add_argument("--workdir", default="/")
@@ -662,9 +673,9 @@ def main():
         manifest = [
             "mount_ro=usr:/usr",
             "mount_ro=helpers:/helpers",
-            "tmpfs=/tmp:size=256M",
-            "tmpfs=/run:size=64M",
-            "tmpfs=/dev/shm:size=256M",
+            "tmpfs=/tmp:size=2G",
+            "tmpfs=/run:size=256M",
+            "tmpfs=/dev/shm:size=1G",
             f"uid={args.uid}",
             f"gid={args.gid}",
             f"workdir={args.workdir}",
@@ -711,7 +722,18 @@ def main():
             manifest.append("mount_rw=proton:/proton")
             extra_mount_targets.append("/proton")
 
-            if args.prefix_dir:
+            if args.prefix_lower:
+                pfx_lower = Path(args.prefix_lower).resolve()
+                if not pfx_lower.is_dir():
+                    fail(f"prefix-lower directory not found: {pfx_lower}")
+                pfx_rw = run_tmp / "prefix-rw"
+                pfx_work = run_tmp / "prefix-work"
+                pfx = run_tmp / "prefix-merged"
+                for d in (pfx_rw, pfx_work, pfx):
+                    d.mkdir(parents=True, exist_ok=True)
+                mount_fuse_overlay(pfx_lower, pfx_rw, pfx_work, pfx)
+                fuse_mounts.append(pfx)
+            elif args.prefix_dir:
                 pfx = Path(args.prefix_dir).resolve()
             elif args.capture_dir:
                 pfx = Path(args.capture_dir).resolve() / "compat"
@@ -748,17 +770,28 @@ def main():
             manifest.append("gpu_probe=/helpers/sandbox-vm-gpu-probe")
 
         # Default guest environment + user --env applied exclusively inside guest.
+        vk_icds = [
+            p for p in (
+                "/usr/share/vulkan/icd.d/virtio_icd.x86_64.json",
+                "/usr/share/vulkan/icd.d/virtio_icd.i686.json",
+            ) if os.path.isfile(p)
+        ] or ["/usr/share/vulkan/icd.d/virtio_icd.x86_64.json"]
         guest_env = [
             "PATH=/usr/bin:/bin",
             "HOME=/home/sandbox",
-            "XDG_CACHE_HOME=/tmp/cache",
+            "XDG_CACHE_HOME=/home/sandbox/.cache",
             "XDG_RUNTIME_DIR=/run",
-            "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.x86_64.json",
+            f"VK_DRIVER_FILES={':'.join(vk_icds)}",
         ]
+        if args.gpu_shm_mib > 0:
+            # VirGL is deliberately disabled; route OpenGL/EGL/Glamor via Zink -> Venus.
+            guest_env.append("MESA_LOADER_DRIVER_OVERRIDE=zink")
         if args.proton_dir:
             guest_env += [
                 "STEAM_COMPAT_DATA_PATH=/prefix",
                 "STEAM_COMPAT_CLIENT_INSTALL_PATH=/prefix",
+                "STEAM_COMPAT_INSTALL_PATH=/game",
+                "UMU_ID=umu-default",
                 "PROTON_USE_NTSYNC=1",
             ]
         guest_env.extend(args.env)
@@ -874,6 +907,8 @@ def main():
         except subprocess.TimeoutExpired:
             terminate_proc(vmm_proc)
         sys.exit(guest_rc)
+    except KeyboardInterrupt:
+        sys.exit(130)
     finally:
         terminate_proc(vmm_proc)
         if bridge is not None:

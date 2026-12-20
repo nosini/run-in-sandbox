@@ -31,21 +31,428 @@ printf 'vm_tools/sommelier/\n' > "$WORK/src/.git/info/sparse-checkout"
 git -C "$WORK/src" fetch --depth=1 --filter=blob:none origin "$SOMMELIER_COMMIT"
 git -C "$WORK/src" checkout -q FETCH_HEAD
 
-# libkrun 1.19.7 advertises VIRTIO_GPU_F_BLOB_ALIGNMENT (page size) and Linux
-# 7.x virtio-gpu enforces IS_ALIGNED(size, blob_alignment) in verify_blob().
-# Host Wayland compositors (e.g. gamescope/wlroots) send non-page-aligned shmem
-# fds like zwp_linux_dmabuf_feedback_v1 format_table and XKB keymaps; round
-# drm_rc_blob.size up to PAGE_SIZE so RESOURCE_CREATE_BLOB does not return EINVAL.
-python3 - "$WORK/src/vm_tools/sommelier/virtualization/virtgpu_channel.cc" <<'PY'
+# 1. libkrun 1.19.7 advertises VIRTIO_GPU_F_BLOB_ALIGNMENT (page size) and Linux
+#    7.x virtio-gpu enforces IS_ALIGNED(size, blob_alignment) in verify_blob().
+#    Host Wayland compositors (e.g. gamescope/wlroots) send non-page-aligned shmem
+#    fds like zwp_linux_dmabuf_feedback_v1 format_table and XKB keymaps; round
+#    drm_rc_blob.size up to PAGE_SIZE so RESOURCE_CREATE_BLOB does not return EINVAL.
+# 2. Strict xdg-shell compositors (wlroots/gamescope, Mutter) kill clients that
+#    commit a buffer on an xdg_surface before its initial configure has been
+#    received and acked ("xdg_surface has never been configured"). Defer buffer
+#    commits on newly created Xwayland xdg_surfaces until after the first ack.
+# 3. Packaged gamescope (3.16.x) ignores xdg_toplevel.set_fullscreen /
+#    set_maximized requests on --expose-wayland clients and never replies with a
+#    resized xdg_toplevel.configure(W, H), leaving X11 fullscreen games stuck at
+#    their initial windowed size (e.g. 1272x686 cropping a 1920x1080 frame).
+#    Resize the X11 window immediately to the output dimensions on non-Aura
+#    compositors (any subsequent compositor xdg_toplevel.configure still wins).
+python3 - "$WORK/src/vm_tools/sommelier" <<'PY'
 import sys
 from pathlib import Path
 
-p = Path(sys.argv[1])
-src = p.read_text()
-old = "  drm_rc_blob.size = size;\n"
-new = "  drm_rc_blob.size = size ? ((size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1)) : PAGE_SIZE;\n"
-assert src.count(old) == 1, f"unexpected virtgpu_channel.cc create_host_blob layout ({src.count(old)})"
-p.write_text(src.replace(old, new, 1))
+root = Path(sys.argv[1])
+
+def patch_once(rel_path: str, old: str, new: str) -> None:
+    p = root / rel_path
+    src = p.read_text()
+    n = src.count(old)
+    assert n == 1, f"{rel_path}: expected 1 match, found {n} for:\n{old!r}"
+    p.write_text(src.replace(old, new, 1))
+
+patch_once(
+    "virtualization/virtgpu_channel.cc",
+    "  drm_rc_blob.size = size;\n",
+    "  drm_rc_blob.size = size ? ((size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1)) : PAGE_SIZE;\n",
+)
+
+patch_once(
+    "sommelier-window.h",
+    "  struct xdg_surface* xdg_surface = nullptr;\n",
+    "  bool xdg_configured = false;\n"
+    "  bool deferred_commit = false;\n"
+    "  bool has_saved_geometry = false;\n"
+    "  int saved_x = 0;\n"
+    "  int saved_y = 0;\n"
+    "  int saved_width = 0;\n"
+    "  int saved_height = 0;\n"
+    "  struct xdg_surface* xdg_surface = nullptr;\n",
+)
+
+patch_once(
+    "sommelier.h",
+    "  struct wl_buffer* proxy_buffer;\n",
+    "  struct wl_buffer* proxy_buffer;\n"
+    "  struct wl_buffer* last_attached_buffer;\n"
+    "  bool detached_before_configure;\n",
+)
+
+patch_once(
+    "sommelier-window.cc",
+    "  if (window->managed && host_surface) {\n",
+    "  if (window->managed && host_surface &&\n"
+    "      (window->xdg_configured || window->pending_config.mask)) {\n",
+)
+
+patch_once(
+    "sommelier-window.cc",
+    "  if (window->xdg_surface) {\n"
+    "    xdg_surface_ack_configure(window->xdg_surface,\n"
+    "                              window->pending_config.serial);\n"
+    "  }\n",
+    "  if (window->xdg_surface) {\n"
+    "    xdg_surface_ack_configure(window->xdg_surface,\n"
+    "                              window->pending_config.serial);\n"
+    "    window->xdg_configured = true;\n"
+    "  }\n",
+)
+
+patch_once(
+    "sommelier-window.cc",
+    "    sl_configure_window(window);\n"
+    "    if (sl_process_pending_configure_acks(window, host_surface) &&\n"
+    "        host_surface) {\n"
+    "      wl_surface_commit(host_surface->proxy);\n"
+    "      if (host_surface->contents_width && host_surface->contents_height) {\n"
+    "        window->realized = 1;\n"
+    "      }\n"
+    "    }\n",
+    "    sl_configure_window(window);\n"
+    "    int acked = sl_process_pending_configure_acks(window, host_surface);\n"
+    "    if (host_surface && window->xdg_configured &&\n"
+    "        (acked || window->deferred_commit)) {\n"
+    "      if (host_surface->detached_before_configure) {\n"
+    "        if (host_surface->last_attached_buffer) {\n"
+    "          wl_surface_attach(host_surface->proxy,\n"
+    "                            host_surface->last_attached_buffer,\n"
+    "                            host_surface->contents_x_offset,\n"
+    "                            host_surface->contents_y_offset);\n"
+    "        }\n"
+    "        host_surface->detached_before_configure = false;\n"
+    "      }\n"
+    "      window->deferred_commit = false;\n"
+    "      wl_surface_commit(host_surface->proxy);\n"
+    "      if (host_surface->contents_width && host_surface->contents_height) {\n"
+    "        window->realized = 1;\n"
+    "      }\n"
+    "    }\n",
+)
+
+patch_once(
+    "sommelier-window.cc",
+    "    if (window->xdg_surface) {\n"
+    "      xdg_surface_destroy(window->xdg_surface);\n"
+    "      window->xdg_surface = nullptr;\n"
+    "    }\n"
+    "    window->realized = 0;\n",
+    "    if (window->xdg_surface) {\n"
+    "      xdg_surface_destroy(window->xdg_surface);\n"
+    "      window->xdg_surface = nullptr;\n"
+    "    }\n"
+    "    window->xdg_configured = false;\n"
+    "    window->deferred_commit = false;\n"
+    "    window->realized = 0;\n",
+)
+
+patch_once(
+    "sommelier-window.cc",
+    "  if (!window->xdg_surface) {\n"
+    "    window->xdg_surface = xdg_wm_base_get_xdg_surface(ctx->xdg_shell->internal,\n"
+    "                                                      host_surface->proxy);\n"
+    "    xdg_surface_add_listener(window->xdg_surface,\n"
+    "                             &sl_internal_xdg_surface_listener, window);\n"
+    "  }\n",
+    "  bool created_xdg_surface = false;\n"
+    "  if (!window->xdg_surface) {\n"
+    "    window->xdg_surface = xdg_wm_base_get_xdg_surface(ctx->xdg_shell->internal,\n"
+    "                                                      host_surface->proxy);\n"
+    "    xdg_surface_add_listener(window->xdg_surface,\n"
+    "                             &sl_internal_xdg_surface_listener, window);\n"
+    "    window->xdg_configured = false;\n"
+    "    window->deferred_commit = false;\n"
+    "    created_xdg_surface = true;\n"
+    "  }\n",
+)
+
+patch_once(
+    "sommelier-window.cc",
+    "  // Drain all satisfiable pending configures before committing so the host\n",
+    "  if (created_xdg_surface) {\n"
+    "    if (host_surface->last_attached_buffer) {\n"
+    "      wl_surface_attach(host_surface->proxy, nullptr, 0, 0);\n"
+    "      host_surface->detached_before_configure = true;\n"
+    "      window->deferred_commit = true;\n"
+    "    }\n"
+    "    wl_surface_commit(host_surface->proxy);\n"
+    "    return;\n"
+    "  }\n"
+    "  if (!window->xdg_configured) {\n"
+    "    return;\n"
+    "  }\n\n"
+    "  // Drain all satisfiable pending configures before committing so the host\n",
+)
+
+patch_once(
+    "sommelier.cc",
+    "  window->border_width = 0;\n"
+    "  sl_adjust_window_size_for_screen_size(window);\n",
+    "  window->border_width = 0;\n"
+    "  if (!ctx->aura_shell && (window->fullscreen || window->maximized)) {\n"
+    "    const sl_host_output* output =\n"
+    "        ctx->host_outputs.empty() ? nullptr : ctx->host_outputs[0];\n"
+    "    if (output && output->virt_rotated_width > 0 &&\n"
+    "        output->virt_rotated_height > 0) {\n"
+    "      window->x = output->virt_x;\n"
+    "      window->y = output->virt_y;\n"
+    "      window->width = output->virt_rotated_width;\n"
+    "      window->height = output->virt_rotated_height;\n"
+    "    } else {\n"
+    "      window->x = 0;\n"
+    "      window->y = 0;\n"
+    "      window->width = ctx->screen->width_in_pixels;\n"
+    "      window->height = ctx->screen->height_in_pixels;\n"
+    "    }\n"
+    "  }\n"
+    "  sl_adjust_window_size_for_screen_size(window);\n",
+)
+
+patch_once(
+    "sommelier.cc",
+    "      xdg_surface_ack_configure(window->xdg_surface,\n"
+    "                                window->pending_config.serial);\n"
+    "      window->pending_config.serial = 0;\n",
+    "      xdg_surface_ack_configure(window->xdg_surface,\n"
+    "                                window->pending_config.serial);\n"
+    "      window->xdg_configured = true;\n"
+    "      window->pending_config.serial = 0;\n",
+)
+
+patch_once(
+    "sommelier.cc",
+    "      xdg_surface_ack_configure(window->xdg_surface,\n"
+    "                                window->next_config.serial);\n"
+    "      window->next_config.serial = 0;\n",
+    "      xdg_surface_ack_configure(window->xdg_surface,\n"
+    "                                window->next_config.serial);\n"
+    "      window->xdg_configured = true;\n"
+    "      window->next_config.serial = 0;\n",
+)
+
+patch_once(
+    "sommelier.cc",
+    "void sl_handle_client_message(struct sl_context* ctx,\n",
+    "static void sl_apply_local_fullscreen_geometry(struct sl_context* ctx,\n"
+    "                                               struct sl_window* window,\n"
+    "                                               bool fill) {\n"
+    "  if (ctx->aura_shell || !window->managed) {\n"
+    "    return;\n"
+    "  }\n"
+    "  if (fill) {\n"
+    "    if (!window->has_saved_geometry) {\n"
+    "      window->saved_x = window->x;\n"
+    "      window->saved_y = window->y;\n"
+    "      window->saved_width = window->width;\n"
+    "      window->saved_height = window->height;\n"
+    "      window->has_saved_geometry = true;\n"
+    "    }\n"
+    "    int32_t target_x = 0;\n"
+    "    int32_t target_y = 0;\n"
+    "    int32_t target_w = ctx->screen->width_in_pixels;\n"
+    "    int32_t target_h = ctx->screen->height_in_pixels;\n"
+    "    const sl_host_output* output =\n"
+    "        window->paired_surface ? window->paired_surface->output.get() : nullptr;\n"
+    "    if (!output && !ctx->host_outputs.empty()) {\n"
+    "      output = ctx->host_outputs[0];\n"
+    "    }\n"
+    "    if (output && output->virt_rotated_width > 0 &&\n"
+    "        output->virt_rotated_height > 0) {\n"
+    "      target_x = output->virt_x;\n"
+    "      target_y = output->virt_y;\n"
+    "      target_w = output->virt_rotated_width;\n"
+    "      target_h = output->virt_rotated_height;\n"
+    "    }\n"
+    "    window->x = target_x;\n"
+    "    window->y = target_y;\n"
+    "    window->width = target_w;\n"
+    "    window->height = target_h;\n"
+    "    window->border_width = 0;\n"
+    "  } else if (window->has_saved_geometry) {\n"
+    "    window->x = window->saved_x;\n"
+    "    window->y = window->saved_y;\n"
+    "    window->width = window->saved_width;\n"
+    "    window->height = window->saved_height;\n"
+    "    window->has_saved_geometry = false;\n"
+    "  }\n"
+    "  if (window->frame_id != XCB_WINDOW_NONE) {\n"
+    "    uint32_t frame_values[5] = {\n"
+    "        static_cast<uint32_t>(window->x),\n"
+    "        static_cast<uint32_t>(window->y),\n"
+    "        static_cast<uint32_t>(window->width),\n"
+    "        static_cast<uint32_t>(window->height),\n"
+    "        static_cast<uint32_t>(window->border_width),\n"
+    "    };\n"
+    "    xcb()->configure_window(\n"
+    "        ctx->connection, window->frame_id,\n"
+    "        XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH |\n"
+    "            XCB_CONFIG_WINDOW_HEIGHT | XCB_CONFIG_WINDOW_BORDER_WIDTH,\n"
+    "        frame_values);\n"
+    "    uint32_t child_values[5] = {\n"
+    "        0,\n"
+    "        0,\n"
+    "        static_cast<uint32_t>(window->width),\n"
+    "        static_cast<uint32_t>(window->height),\n"
+    "        static_cast<uint32_t>(window->border_width),\n"
+    "    };\n"
+    "    xcb()->configure_window(\n"
+    "        ctx->connection, window->id,\n"
+    "        XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH |\n"
+    "            XCB_CONFIG_WINDOW_HEIGHT | XCB_CONFIG_WINDOW_BORDER_WIDTH,\n"
+    "        child_values);\n"
+    "    sl_send_configure_notify(window);\n"
+    "  }\n"
+    "  uint32_t states[4];\n"
+    "  int state_idx = 0;\n"
+    "  if (window->fullscreen) {\n"
+    "    states[state_idx++] = ctx->atoms[ATOM_NET_WM_STATE_FULLSCREEN].value;\n"
+    "  }\n"
+    "  if (window->maximized) {\n"
+    "    states[state_idx++] = ctx->atoms[ATOM_NET_WM_STATE_MAXIMIZED_VERT].value;\n"
+    "    states[state_idx++] = ctx->atoms[ATOM_NET_WM_STATE_MAXIMIZED_HORZ].value;\n"
+    "  }\n"
+    "  if (window->activated) {\n"
+    "    states[state_idx++] = ctx->atoms[ATOM_NET_WM_STATE_FOCUSED].value;\n"
+    "  }\n"
+    "  xcb()->change_property(ctx->connection, XCB_PROP_MODE_REPLACE, window->id,\n"
+    "                         ctx->atoms[ATOM_NET_WM_STATE].value, XCB_ATOM_ATOM, 32,\n"
+    "                         state_idx, states);\n"
+    "}\n\n"
+    "void sl_handle_client_message(struct sl_context* ctx,\n",
+)
+
+patch_once(
+    "sommelier.cc",
+    "            if (window->xdg_toplevel && !window->iconified) {\n"
+    "              xdg_toplevel_set_fullscreen(window->xdg_toplevel, nullptr);\n"
+    "            } else {\n"
+    "              window->pending_fullscreen_change = true;\n"
+    "            }\n",
+    "            if (window->xdg_toplevel && !window->iconified) {\n"
+    "              xdg_toplevel_set_fullscreen(window->xdg_toplevel, nullptr);\n"
+    "            } else {\n"
+    "              window->pending_fullscreen_change = true;\n"
+    "            }\n"
+    "            sl_apply_local_fullscreen_geometry(ctx, window, true);\n",
+)
+
+patch_once(
+    "sommelier.cc",
+    "            if (window->xdg_toplevel && !window->iconified) {\n"
+    "              xdg_toplevel_unset_fullscreen(window->xdg_toplevel);\n"
+    "            } else {\n"
+    "              window->pending_fullscreen_change = true;\n"
+    "            }\n",
+    "            if (window->xdg_toplevel && !window->iconified) {\n"
+    "              xdg_toplevel_unset_fullscreen(window->xdg_toplevel);\n"
+    "            } else {\n"
+    "              window->pending_fullscreen_change = true;\n"
+    "            }\n"
+    "            sl_apply_local_fullscreen_geometry(ctx, window, window->maximized);\n",
+)
+
+patch_once(
+    "sommelier.cc",
+    "          if (window->xdg_toplevel && !window->iconified) {\n"
+    "            xdg_toplevel_set_maximized(window->xdg_toplevel);\n"
+    "          } else {\n"
+    "            window->pending_maximized_change = true;\n"
+    "          }\n",
+    "          if (window->xdg_toplevel && !window->iconified) {\n"
+    "            xdg_toplevel_set_maximized(window->xdg_toplevel);\n"
+    "          } else {\n"
+    "            window->pending_maximized_change = true;\n"
+    "          }\n"
+    "          sl_apply_local_fullscreen_geometry(ctx, window, true);\n",
+)
+
+patch_once(
+    "sommelier.cc",
+    "          if (window->xdg_toplevel && !window->iconified) {\n"
+    "            xdg_toplevel_unset_maximized(window->xdg_toplevel);\n"
+    "          } else {\n"
+    "            window->pending_maximized_change = true;\n"
+    "          }\n",
+    "          if (window->xdg_toplevel && !window->iconified) {\n"
+    "            xdg_toplevel_unset_maximized(window->xdg_toplevel);\n"
+    "          } else {\n"
+    "            window->pending_maximized_change = true;\n"
+    "          }\n"
+    "          sl_apply_local_fullscreen_geometry(ctx, window, window->fullscreen);\n",
+)
+
+patch_once(
+    "compositor/sommelier-compositor.cc",
+    "static void sl_output_buffer_destroy(struct sl_output_buffer* buffer) {\n"
+    "  wl_buffer_destroy(buffer->internal);\n",
+    "static void sl_output_buffer_destroy(struct sl_output_buffer* buffer) {\n"
+    "  if (buffer->surface && buffer->surface->last_attached_buffer == buffer->internal) {\n"
+    "    buffer->surface->last_attached_buffer = nullptr;\n"
+    "  }\n"
+    "  wl_buffer_destroy(buffer->internal);\n",
+)
+
+patch_once(
+    "compositor/sommelier-compositor.cc",
+    "  if (host->current_buffer) {\n"
+    "    assert(host->current_buffer->internal);\n"
+    "    wl_surface_attach(host->proxy, host->current_buffer->internal, x, y);\n"
+    "  } else {\n"
+    "    wl_surface_attach(host->proxy, buffer_proxy, x, y);\n"
+    "  }\n",
+    "  if (host->current_buffer) {\n"
+    "    assert(host->current_buffer->internal);\n"
+    "    host->last_attached_buffer = host->current_buffer->internal;\n"
+    "    wl_surface_attach(host->proxy, host->current_buffer->internal, x, y);\n"
+    "  } else {\n"
+    "    host->last_attached_buffer = buffer_proxy;\n"
+    "    wl_surface_attach(host->proxy, buffer_proxy, x, y);\n"
+    "  }\n"
+    "  host->detached_before_configure = false;\n",
+)
+
+patch_once(
+    "compositor/sommelier-compositor.cc",
+    "        if (window->xdg_surface) {\n"
+    "          wl_surface_commit(host->proxy);\n"
+    "          if (host->contents_width && host->contents_height) {\n"
+    "            window->realized = 1;\n"
+    "          }\n"
+    "        }\n",
+    "        if (window->xdg_surface) {\n"
+    "          if (window->xdg_configured) {\n"
+    "            if (host->detached_before_configure) {\n"
+    "              if (host->last_attached_buffer) {\n"
+    "                wl_surface_attach(host->proxy, host->last_attached_buffer,\n"
+    "                                  host->contents_x_offset,\n"
+    "                                  host->contents_y_offset);\n"
+    "              }\n"
+    "              host->detached_before_configure = false;\n"
+    "            }\n"
+    "            wl_surface_commit(host->proxy);\n"
+    "            if (host->contents_width && host->contents_height) {\n"
+    "              window->realized = 1;\n"
+    "            }\n"
+    "          } else {\n"
+    "            window->deferred_commit = true;\n"
+    "          }\n"
+    "        }\n",
+)
+
+patch_once(
+    "compositor/sommelier-compositor.cc",
+    "  host_surface->proxy_buffer = nullptr;\n",
+    "  host_surface->proxy_buffer = nullptr;\n"
+    "  host_surface->last_attached_buffer = nullptr;\n"
+    "  host_surface->detached_before_configure = false;\n",
+)
 PY
 
 WL_CFLAGS="$(pkg-config --cflags wayland-client | xargs)"
