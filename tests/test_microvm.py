@@ -469,6 +469,9 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
                 (["--microvm", "--host-x11"], "--microvm cannot be combined with --host-x11"),
                 (["--microvm", "--wayland-x11"], "--microvm does not support --wayland-x11"),
                 (["--microvm", "--vm-memory", "abc"], "--vm-memory must be"),
+                (["--microvm", "--vm-memory", "256M"], "--vm-memory must be at least 512M"),
+                (["--microvm", "--vm-memory", "2048G"], "--vm-memory must be at most 1024G"),
+                (["--microvm", "--vm-memory", "999999999999999999999G"], "--vm-memory must be at most 1024G"),
                 (["--microvm", "--vm-cpus", "0"], "--vm-cpus must be"),
             ]
             for flags, expected in cases:
@@ -478,6 +481,20 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
                 )
                 self.assertNotEqual(r.returncode, 0, f"expected failure for {flags}")
                 self.assertIn(expected, r.stderr)
+
+            # Align dialog and prefs_save bounds (512M..1024G).
+            dialog = load_script("sandbox_game_dialog_bounds", ROOT / "sandbox-game-dialog")
+            self.assertIsNotNone(dialog.vm_memory_error("256M"))
+            self.assertIsNotNone(dialog.vm_memory_error("2048G"))
+            self.assertIsNone(dialog.vm_memory_error("512M"))
+            self.assertIsNone(dialog.vm_memory_error("1024G"))
+            for bad_mem in ("256M", "2048G"):
+                r = subprocess.run(
+                    ["bash", "-c", f'. "{SANDBOX_LIB}"; NAME=gmem; prefs_save'],
+                    input=json.dumps({"scope": "game", "vm_memory": bad_mem}),
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(r.returncode, 0, f"prefs_save should reject {bad_mem}")
 
             # SANDBOX_GPU_CARD=1 and SANDBOX_SEPARATE_UID=1/systemd refusals.
             for k, v, expected in (
@@ -494,10 +511,97 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn(expected, r.stderr)
 
-            # --check prints a microvm status line.
+            # --check prints a microvm status line and recognizes isolation=microvm
+            # satisfying require=audio when no sandbox-pulse socket exists.
+            (base / "cfg" / "sandbox-game" / "games").mkdir(parents=True, exist_ok=True)
+            (base / "cfg" / "sandbox-game" / "games" / "mvmgame").write_text(
+                "isolation=microvm\nrequire=audio\n"
+            )
+            (base / "cfg" / "sandbox-game" / "defaults").write_text("require=audio\n")
+            (base / "cfg" / "sandbox-game" / "games" / "mvm2").write_text("isolation=microvm\n")
             chk = subprocess.run([str(SANDBOX_GAME), "--check"], env=env,
                                  capture_output=True, text=True, timeout=15)
             self.assertRegex(chk.stdout, r"(?m)^\s*(ok|--)\s+microvm\s+--microvm ")
+            self.assertRegex(chk.stdout, r"(?m)^\s*ok\s+require\s+mvmgame: audio$")
+            self.assertRegex(chk.stdout, r"(?m)^\s*ok\s+require\s+mvm2: audio$")
+
+    def test_microvm_net_passes_lan_rules_and_lan_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # Local copy of sandbox-game alongside a stub microvm/sandbox-vm-supervisor.
+            bindir = base / "repo"
+            bindir.mkdir()
+            (bindir / "microvm").mkdir()
+            sg = bindir / "sandbox-game"
+            src = SANDBOX_GAME.read_text()
+            # Stub host-only hardware/device prereqs unavailable in the test container.
+            for needle in (
+                'if [ ! -c /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then',
+                'if [ ! -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then',
+                'if [ ! -x /usr/libexec/virgl_render_server ]; then',
+                'if [ ! -e "$VIRTIO_ICD" ]; then',
+            ):
+                self.assertIn(needle, src)
+                src = src.replace(needle, 'if false; then', 1)
+            sg.write_text(src)
+            sg.chmod(0o755)
+            for helper_name in ("sandbox-game-lib", "sandbox-landlock", "sandbox-seccomp"):
+                (bindir / helper_name).symlink_to(ROOT / helper_name)
+            args_out = base / "sup-args.json"
+            sup = bindir / "microvm" / "sandbox-vm-supervisor"
+            sup.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "with open(os.environ['OUT_ARGS'], 'w') as f:\n"
+                "    json.dump(sys.argv[1:], f)\n"
+            )
+            sup.chmod(0o755)
+
+            stubs = base / "stubs"
+            stubs.mkdir()
+            for tool in ("pasta", "passt", "ip", "bwrap", "fuse-overlayfs"):
+                p = stubs / tool
+                p.write_text("#!/bin/sh\nexit 0\n")
+                p.chmod(0o755)
+
+            gdir = base / "game"
+            gdir.mkdir()
+            env = os.environ.copy()
+            env["HOME"] = str(base / "home")
+            env["XDG_CONFIG_HOME"] = str(base / "cfg")
+            env["XDG_RUNTIME_DIR"] = str(base / "rt")
+            env["PATH"] = f"{stubs}:{env.get('PATH', '')}"
+            env["OUT_ARGS"] = str(args_out)
+            (base / "home").mkdir()
+            (base / "rt").mkdir(mode=0o700)
+
+            def run_case(extra_flags):
+                if args_out.exists():
+                    args_out.unlink()
+                r = subprocess.run(
+                    [str(sg), "--microvm", "--headless", "--name", "nettest", *extra_flags, str(gdir), "/bin/true"],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(r.returncode, 0, f"flags={extra_flags}\nstderr={r.stderr}")
+                return json.loads(args_out.read_text())
+
+            # Plain --net: empty LAN rules, no --net-lan.
+            argv1 = run_case(["--net"])
+            self.assertIn("--net", argv1)
+            self.assertNotIn("--net-lan", argv1)
+            self.assertEqual(argv1[argv1.index("--net-allow-lan") + 1], "[]")
+
+            # --net --allow-lan: passes JSON rules, still no --net-lan.
+            argv2 = run_case(["--net", "--allow-lan", "192.168.1.5:443/tcp"])
+            self.assertNotIn("--net-lan", argv2)
+            self.assertEqual(
+                json.loads(argv2[argv2.index("--net-allow-lan") + 1]),
+                [["192.168.1.5/32", "tcp", "443"]],
+            )
+
+            # --net --lan: appends --net-lan.
+            argv3 = run_case(["--net", "--lan"])
+            self.assertIn("--net-lan", argv3)
 
     def test_fuse_mountpoint_detection_and_unmount_fallback(self):
         from unittest import mock

@@ -1487,6 +1487,10 @@ assert all(word in {"launch_with", "display", "x11_backend", "isolation", "proto
            for word in values.get("inherit", "").split(",") if word)
 assert re.fullmatch(r"(?:[0-9]{17,20})?", values.get("discord_app_id", ""))
 assert re.fullmatch(r"(?:[1-9][0-9]*[MGmg]?)?", values.get("vm_memory", ""))
+if values.get("vm_memory"):
+    _m = re.fullmatch(r"([1-9][0-9]*)([MGmg])?", values["vm_memory"])
+    _mib = int(_m.group(1)) * (1024 if (_m.group(2) or "M").upper() == "G" else 1)
+    assert 512 <= _mib <= 1048576
 assert re.fullmatch(r"(?:[1-9][0-9]*)?", values.get("vm_cpus", ""))
 if values.get("vm_cpus"):
     assert 1 <= int(values["vm_cpus"]) <= 255

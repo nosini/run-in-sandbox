@@ -288,6 +288,8 @@ def vm_memory_error(text):
     mib = amount * 1024 if unit == "G" else amount
     if mib < 512:
         return f"MicroVM memory must be at least 512M: {text}"
+    if mib > 1048576:
+        return f"MicroVM memory must be at most 1024G: {text}"
     return None
 
 

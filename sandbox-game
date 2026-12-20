@@ -1425,13 +1425,13 @@ check_host() {
         [ "$filter_status" != 2 ] || continue  # a configuration error, already reported
         all="$(NAME="$name" cfg_get require "")"
         [ -n "$all" ] || continue
-        [ -z "$name" ] || [ "$own_security" = 1 ] || file_get "$file" require >/dev/null || continue
+        [ -z "$name" ] || [ "$own_security" = 1 ] || file_get "$file" require >/dev/null || file_get "$file" isolation >/dev/null || continue
         if ! parse_requirements "$all" 2>/dev/null; then
             _check_line '!!' preferences "${name:-defaults}: unknown requirement in '$all'"
         else
             # Only stdout lists unmet protections. Helpers' warnings remain on
             # stderr and do not turn a satisfied requirement into a refusal.
-            out="$(NAME="$name"; security_prefs && requirement_failures $R_REQUIRE)"
+            out="$(NAME="$name"; MICROVM=0; [ "$(cfg_isolation)" != microvm ] || MICROVM=1; security_prefs && requirement_failures $R_REQUIRE)"
             if [ "$filter_status" != 0 ] && [[ " $R_REQUIRE " == *" seccomp "* ]]; then
                 out+="${out:+$'\n'}seccomp: the selected filter cannot be built"
             fi
@@ -1806,12 +1806,17 @@ case "$X11_BACKEND" in gamescope|satellite) ;; *)
 if [ -n "$VM_MEMORY" ]; then
     if [[ "$VM_MEMORY" =~ ^([1-9][0-9]*)([MGmg])?$ ]]; then
         _vm_amt="${BASH_REMATCH[1]}"; _vm_unit="${BASH_REMATCH[2]:-M}"
+        if [ "${#_vm_amt}" -gt 7 ]; then
+            echo "--vm-memory must be at most 1024G (got: $VM_MEMORY)" >&2; exit 1
+        fi
         case "$_vm_unit" in
             G|g) VM_MEMORY_MIB=$(( _vm_amt * 1024 )) ;;
             *)   VM_MEMORY_MIB=$_vm_amt ;;
         esac
         [ "$VM_MEMORY_MIB" -ge 512 ] || {
             echo "--vm-memory must be at least 512M (got: $VM_MEMORY)" >&2; exit 1; }
+        [ "$VM_MEMORY_MIB" -le 1048576 ] || {
+            echo "--vm-memory must be at most 1024G (got: $VM_MEMORY)" >&2; exit 1; }
     else
         echo "--vm-memory must be a size such as 16G or 8192M (got: $VM_MEMORY)" >&2; exit 1
     fi
@@ -1823,8 +1828,6 @@ if [ -n "$VM_CPUS" ]; then
         echo "--vm-cpus must be an integer between 1 and 255 (got: $VM_CPUS)" >&2; exit 1
     fi
 fi
-[ "$MICROVM" = 0 ] || [ "$WAYLAND_X11" = 0 ] || {
-    echo "--microvm does not support --wayland-x11 split display" >&2; exit 1; }
 [ "$MICROVM" = 0 ] || [ "$HOST_X11" = 0 ] || {
     echo "--microvm cannot be combined with --host-x11" >&2; exit 1; }
 # Split display is private X11 with the desktop's Wayland for the game, set
@@ -5131,9 +5134,9 @@ if [ "$MICROVM" = 1 ]; then
             --net-pasta-bin "$PASTA_BIN"
             --net-pasta-pidfile "$PASTA_PID"
             --net-dns-addr "$DNS_ADDR"
-            --net-allow-lan "$ALLOW_LAN_JSON"
+            --net-allow-lan "$LAN_RULES"
         )
-        [ "$LAN" = 0 ] || MVM_CMD+=( --net-lan )
+        [ "$LAN_ALL" = 0 ] || MVM_CMD+=( --net-lan )
     fi
     [ ! -s "$CAP/machine-id" ] || MVM_CMD+=( --machine-id-file "$CAP/machine-id" )
     MVM_HOSTS_TMP=""
