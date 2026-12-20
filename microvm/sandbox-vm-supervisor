@@ -409,7 +409,7 @@ class ControlSeqpacketBridge:
                     arr = array.array("i")
                     arr.frombytes(raw[:len(raw) - len(raw) % arr.itemsize])
                     fds.extend(arr)
-            if (not data and not fds) or (flags & socket.MSG_CTRUNC):
+            if (not data and not fds) or (flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC)):
                 return False
             out_anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))] if fds else []
             dst.setblocking(True)
@@ -539,15 +539,23 @@ def prepare_guest_root(stage_dir, uid, gid, manifest_lines, mount_targets=(),
     )
 
 
-def compile_venus_seccomp(repo_root, out_path):
+def compile_seccomp(repo_root, mode_flag, out_path):
     seccomp_tool = repo_root / "sandbox-seccomp"
     if not seccomp_tool.is_file():
         fail(f"missing {seccomp_tool}")
-    res = subprocess.run([str(seccomp_tool), "--venus"],
+    res = subprocess.run([str(seccomp_tool), mode_flag],
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if res.returncode != 0:
-        fail(f"sandbox-seccomp --venus failed: {res.stderr.decode(errors='replace').strip()}")
+        fail(f"sandbox-seccomp {mode_flag} failed: {res.stderr.decode(errors='replace').strip()}")
     out_path.write_bytes(res.stdout)
+
+
+def compile_venus_seccomp(repo_root, out_path):
+    compile_seccomp(repo_root, "--venus", out_path)
+
+
+def compile_vmm_seccomp(repo_root, out_path):
+    compile_seccomp(repo_root, "--vmm", out_path)
 
 
 def start_confined_render_server(repo_root, rs_sock_fd, cache_dir, seccomp_bpf,
@@ -565,6 +573,8 @@ def start_confined_render_server(repo_root, rs_sock_fd, cache_dir, seccomp_bpf,
     bwrap_cmd = [
         "bwrap",
         "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
         "--die-with-parent",
         "--new-session",
         "--ro-bind", "/usr", "/usr",
@@ -653,13 +663,28 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
                        ro_binds, rw_root, rw_binds, ctrl_sock, wayland_sock,
                        vmm_xdg_dir, vcpus, ram_mib, gpu_shm_mib, rs_vmm_fd, log_level,
                        pulse_sock=None, discord_sock=None, attach_dir=None, attach_sock=None,
-                       net_vmm_fd=-1, net_mac=""):
+                       net_vmm_fd=-1, net_mac="", seccomp_bpf=None):
     landlock = str(repo_root / "sandbox-landlock")
     if not os.path.exists("/dev/kvm"):
         fail("/dev/kvm is not available")
 
+    # Mount VMM staging paths under a dedicated /run/vm prefix instead of their
+    # host /tmp paths so Landlock's --rw /tmp never overrides --ro rules on
+    # stage_root, rw_root, vmm_xdg_dir, or read-only virtiofs shares.
+    vmm_root = "/run/vm/root"
+    vmm_rw = "/run/vm/rw"
+    vmm_xdg = "/run/vm/xdg"
+    vmm_ctrl_sock = "/run/vm/ctrl.sock"
+    vmm_kernel = "/run/vm/vmlinuz"
+    vmm_initramfs = "/run/vm/initramfs.cpio.gz"
+    vmm_exec = "/run/vm/sandbox-vm"
+    vmm_pulse_sock = "/run/vm/pulse.sock"
+    vmm_discord_sock = "/run/vm/discord.sock"
+    vmm_attach_dir = "/run/vm/attach"
+
     # VMM confinement domain:
-    # - --unshare-net (always offline in VMM netns; TSI disabled in sandbox-vm)
+    # - --unshare-all --unshare-user --disable-userns --new-session (offline
+    #   netns, isolated PID namespace, no nested userns, no host ctty)
     # - --unix-connect-only so writable virtiofs shares do NOT grant socket connect
     # - Private non-writable XDG_RUNTIME_DIR containing ONLY the single permitted
     #   Wayland socket (if any), so libkrun's default PipeWire channel has no
@@ -670,10 +695,11 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
     #   x86_64 libkrun's 11-IRQ virtio-mmio budget (IRQs 5..15).
     bwrap_cmd = [
         "bwrap",
-        "--unshare-net",
-        "--unshare-ipc",
-        "--unshare-uts",
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
         "--die-with-parent",
+        "--new-session",
         "--ro-bind", "/usr", "/usr",
         "--symlink", "usr/lib", "/lib",
         "--symlink", "usr/lib64", "/lib64",
@@ -684,13 +710,15 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
         "--dev-bind", "/dev/kvm", "/dev/kvm",
         "--tmpfs", "/tmp",
         "--tmpfs", "/etc",
+        "--tmpfs", "/run",
+        "--dir", "/run/vm",
         "--ro-bind", landlock, "/sandbox-landlock",
-        "--ro-bind", str(kernel_path), str(kernel_path),
-        "--ro-bind", str(initramfs_path), str(initramfs_path),
-        "--ro-bind", str(vmm_bin), str(vmm_bin),
-        "--ro-bind", str(stage_root), str(stage_root),
-        "--ro-bind", str(vmm_xdg_dir), str(vmm_xdg_dir),
-        "--ro-bind", str(ctrl_sock), str(ctrl_sock),
+        "--ro-bind", str(kernel_path), vmm_kernel,
+        "--ro-bind", str(initramfs_path), vmm_initramfs,
+        "--ro-bind", str(vmm_bin), vmm_exec,
+        "--ro-bind", str(stage_root), vmm_root,
+        "--ro-bind", str(vmm_xdg_dir), vmm_xdg,
+        "--ro-bind", str(ctrl_sock), vmm_ctrl_sock,
     ]
     if os.path.isfile("/etc/ld.so.cache"):
         bwrap_cmd += ["--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache"]
@@ -702,86 +730,109 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
         "--ro", "/usr",
         "--ro", "/etc",
         "--ro", "/proc",
+        "--ro", "/sandbox-landlock",
         "--rw", "/tmp",
         "--rw", "/dev/null",
         "--rw", "/dev/zero",
         "--rw", "/dev/urandom",
         "--rw", "/dev/kvm",
-        "--ro", str(kernel_path),
-        "--ro", str(initramfs_path),
-        "--ro", str(vmm_bin),
-        "--ro", str(stage_root),
-        "--ro", str(vmm_xdg_dir),
-        "--unix-connect", str(ctrl_sock),
+        "--ro", vmm_kernel,
+        "--ro", vmm_initramfs,
+        "--ro", vmm_exec,
+        "--ro", vmm_root,
+        "--ro", vmm_xdg,
+        "--unix-connect", vmm_ctrl_sock,
     ]
 
     vmm_args = [
-        str(vmm_bin),
-        "--kernel", str(kernel_path),
-        "--initramfs", str(initramfs_path),
+        vmm_exec,
+        "--kernel", vmm_kernel,
+        "--initramfs", vmm_initramfs,
         "--vcpus", str(vcpus),
         "--ram-mib", str(ram_mib),
-        "--root", str(stage_root),
-        "--vsock-port", f"{CTRL_VSOCK_PORT}:{ctrl_sock}",
+        "--root", vmm_root,
+        "--vsock-port", f"{CTRL_VSOCK_PORT}:{vmm_ctrl_sock}",
         "--log-level", str(log_level),
     ]
 
+    stage_root_str = str(stage_root)
     for host_path, stage_mount in ro_binds:
-        bwrap_cmd += ["--ro-bind", host_path, stage_mount]
-        ll_cmd += ["--ro", stage_mount]
+        rel = os.path.relpath(str(stage_mount), stage_root_str)
+        if rel in (".", "..") or rel.startswith("../") or os.path.isabs(rel):
+            fail(f"invalid RO stage mount path: {stage_mount!r}", 2)
+        vmm_stage_mount = f"{vmm_root}/{rel}"
+        bwrap_cmd += ["--ro-bind", host_path, vmm_stage_mount]
+        ll_cmd += ["--ro", vmm_stage_mount]
 
     if rw_binds:
-        bwrap_cmd += ["--ro-bind", str(rw_root), str(rw_root)]
-        ll_cmd += ["--ro", str(rw_root)]
+        bwrap_cmd += ["--ro-bind", str(rw_root), vmm_rw]
+        ll_cmd += ["--ro", vmm_rw]
+        rw_root_str = str(rw_root)
         for host_path, rw_mount in rw_binds:
-            bwrap_cmd += ["--bind", host_path, rw_mount]
-            ll_cmd += ["--rw", rw_mount]
-        vmm_args += ["--share-rw", f"rw:{rw_root}"]
+            rel = os.path.relpath(str(rw_mount), rw_root_str)
+            if rel in (".", "..") or rel.startswith("../") or os.path.isabs(rel):
+                fail(f"invalid RW stage mount path: {rw_mount!r}", 2)
+            vmm_rw_mount = f"{vmm_rw}/{rel}"
+            bwrap_cmd += ["--bind", host_path, vmm_rw_mount]
+            ll_cmd += ["--rw", vmm_rw_mount]
+        vmm_args += ["--share-rw", f"rw:{vmm_rw}"]
 
     vmm_env = {
         "PATH": "/usr/bin:/bin",
         "HOME": "/tmp",
-        "XDG_RUNTIME_DIR": str(vmm_xdg_dir),
+        "XDG_RUNTIME_DIR": vmm_xdg,
     }
     if wayland_sock:
         sock_name = os.path.basename(wayland_sock)
-        vmm_sock_path = str(vmm_xdg_dir / sock_name)
+        vmm_sock_path = f"{vmm_xdg}/{sock_name}"
         bwrap_cmd += ["--ro-bind", wayland_sock, vmm_sock_path]
         ll_cmd += ["--unix-connect", vmm_sock_path]
         vmm_env["WAYLAND_DISPLAY"] = sock_name
 
     if pulse_sock:
-        bwrap_cmd += ["--ro-bind", pulse_sock, pulse_sock]
-        ll_cmd += ["--unix-connect", pulse_sock]
-        vmm_args += ["--vsock-port", f"{PULSE_VSOCK_PORT}:{pulse_sock}"]
+        bwrap_cmd += ["--ro-bind", pulse_sock, vmm_pulse_sock]
+        ll_cmd += ["--unix-connect", vmm_pulse_sock]
+        vmm_args += ["--vsock-port", f"{PULSE_VSOCK_PORT}:{vmm_pulse_sock}"]
 
     if discord_sock:
-        bwrap_cmd += ["--ro-bind", discord_sock, discord_sock]
-        ll_cmd += ["--unix-connect", discord_sock]
-        vmm_args += ["--vsock-port", f"{DISCORD_VSOCK_PORT}:{discord_sock}"]
+        bwrap_cmd += ["--ro-bind", discord_sock, vmm_discord_sock]
+        ll_cmd += ["--unix-connect", vmm_discord_sock]
+        vmm_args += ["--vsock-port", f"{DISCORD_VSOCK_PORT}:{vmm_discord_sock}"]
 
     if attach_dir and attach_sock:
-        bwrap_cmd += ["--bind", str(attach_dir), str(attach_dir)]
-        ll_cmd += ["--rw", str(attach_dir)]
-        vmm_args += ["--vsock-listen", f"{ATTACH_VSOCK_PORT}:{attach_sock}"]
+        vmm_attach_sock = f"{vmm_attach_dir}/{os.path.basename(str(attach_sock))}"
+        bwrap_cmd += ["--bind", str(attach_dir), vmm_attach_dir]
+        ll_cmd += ["--rw", vmm_attach_dir]
+        vmm_args += ["--vsock-listen", f"{ATTACH_VSOCK_PORT}:{vmm_attach_sock}"]
 
     pass_fds = []
-    if gpu_shm_mib > 0:
-        os.set_inheritable(rs_vmm_fd, True)
-        pass_fds.append(rs_vmm_fd)
-        vmm_args += ["--gpu-shm-mib", str(gpu_shm_mib), "--render-server-fd", str(rs_vmm_fd)]
+    sec_fd = -1
+    if seccomp_bpf is not None:
+        sec_fd = os.open(str(seccomp_bpf), os.O_RDONLY)
+        os.set_inheritable(sec_fd, True)
+        pass_fds.append(sec_fd)
+        bwrap_cmd += ["--seccomp", str(sec_fd)]
 
-    if net_vmm_fd >= 0 and net_mac:
-        os.set_inheritable(net_vmm_fd, True)
-        pass_fds.append(net_vmm_fd)
-        vmm_args += ["--net-fd", f"{net_vmm_fd}:{net_mac}"]
+    try:
+        if gpu_shm_mib > 0:
+            os.set_inheritable(rs_vmm_fd, True)
+            pass_fds.append(rs_vmm_fd)
+            vmm_args += ["--gpu-shm-mib", str(gpu_shm_mib), "--render-server-fd", str(rs_vmm_fd)]
 
-    full_cmd = bwrap_cmd + ["--"] + ll_cmd + ["--"] + vmm_args
-    # Keep stdin detached from the host TTY so libkrun's serial console never
-    # puts the user's terminal into raw mode (which leaves staircase output if
-    # the VM is killed).
-    return subprocess.Popen(full_cmd, env=vmm_env, stdin=subprocess.DEVNULL,
-                            pass_fds=tuple(pass_fds))
+        if net_vmm_fd >= 0 and net_mac:
+            os.set_inheritable(net_vmm_fd, True)
+            pass_fds.append(net_vmm_fd)
+            vmm_args += ["--net-fd", f"{net_vmm_fd}:{net_mac}"]
+
+        full_cmd = bwrap_cmd + ["--"] + ll_cmd + ["--"] + vmm_args
+        # Keep stdin detached from the host TTY so libkrun's serial console never
+        # puts the user's terminal into raw mode (which leaves staircase output if
+        # the VM is killed).
+        return subprocess.Popen(full_cmd, env=vmm_env, stdin=subprocess.DEVNULL,
+                                pass_fds=tuple(pass_fds))
+    finally:
+        if sec_fd >= 0:
+            os.close(sec_fd)
 
 
 def terminate_proc(proc, grace=2.5):
@@ -1476,6 +1527,9 @@ def main():
             bridge = ControlSeqpacketBridge(vmm_pair[0], rs_pair[0])
             rs_vmm_fd = vmm_pair[1].fileno()
 
+        vmm_seccomp = run_tmp / "vmm-seccomp.bpf"
+        compile_vmm_seccomp(repo_root, vmm_seccomp)
+
         vmm_proc = start_confined_vmm(
             repo_root, vmm_bin, kernel_path, initramfs_path, stage_root,
             ro_binds, rw_root, rw_binds, ctrl_sock, wayland_sock,
@@ -1485,6 +1539,7 @@ def main():
             attach_dir=attach_dir, attach_sock=attach_sock,
             net_vmm_fd=(policy_net.vmm_sock.fileno() if policy_net is not None else -1),
             net_mac=args.net_mac,
+            seccomp_bpf=vmm_seccomp,
         )
         if vmm_pair is not None:
             vmm_pair[1].close()
@@ -1510,6 +1565,8 @@ def main():
                 conn, _ = ctrl_srv.accept()
             except socket.timeout:
                 continue
+        ctrl_srv.close()
+        ctrl_srv = None
         with conn:
             conn.settimeout(HANDSHAKE_TIMEOUT_S)
             f = conn.makefile("rwb", buffering=0)

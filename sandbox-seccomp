@@ -536,8 +536,12 @@ def restore_signals():
 def main():
     args = sys.argv[1:]
     venus = False
+    vmm = False
     if args[:1] == ["--venus"]:
         venus = True
+        args = args[1:]
+    elif args[:1] == ["--vmm"]:
+        vmm = True
         args = args[1:]
     lib = load_lib()
     if venus:
@@ -546,13 +550,20 @@ def main():
         program = chain(export(lib, ctx),
                         export(lib, build_allowlist(lib, compat=False, allow=VENUS_ALLOW,
                                                     personalities=VENUS_PERSONALITIES)))
+    elif vmm:
+        allowlist = False
+        ctx = build(lib, compat=False, socket_families=SOCKET_FAMILIES)
+        act_ep = ACT_LOG if log_mode() else act_errno(EPERM)
+        for name in ("ptrace", "process_vm_readv", "process_vm_writev"):
+            add_rule(lib, ctx, act_ep, name)
+        program = None
     else:
         allowlist = policy() == "allowlist"
         ctx = build(lib)
         # Built before anything is said, so that --check shows a list this
         # libseccomp cannot build as the failure it is.
         program = chain(export(lib, ctx), export(lib, build_allowlist(lib))) if allowlist else None
-    if not venus and args == ["--status"]:    # for sandbox-game --check
+    if not venus and not vmm and args == ["--status"]:    # for sandbox-game --check
         if families_filtered(lib):
             print("socket families filtered")
         else:

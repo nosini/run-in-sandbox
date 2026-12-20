@@ -206,6 +206,144 @@ class ControlSeqpacketBridgeTests(unittest.TestCase):
         v2r, r2v, fds_fwd, closed = bridge.stats()
         self.assertEqual((v2r, r2v, fds_fwd, closed), (1, 1, 1, False))
 
+    def test_msg_trunc_fails_closed(self):
+        from unittest import mock
+        vmm_bridge, vmm_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        rs_bridge, rs_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(vmm_end.close)
+        self.addCleanup(rs_end.close)
+        bridge = SUPERVISOR.ControlSeqpacketBridge(vmm_bridge, rs_bridge)
+        self.addCleanup(bridge.stop)
+
+        fake_src = mock.Mock()
+        fake_src.recvmsg.return_value = (b"x" * 65536, [], socket.MSG_TRUNC, None)
+        fake_dst = mock.Mock()
+        self.assertFalse(bridge._forward_one(fake_src, fake_dst, "vmm"))
+        fake_dst.sendmsg.assert_not_called()
+
+
+class ConfinementCommandTests(unittest.TestCase):
+    def test_start_confined_vmm_isolates_namespaces_seccomp_and_non_tmp_paths(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix="sandbox-vm-run-") as td:
+            run_tmp = Path(td)
+            stage_root = run_tmp / "root"
+            rw_root = run_tmp / "rw"
+            vmm_xdg = run_tmp / "vmm-xdg"
+            ctrl_sock = run_tmp / "ctrl.sock"
+            attach_dir = run_tmp / "attach"
+            attach_sock = attach_dir / "s"
+            seccomp_bpf = run_tmp / "vmm-seccomp.bpf"
+            seccomp_bpf.write_bytes(b"BPF")
+            for d in (stage_root, rw_root, vmm_xdg, attach_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            ctrl_sock.touch()
+
+            rs_a, rs_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            self.addCleanup(rs_a.close)
+            self.addCleanup(rs_b.close)
+
+            captured = {}
+            def fake_popen(cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = kwargs.get("env")
+                captured["pass_fds"] = kwargs.get("pass_fds")
+                return mock.Mock()
+
+            with mock.patch.object(SUPERVISOR.os.path, "exists", return_value=True), \
+                 mock.patch.object(SUPERVISOR.subprocess, "Popen", side_effect=fake_popen):
+                SUPERVISOR.start_confined_vmm(
+                    ROOT, run_tmp / "sandbox-vm", run_tmp / "vmlinuz", run_tmp / "initramfs.cpio.gz",
+                    stage_root, [("/usr", str(stage_root / "usr")), ("/opt/mod", str(stage_root / ".ro-mounts/00_mod"))],
+                    rw_root, [("/tmp/fake-game", str(rw_root / "00_game"))],
+                    ctrl_sock, "/run/user/1000/wayland-0", vmm_xdg,
+                    4, 4096, 2048, rs_b.fileno(), 1,
+                    pulse_sock="/run/user/1000/sandbox-pulse/native",
+                    discord_sock="/run/user/1000/discord.sock",
+                    attach_dir=attach_dir, attach_sock=attach_sock,
+                    seccomp_bpf=seccomp_bpf,
+                )
+
+            cmd = captured["cmd"]
+            # Split bwrap, landlock, and vmm argv by "--".
+            sep1 = cmd.index("--")
+            sep2 = cmd.index("--", sep1 + 1)
+            bwrap_part = cmd[:sep1]
+            ll_part = cmd[sep1 + 1:sep2]
+            vmm_part = cmd[sep2 + 1:]
+
+            for flag in ("--unshare-all", "--unshare-user", "--disable-userns",
+                         "--die-with-parent", "--new-session", "--seccomp"):
+                self.assertIn(flag, bwrap_part)
+            self.assertNotIn("/dev/dri", bwrap_part)
+
+            # No Landlock --ro or --unix-connect path may sit under /tmp (where --rw /tmp would override it).
+            for i in range(len(ll_part) - 1):
+                if ll_part[i] in ("--ro", "--unix-connect"):
+                    self.assertFalse(
+                        ll_part[i + 1].startswith("/tmp/") or ll_part[i + 1] == "/tmp",
+                        f"Landlock {ll_part[i]} {ll_part[i+1]} would be overridden by --rw /tmp",
+                    )
+
+            self.assertIn("/run/vm/root", ll_part)
+            self.assertIn("/run/vm/rw", ll_part)
+            self.assertIn("/run/vm/xdg", ll_part)
+            self.assertIn("/run/vm/ctrl.sock", ll_part)
+            self.assertIn("/run/vm/root/.ro-mounts/00_mod", ll_part)
+            self.assertEqual(vmm_part[0], "/run/vm/sandbox-vm")
+            self.assertEqual(vmm_part[vmm_part.index("--root") + 1], "/run/vm/root")
+            self.assertEqual(vmm_part[vmm_part.index("--share-rw") + 1], "rw:/run/vm/rw")
+            self.assertEqual(captured["env"], {
+                "PATH": "/usr/bin:/bin",
+                "HOME": "/tmp",
+                "XDG_RUNTIME_DIR": "/run/vm/xdg",
+                "WAYLAND_DISPLAY": "wayland-0",
+            })
+
+    def test_start_confined_render_server_namespaces_and_env(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cache = base / "cache"
+            bpf = base / "venus.bpf"
+            bpf.write_bytes(b"BPF")
+            rs_a, rs_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            self.addCleanup(rs_a.close)
+            self.addCleanup(rs_b.close)
+
+            captured = {}
+            def fake_popen(cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = kwargs.get("env")
+                return mock.Mock()
+
+            with mock.patch.object(SUPERVISOR.os.path, "isfile", return_value=True), \
+                 mock.patch.object(SUPERVISOR.os.path, "exists", return_value=True), \
+                 mock.patch.object(SUPERVISOR.subprocess, "Popen", side_effect=fake_popen):
+                SUPERVISOR.start_confined_render_server(
+                    ROOT, rs_b.fileno(), cache, bpf, "/dev/dri/renderD128", False
+                )
+
+            cmd = captured["cmd"]
+            sep1 = cmd.index("--")
+            bwrap_part = cmd[:sep1]
+            for flag in ("--unshare-all", "--unshare-user", "--disable-userns",
+                         "--die-with-parent", "--new-session", "--seccomp"):
+                self.assertIn(flag, bwrap_part)
+            self.assertNotIn("/dev/kvm", bwrap_part)
+            self.assertEqual(captured["env"]["HOME"], "/tmp")
+            self.assertEqual(captured["env"]["XDG_CACHE_HOME"], "/cache")
+
+    def test_vmm_seccomp_profile_blocks_userns_and_ptrace(self):
+        r = subprocess.run(
+            [str(ROOT / "sandbox-seccomp"), "--vmm", sys.executable, "-c",
+             "import ctypes, errno; libc = ctypes.CDLL(None, use_errno=True); "
+             "assert libc.unshare(0x10000000) == -1 and ctypes.get_errno() == errno.EPERM; "
+             "assert libc.ptrace(0, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+
 
 class SupervisorHelperTests(unittest.TestCase):
     def test_prepare_guest_root_net_pulse_and_ro_files(self):
