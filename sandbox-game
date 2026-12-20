@@ -978,7 +978,7 @@ reset_install() {                     # $1 = NAME
 # never applied.
 probe_limits() {
     local controllers=( memory pids )
-    LIMITS=( -p MemoryMax=80% -p TasksMax=4096 )
+    LIMITS=( -p MemoryHigh=72% -p MemoryMax=80% -p TasksMax=4096 )
     CPUS="$(nproc 2>/dev/null || echo 1)"
     [ "$CPUS" -lt 2 ] || { LIMITS+=( -p "CPUQuota=$(( (CPUS - 1) * 100 ))%" ); controllers+=( cpu ); }
     SCOPE=( systemd-run --user --scope --quiet --collect )
@@ -5425,6 +5425,14 @@ def main():
         restore_signals()
         signal.pthread_sigmask(signal.SIG_UNBLOCK, HANDLED_SIGNALS)
         die_with(parent)
+        # Prefer the game over the render server under cgroup OOM pressure.
+        try:
+            adj_path = Path("/proc/self/oom_score_adj")
+            cur = int(adj_path.read_text().strip())
+            if cur < 1000:
+                adj_path.write_text(f"{min(cur + 100, 1000)}\n")
+        except (OSError, ValueError):
+            pass
         try:
             os.execvp(sys.argv[1], sys.argv[1:])
         except OSError as e:

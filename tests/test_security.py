@@ -8040,6 +8040,9 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.recorded_args("--virtual-gpu")
         lines = scope_log.read_text().splitlines()
         at = max(i for i, line in enumerate(lines) if line == "--unit")
+        scope_opts = lines[at:lines.index("--", at)]
+        self.assertIn("MemoryHigh=72%", scope_opts)
+        self.assertIn("MemoryMax=80%", scope_opts)
         command = lines[lines.index("--", at) + 1:]
         self.assertEqual(Path(command[0]).name, "python3")
         self.assertEqual(command[1], "-I")
@@ -8845,6 +8848,7 @@ time.sleep(600)
             'open(sys.argv[1] + ".info", "w").write(json.dumps({\n'
             '    "pdeathsig": sig.value,\n'
             '    "core": list(resource.getrlimit(resource.RLIMIT_CORE)),\n'
+            '    "oom": int(open("/proc/self/oom_score_adj").read().strip()),\n'
             '}))\n'
             'sock = socket.socket(socket.AF_UNIX)\n'
             'sock.bind(path)\n'
@@ -8857,7 +8861,10 @@ time.sleep(600)
             'import ctypes, json, sys\n'
             'sig = ctypes.c_int(0)\n'
             'ctypes.CDLL(None).prctl(2, ctypes.byref(sig), 0, 0, 0)\n'
-            'open(sys.argv[1] + ".info", "w").write(json.dumps({"pdeathsig": sig.value}))\n'
+            'open(sys.argv[1] + ".info", "w").write(json.dumps({\n'
+            '    "pdeathsig": sig.value,\n'
+            '    "oom": int(open("/proc/self/oom_score_adj").read().strip()),\n'
+            '}))\n'
             '\' "$0"\n')
         # server-bwrap in this harness is also a Python script, which would
         # re-ignore SIGPIPE/SIGXFSZ before execing server; make it a shell stub.
@@ -8879,6 +8886,8 @@ time.sleep(600)
             self.assertEqual(sigign & (1 << (signal.SIGPIPE - 1)), 0)
             self.assertEqual(sigign & (1 << (signal.SIGXFSZ - 1)), 0)
         self.assertEqual(srv_info["core"], [0, 0])
+        if srv_info["oom"] < 1000:
+            self.assertEqual(game_info["oom"], min(srv_info["oom"] + 100, 1000))
 
         # Symlink at log path must be refused via O_NOFOLLOW without modifying target.
         target = self.base / "log-target"
