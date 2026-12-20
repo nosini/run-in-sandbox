@@ -218,34 +218,44 @@ def start_confined_render_server(repo_root, rs_sock_fd, cache_dir, seccomp_bpf,
         "--symlink", "usr/sbin", "/sbin",
         "--proc", "/proc",
         "--dev", "/dev",
+        "--tmpfs", "/dev/shm",
         "--tmpfs", "/tmp",
         "--tmpfs", "/etc",
         "--ro-bind", landlock, "/sandbox-landlock",
         "--bind", str(cache_dir), "/cache",
     ]
-    for etc_ro in ("/etc/ld.so.cache", "/etc/vulkan", "/etc/glvnd", "/etc/drirc"):
+    for etc_ro in ("/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d",
+                   "/etc/alternatives", "/etc/os-release", "/etc/localtime",
+                   "/etc/vulkan", "/etc/glvnd", "/etc/egl", "/etc/drirc"):
         if os.path.exists(etc_ro):
             bwrap_cmd += ["--ro-bind", etc_ro, etc_ro]
-    if os.path.isdir("/sys/dev/char"):
-        bwrap_cmd += ["--ro-bind", "/sys/dev/char", "/sys/dev/char"]
-    if os.path.isdir("/sys/devices"):
-        bwrap_cmd += ["--ro-bind", "/sys/devices", "/sys/devices"]
+    sys_paths = ("/sys/bus", "/sys/class/drm", "/sys/dev/char", "/sys/devices")
+    for sp in sys_paths:
+        if os.path.isdir(sp):
+            bwrap_cmd += ["--ro-bind", sp, sp]
 
     ll_cmd = [
         "/sandbox-landlock",
         "--require", "fs,scope,unix",
         "--unix-connect-only",
+        "--ls", "/",
+        "--ls", "/dev",
+        "--ls", "/dev/dri",
         "--ro", "/usr",
         "--ro", "/etc",
         "--ro", "/proc",
-        "--ro", "/sys",
+        "--ro", "/sandbox-landlock",
         "--rw", "/tmp",
         "--rw", "/cache",
         "--rw", "/dev/null",
         "--rw", "/dev/zero",
         "--rw", "/dev/urandom",
+        "--rw", "/dev/random",
         "--rw", "/dev/shm",
     ]
+    for sp in sys_paths:
+        if os.path.isdir(sp):
+            ll_cmd += ["--ro", sp]
     if render_node and os.path.exists(render_node):
         bwrap_cmd += ["--dev-bind", render_node, render_node]
         ll_cmd += ["--rw", render_node]
