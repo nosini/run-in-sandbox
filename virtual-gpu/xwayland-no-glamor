@@ -1,6 +1,23 @@
 #!/bin/sh
 # Bound over the private X server's Xwayland in the sandbox -- gamescope starts
-# it at /usr/bin/Xwayland, satellite at /run/sandbox-x11-bin/Xwayland. Without
-# glamor, Xwayland offers no DRI3, whose Open request would hand X11 clients a
-# render node descriptor opened outside Landlock.
-exec /run/xwayland-real "$@" -glamor off
+# it at /usr/bin/Xwayland, satellite at /run/sandbox-x11-bin/Xwayland. Passing
+# -shm (supported across Xwayland 1.16 through 25.x) disables glamor and DRI3,
+# preventing DRI3Open from handing X11 clients a render node descriptor opened
+# outside Landlock. Any caller-supplied -glamor/-eglstream options are stripped.
+n=$#
+skip=0
+while [ "$n" -gt 0 ]; do
+    arg=$1
+    shift
+    n=$((n - 1))
+    if [ "$skip" = 1 ]; then
+        skip=0
+        continue
+    fi
+    case "$arg" in
+        -glamor) skip=1 ;;
+        -eglstream|-shm) ;;
+        *) set -- "$@" "$arg" ;;
+    esac
+done
+exec /run/xwayland-real "$@" -shm

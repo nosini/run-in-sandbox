@@ -8482,6 +8482,126 @@ time.sleep(600)
         self.assertFalse([a for a in mh[:game_at] if "LD_PRELOAD" in a])
         self.assertEqual(self.env_values(mh, "LD_PRELOAD"), ["/game/evil.so"])
 
+    def test_virtualized_gpu_satellite_strips_gpu_nodes_and_wraps_xwayland(self):
+        # Under --virtual-gpu --wayland-x11 --x11-backend=satellite, neither
+        # xwayland-satellite nor Xwayland -shm needs GPU nodes, so render and
+        # NVIDIA nodes must be stripped from bwrap and Landlock, while
+        # xwayland-no-glamor binds over /run/sandbox-x11-bin/Xwayland after
+        # SATELLITE_ARGS.
+        bindir = self.venus_stub()
+        sat = bindir / "xwayland-satellite"
+        sat.write_text("#!/bin/sh\nexit 99\n")
+        sat.chmod(0o755)
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        args = self.recorded_args("--virtual-gpu", "--wayland-x11",
+                                  "--x11-backend=satellite", "--proton=" + str(proton))
+        self.assertFalse(
+            [a for a in args if a.startswith(("/dev/dri/renderD", "/dev/nvidia"))],
+            f"GPU device nodes leaked into satellite sandbox: {args}")
+        triples = list(zip(args, args[1:], args[2:]))
+        xw_binds = [i for i, t in enumerate(triples)
+                    if t[0] == "--ro-bind" and t[2] == "/run/sandbox-x11-bin/Xwayland"]
+        self.assertGreaterEqual(len(xw_binds), 2)
+        self.assertEqual(
+            triples[xw_binds[-1]][1],
+            str(self.sandbox_game.parent / "virtual-gpu/xwayland-no-glamor"))
+
+    def test_xwayland_no_glamor_strips_glamor_and_passes_shm(self):
+        # virtual-gpu/xwayland-no-glamor must strip any -glamor <arg> and
+        # -eglstream flags and append -shm (portable across Xwayland 1.16..25+).
+        stub = self.base / "xwayland-real"
+        out = self.base / "xw-args.json"
+        stub.write_text(
+            '#!/usr/bin/python3\n'
+            'import json, sys\n'
+            f'open({str(out)!r}, "w").write(json.dumps(sys.argv[1:]))\n')
+        stub.chmod(0o755)
+        res = subprocess.run(
+            ["bwrap", "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+             "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+             "--ro-bind", str(stub), "/run/xwayland-real",
+             "--ro-bind", str(ROOT / "virtual-gpu/xwayland-no-glamor"), "/run/xw-wrap",
+             "--bind", str(self.base), str(self.base),
+             "--", "/run/xw-wrap", ":0", "-glamor", "gl", "-eglstream",
+             "-listenfd", "5", "with space"],
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(out.read_text()),
+                         [":0", "-listenfd", "5", "with space", "-shm"])
+
+    def test_virtualized_gpu_fails_fast_on_old_landlock_and_deduplicates_require(self):
+        # On Landlock ABI < 6, --virtual-gpu must fail before creating
+        # venus-cache or starting virgl_test_server.
+        bindir = self.venus_stub()
+        if self.sandbox_game == ROOT / "sandbox-game":
+            scripts = self.base / "venus-ll-scripts"
+            scripts.mkdir(exist_ok=True)
+            for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
+                         "sandbox-attach", "sandbox-uid"):
+                shutil.copy2(ROOT / name, scripts / name)
+            (scripts / "virtual-gpu").mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                         scripts / "virtual-gpu/xwayland-no-glamor")
+            self.sandbox_game = scripts / "sandbox-game"
+        ll_stub = self.sandbox_game.parent / "sandbox-landlock"
+        ll_stub.write_text('#!/usr/bin/python3\nprint(5)\n')
+        ll_stub.chmod(0o755)
+        res = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Landlock ABI 6", res.stderr)
+        self.assertFalse((self.home / "game-sandboxes/game/venus-cache").exists())
+        self.assertEqual(self.venus_servers(), [])
+
+        # Restore real sandbox-landlock and verify --require landlock,scoped
+        # does not produce duplicate fs,scope,fs,scope.
+        shutil.copy2(ROOT / "sandbox-landlock", ll_stub)
+        args = self.recorded_args("--virtual-gpu", "--require", "landlock,scoped", "--headless")
+        req_vals = [args[i + 1] for i, a in enumerate(args) if a == "--require"]
+        self.assertEqual(req_vals, ["fs,scope"])
+
+    def test_helper_does_not_resolve_slash_names_from_cwd(self):
+        # helper virtual-gpu/xwayland-no-glamor must never fall through to
+        # command -v, which resolves slash-containing names relative to CWD.
+        bindir = self.venus_stub()
+        scripts = self.base / "no-vg-scripts"
+        scripts.mkdir(exist_ok=True)
+        for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock"):
+            shutil.copy2(ROOT / name, scripts / name)
+        icd = scripts / "virtio_icd.json"
+        icd.write_text("{}\n")
+        src = (ROOT / "sandbox-game").read_text()
+        old = 'VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"'
+        sg = scripts / "sandbox-game"
+        sg.write_text(src.replace(old, f'VIRTIO_ICD="{icd}"', 1))
+        sg.chmod(0o755)
+        self.sandbox_game = sg
+
+        evil_cwd = self.base / "untrusted-cwd"
+        (evil_cwd / "virtual-gpu").mkdir(parents=True)
+        evil = evil_cwd / "virtual-gpu/xwayland-no-glamor"
+        evil.write_text("#!/bin/sh\necho PWNED\n")
+        evil.chmod(0o755)
+
+        gs = bindir / "gamescope"
+        gs.write_text("#!/bin/sh\nexit 99\n")
+        gs.chmod(0o755)
+        if not (self.runtime / "wayland-0").exists():
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(str(self.runtime / "wayland-0"))
+            self.addCleanup(sock.close)
+        self.env["WAYLAND_DISPLAY"] = "wayland-0"
+
+        chk = self.cli("--check", cwd=evil_cwd, check=False)
+        venus_line = next(l for l in chk.stdout.splitlines() if " venus " in l)
+        self.assertIn("unavailable", venus_line)
+
+        res = self.cli("--virtual-gpu", self.game, "/bin/true", check=False, cwd=evil_cwd)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("xwayland-no-glamor", res.stderr)
+
     def test_virtualized_gpu_single_domain_keeps_the_nodes_out(self):
         # Without a private display server there is no domain to keep the
         # nodes for: they are not bound at all, so not even a slip in the

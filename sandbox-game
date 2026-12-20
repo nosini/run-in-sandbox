@@ -202,7 +202,9 @@ helper() {
     for d in "$(dirname "$(realpath -- "$0")")" "$HOME/.local/lib/sandbox-game"; do
         [ -e "$d/$1" ] && { printf '%s\n' "$d/$1"; return 0; }
     done
-    command -v "$1" || true
+    # Names containing / must not fall through to command -v, which resolves
+    # them relative to the current working directory instead of PATH.
+    [[ "$1" == */* ]] || command -v "$1" || true
 }
 
 # Shared with the Nautilus scripts, which have to agree with this on what a
@@ -1287,9 +1289,10 @@ check_host() {
     # The virtualized GPU (--virtual-gpu) needs Landlock's scoped signals,
     # its server runs under its own path rules, and a private display's
     # Xwayland has to be wrapped against DRI3.
+    _vg="$(helper virtual-gpu/xwayland-no-glamor)"
     if command -v virgl_test_server >/dev/null && [ -e "$VIRTIO_ICD" ] \
         && [ "$abi" -ge 6 ] 2>/dev/null \
-        && [ -n "$(helper virtual-gpu/xwayland-no-glamor)" ]; then
+        && [ -n "$_vg" ] && [ -x "$_vg" ]; then
         _check_line -- venus "--virtual-gpu possible (virgl_test_server, libvulkan_virtio)"
     else
         _check_line -- venus "--virtual-gpu unavailable: needs virglrenderer-test-server, libvulkan_virtio, Landlock ABI 6 and ./install.sh for the Xwayland wrapper"
@@ -2214,6 +2217,11 @@ if [ "$VENUS" = 1 ]; then
     [ "${SANDBOX_GPU_CARD:-0}" != 1 ] || {
         echo "--virtual-gpu cannot be combined with SANDBOX_GPU_CARD=1: the" >&2
         echo "game would have the card nodes the mode exists to keep from it" >&2; exit 1; }
+    _venus_abi="$(python3 -I "$(helper sandbox-landlock)" --abi 2>/dev/null || echo 0)"
+    [[ "$_venus_abi" =~ ^[0-9]+$ ]] || _venus_abi=0
+    [ "$_venus_abi" -ge 6 ] || {
+        echo "--virtual-gpu needs Landlock ABI 6 (Linux 6.12) for scoped signals; this kernel has $_venus_abi" >&2
+        exit 1; }
 fi
 if [ "$SEPARATE_UID" = systemd ] || { [ "$SEPARATE_UID" != 1 ] && [ -f "$CAP/uid" ]; }; then
     UIDHELPER="$(helper sandbox-uid)"
@@ -4272,29 +4280,41 @@ if [ "$VENUS" = 1 ]; then
         else
             _xw="$(command -v Xwayland 2>/dev/null || true)"
         fi
-        [ -n "$_xw" ] && [ -n "$_vg" ] || {
+        [ -n "$_xw" ] && [ -n "$_vg" ] && [ -x "$_vg" ] || {
             echo "--virtual-gpu needs Xwayland and virtual-gpu/xwayland-no-glamor," >&2
             echo "installed with this script (./install.sh): without it the private X" >&2
             echo "server answers DRI3 with a render node opened outside the game's domain" >&2
             exit 1; }
         # The wrapper execs the real Xwayland, which this makes reachable at
-        # the fixed path the wrapper names, with -glamor off. After
+        # the fixed path the wrapper names, with -shm (no glamor/DRI3). After
         # SATELLITE_ARGS above, so it wins over satellite's own bind too.
         if [ "$X11_BACKEND" = satellite ]; then
             VENUS_BWRAP+=( --ro-bind "$(realpath "$_xw")" /run/xwayland-real
                            --ro-bind "$_vg" /run/sandbox-x11-bin/Xwayland )
         else
-            VENUS_BWRAP+=( --ro-bind "$(realpath "$_xw")" /run/xwayland-real
-                           --ro-bind "$_vg" /usr/bin/Xwayland )
+            VENUS_BWRAP+=( --ro-bind "$(realpath "$_xw")" /run/xwayland-real )
+            case "$_xw" in
+                /usr/*)
+                    VENUS_BWRAP+=( --ro-bind "$_vg" "$_xw" )
+                    if [ "$_xw" != /usr/bin/Xwayland ] && [ -e /usr/bin/Xwayland ]; then
+                        VENUS_BWRAP+=( --ro-bind "$_vg" /usr/bin/Xwayland )
+                    fi ;;
+                *)
+                    VENUS_BWRAP+=( --ro-bind "$_vg" /usr/bin/Xwayland ) ;;
+            esac
         fi
     else
         # No private display server, one Landlock domain: the variables go
         # into the sandbox's environment like any other, still beaten by
-        # --env, which is applied last. The render nodes stay outside the
-        # sandbox altogether, so not even a slip in its rules can reach one.
+        # --env, which is applied last.
         for _v in "${VENUS_ENV[@]}"; do
             VIDEO_ENV+=( --setenv "${_v%%=*}" "${_v#*=}" )
         done
+    fi
+    if [ "$GS" = 0 ]; then
+        # Neither single-domain Wayland/headless nor xwayland-satellite with
+        # Xwayland -shm uses GPU device nodes, so keep them out of the mount
+        # namespace altogether.
         _dev=()
         for ((i = 0; i < ${#DEVICE_ARGS[@]}; i++)); do
             case "${DEVICE_ARGS[i]}" in
@@ -5549,12 +5569,8 @@ LL_GPU=()                             # the render nodes: the display server's
                                       # domain alone, in the virtualized GPU mode
 # Required (see "required protections"), they stop the game from starting.
 LL_REQUIRE=()
-required landlock && LL_REQUIRE+=( fs )
-required scoped && LL_REQUIRE+=( scope )
-# The virtualized GPU mode cannot do with less: without Landlock path rules
-# the server's own rules would be gone, and without scoping the game, which
-# runs as the same user, could signal the server out of the way.
-[ "$VENUS" = 0 ] || LL_REQUIRE+=( fs scope )
+{ required landlock || [ "$VENUS" = 1 ]; } && LL_REQUIRE+=( fs )
+{ required scoped || [ "$VENUS" = 1 ]; } && LL_REQUIRE+=( scope )
 [ "${#LL_REQUIRE[@]}" = 0 ] || LL_ARGS+=( --require "$(IFS=,; echo "${LL_REQUIRE[*]}")" )
 # A tmpfs made read-only once filled -- /etc -- is read-only to Landlock too.
 REMOUNTED_RO=" "
