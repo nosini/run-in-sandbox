@@ -686,6 +686,12 @@ void _start(void) {
         poweroff();
     }
 
+    /* Move virtual filesystems into /newroot before applying manifest mounts
+     * so tmpfs=/dev/shm mounts onto devtmpfs instead of RO /newroot/dev. */
+    sc6(SYS_mount, (long)"/dev", (long)"/newroot/dev", 0, MS_MOVE, 0, 0);
+    sc6(SYS_mount, (long)"/proc", (long)"/newroot/proc", 0, MS_MOVE, 0, 0);
+    sc6(SYS_mount, (long)"/sys", (long)"/newroot/sys", 0, MS_MOVE, 0, 0);
+
     long mn = read_file_exact("/newroot/etc/sandbox-vm-manifest", manifest_buf, sizeof(manifest_buf));
     if (mn == -EOVERFLOW) {
         pstr("sandbox-vm-init: manifest exceeds buffer size\n");
@@ -944,10 +950,7 @@ void _start(void) {
         sc6(SYS_umount2, (long)"/mnt_rw", MNT_DETACH, 0, 0, 0, 0);
     }
 
-    /* Move virtual filesystems into /newroot and chroot. */
-    sc6(SYS_mount, (long)"/dev", (long)"/newroot/dev", 0, MS_MOVE, 0, 0);
-    sc6(SYS_mount, (long)"/proc", (long)"/newroot/proc", 0, MS_MOVE, 0, 0);
-    sc6(SYS_mount, (long)"/sys", (long)"/newroot/sys", 0, MS_MOVE, 0, 0);
+    /* Chroot into /newroot. */
     if (sc6(SYS_chdir, (long)"/newroot", 0, 0, 0, 0, 0) < 0 ||
         sc6(SYS_chroot, (long)".", 0, 0, 0, 0, 0) < 0 ||
         sc6(SYS_chdir, (long)"/", 0, 0, 0, 0, 0) < 0) {
