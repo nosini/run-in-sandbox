@@ -650,7 +650,7 @@ def start_confined_render_server(repo_root, rs_sock_fd, cache_dir, seccomp_bpf,
 
 
 def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_root,
-                       helpers_dir, shares_ro, shares_rw, ctrl_sock, wayland_sock,
+                       ro_binds, rw_root, rw_binds, ctrl_sock, wayland_sock,
                        vmm_xdg_dir, vcpus, ram_mib, gpu_shm_mib, rs_vmm_fd, log_level,
                        pulse_sock=None, discord_sock=None, attach_dir=None, attach_sock=None,
                        net_vmm_fd=-1, net_mac=""):
@@ -665,6 +665,9 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
     #   Wayland socket (if any), so libkrun's default PipeWire channel has no
     #   reachable endpoint.
     # - NO GPU render nodes (/dev/dri is never bound into VMM!).
+    # - Consolidate all RO mounts under stage_root (1 virtiofs RO device) and all
+    #   RW mounts under rw_root (at most 1 virtiofs RW device) to stay well within
+    #   x86_64 libkrun's 11-IRQ virtio-mmio budget (IRQs 5..15).
     bwrap_cmd = [
         "bwrap",
         "--unshare-net",
@@ -686,7 +689,6 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
         "--ro-bind", str(initramfs_path), str(initramfs_path),
         "--ro-bind", str(vmm_bin), str(vmm_bin),
         "--ro-bind", str(stage_root), str(stage_root),
-        "--ro-bind", str(helpers_dir), str(helpers_dir),
         "--ro-bind", str(vmm_xdg_dir), str(vmm_xdg_dir),
         "--ro-bind", str(ctrl_sock), str(ctrl_sock),
     ]
@@ -709,7 +711,6 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
         "--ro", str(initramfs_path),
         "--ro", str(vmm_bin),
         "--ro", str(stage_root),
-        "--ro", str(helpers_dir),
         "--ro", str(vmm_xdg_dir),
         "--unix-connect", str(ctrl_sock),
     ]
@@ -721,21 +722,21 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
         "--vcpus", str(vcpus),
         "--ram-mib", str(ram_mib),
         "--root", str(stage_root),
-        "--share-ro", "usr:/usr",
-        "--share-ro", f"helpers:{helpers_dir}",
         "--vsock-port", f"{CTRL_VSOCK_PORT}:{ctrl_sock}",
         "--log-level", str(log_level),
     ]
 
-    for tag, host_path in shares_ro:
-        bwrap_cmd += ["--ro-bind", host_path, host_path]
-        ll_cmd += ["--ro", host_path]
-        vmm_args += ["--share-ro", f"{tag}:{host_path}"]
+    for host_path, stage_mount in ro_binds:
+        bwrap_cmd += ["--ro-bind", host_path, stage_mount]
+        ll_cmd += ["--ro", stage_mount]
 
-    for tag, host_path in shares_rw:
-        bwrap_cmd += ["--bind", host_path, host_path]
-        ll_cmd += ["--rw", host_path]
-        vmm_args += ["--share-rw", f"{tag}:{host_path}"]
+    if rw_binds:
+        bwrap_cmd += ["--ro-bind", str(rw_root), str(rw_root)]
+        ll_cmd += ["--ro", str(rw_root)]
+        for host_path, rw_mount in rw_binds:
+            bwrap_cmd += ["--bind", host_path, rw_mount]
+            ll_cmd += ["--rw", rw_mount]
+        vmm_args += ["--share-rw", f"rw:{rw_root}"]
 
     vmm_env = {
         "PATH": "/usr/bin:/bin",
@@ -1111,10 +1112,11 @@ def main():
 
     try:
         stage_root = run_tmp / "root"
-        helpers_dir = run_tmp / "helpers"
+        helpers_dir = stage_root / "helpers"
+        rw_root = run_tmp / "rw"
         vmm_xdg_dir = run_tmp / "vmm-xdg"
         cache_dir = (Path(args.capture_dir).resolve() / "venus-cache") if args.capture_dir else (run_tmp / "venus-cache")
-        helpers_dir.mkdir(mode=0o755)
+        helpers_dir.mkdir(parents=True, mode=0o755)
         vmm_xdg_dir.mkdir(mode=0o755)
         shutil.copy2(probe_bin, helpers_dir / "sandbox-vm-gpu-probe")
         os.chmod(helpers_dir / "sandbox-vm-gpu-probe", 0o755)
@@ -1150,11 +1152,9 @@ def main():
         # Lock down vmm_xdg_dir read-only so VMM cannot create pipewire-0 there.
         os.chmod(vmm_xdg_dir, 0o555)
 
-        shares_ro = []
-        shares_rw = []
+        shares_ro = []  # (tag, host_path, guest_path)
+        shares_rw = []  # (tag, host_path, guest_path)
         manifest = [
-            "mount_ro=usr:/usr",
-            "mount_ro=helpers:/helpers",
             "tmpfs=/tmp:size=2G",
             "tmpfs=/run:size=256M",
             "tmpfs=/dev/shm:size=1G",
@@ -1179,13 +1179,11 @@ def main():
             (cap / ".overlay-fuse").write_text("")
             mount_fuse_overlay(game_lower, ov_rw, ov_work, ov_merged)
             fuse_mounts.append(ov_merged)
-            shares_rw.append(("game", str(ov_merged)))
-            manifest.append("mount_rw=game:/game")
+            shares_rw.append(("game", str(ov_merged), "/game"))
             if not args.home_dir:
                 cap_home = cap / "home"
                 cap_home.mkdir(parents=True, exist_ok=True)
-                shares_rw.append(("home", str(cap_home)))
-                manifest.append(f"mount_rw=home:{args.guest_home}")
+                shares_rw.append(("home", str(cap_home), args.guest_home))
 
         # Optional disposable Proton overlay (/proton) and prefix (--prefix-mount).
         extra_mount_targets = []
@@ -1200,8 +1198,7 @@ def main():
                 d.mkdir(parents=True, exist_ok=True)
             mount_fuse_overlay(proton_lower, p_rw, p_work, p_merged)
             fuse_mounts.append(p_merged)
-            shares_rw.append(("proton", str(p_merged)))
-            manifest.append("mount_rw=proton:/proton")
+            shares_rw.append(("proton", str(p_merged), "/proton"))
             extra_mount_targets.append("/proton")
 
             if args.prefix_lower:
@@ -1222,23 +1219,20 @@ def main():
             else:
                 pfx = run_tmp / "prefix"
             pfx.mkdir(parents=True, exist_ok=True)
-            shares_rw.append(("prefix", str(pfx)))
-            manifest.append(f"mount_rw=prefix:{args.prefix_mount}")
+            shares_rw.append(("prefix", str(pfx), args.prefix_mount))
             extra_mount_targets.append(args.prefix_mount)
 
         if args.home_dir:
             hdir = Path(args.home_dir).resolve()
             hdir.mkdir(parents=True, exist_ok=True)
-            shares_rw.append(("home", str(hdir)))
-            manifest.append(f"mount_rw=home:{args.guest_home}")
+            shares_rw.append(("home", str(hdir), args.guest_home))
 
         has_tools = False
         for spec in args.share_ro:
             parts = spec.split(":", 2)
             if len(parts) != 3:
                 fail(f"invalid --share-ro '{spec}' (expected TAG:HOST_PATH:GUEST_PATH)", 2)
-            shares_ro.append((parts[0], os.path.realpath(parts[1])))
-            manifest.append(f"mount_ro={parts[0]}:{parts[2]}")
+            shares_ro.append((parts[0], os.path.realpath(parts[1]), parts[2]))
             extra_mount_targets.append(parts[2])
             if parts[2] == "/tools":
                 has_tools = True
@@ -1247,17 +1241,52 @@ def main():
         if os.path.isdir("/var/lib/ca-certificates") and not any(
             t == "/var/lib/ca-certificates" for t in extra_mount_targets
         ):
-            shares_ro.append(("cacerts", os.path.realpath("/var/lib/ca-certificates")))
-            manifest.append("mount_ro=cacerts:/var/lib/ca-certificates")
+            shares_ro.append(("cacerts", os.path.realpath("/var/lib/ca-certificates"),
+                              "/var/lib/ca-certificates"))
             extra_mount_targets.append("/var/lib/ca-certificates")
 
         for spec in args.share_rw:
             parts = spec.split(":", 2)
             if len(parts) != 3:
                 fail(f"invalid --share-rw '{spec}' (expected TAG:HOST_PATH:GUEST_PATH)", 2)
-            shares_rw.append((parts[0], os.path.realpath(parts[1])))
-            manifest.append(f"mount_rw={parts[0]}:{parts[2]}")
+            shares_rw.append((parts[0], os.path.realpath(parts[1]), parts[2]))
             extra_mount_targets.append(parts[2])
+
+        # Consolidate all RW shares under a single virtiofs hub (rw_root) and
+        # all RO shares under stage_root so we never exhaust x86_64 virtio-mmio IRQs.
+        rw_binds = []
+        rw_guest_targets = []
+        if shares_rw:
+            rw_root.mkdir(mode=0o755, exist_ok=True)
+            manifest.append("mount_rw_hub=rw")
+            for idx, (tag, host_path, guest_path) in enumerate(shares_rw):
+                sub = f"{idx:02d}_{re.sub(r'[^A-Za-z0-9._-]', '_', tag)}"
+                sub_dir = rw_root / sub
+                sub_dir.mkdir(mode=0o755, exist_ok=True)
+                rw_binds.append((host_path, str(sub_dir)))
+                manifest.append(f"bind_rw={sub}:{guest_path}")
+                rw_guest_targets.append(guest_path.rstrip("/"))
+
+        ro_binds = [("/usr", str(stage_root / "usr"))]
+        # Sort RO shares shallowest-first so parent binds always precede children.
+        for idx, (tag, host_path, guest_path) in enumerate(
+            sorted(shares_ro, key=lambda x: (len(x[2].rstrip("/").split("/")), x[2]))
+        ):
+            g_norm = guest_path.rstrip("/") or "/"
+            nested_in_rw = any(
+                g_norm == rw_t or g_norm.startswith(rw_t + "/")
+                for rw_t in rw_guest_targets if rw_t
+            )
+            if nested_in_rw:
+                rel = f".ro-mounts/{idx:02d}_{re.sub(r'[^A-Za-z0-9._-]', '_', tag)}"
+                extra_mount_targets.append("/" + rel)
+                ro_binds.append((host_path, str(stage_root / rel)))
+                manifest.append(f"bind_ro=/{rel}:{guest_path}")
+            else:
+                rel = g_norm.lstrip("/")
+                if not rel or ".." in Path(rel).parts:
+                    fail(f"invalid RO guest path: {guest_path!r}", 2)
+                ro_binds.append((host_path, str(stage_root / rel)))
 
         if args.net:
             policy_net = HostPolicyNet(
@@ -1396,7 +1425,7 @@ def main():
 
         vmm_proc = start_confined_vmm(
             repo_root, vmm_bin, kernel_path, initramfs_path, stage_root,
-            helpers_dir, shares_ro, shares_rw, ctrl_sock, wayland_sock,
+            ro_binds, rw_root, rw_binds, ctrl_sock, wayland_sock,
             vmm_xdg_dir, args.vcpus, args.ram_mib, args.gpu_shm_mib,
             rs_vmm_fd, args.log_level,
             pulse_sock=pulse_sock, discord_sock=discord_sock,

@@ -61,6 +61,8 @@ static inline long sc6(long n, long a1, long a2, long a3, long a4, long a5, long
 #define MS_RDONLY 1
 #define MS_NOSUID 2
 #define MS_NODEV  4
+#define MS_REMOUNT 32
+#define MS_BIND   4096
 #define MS_MOVE   8192
 #define MNT_DETACH 2
 
@@ -605,6 +607,7 @@ void _start(void) {
     const char *net_gw4 = NULL;
     const char *net_ip6 = NULL;
     const char *net_gw6 = NULL;
+    int rw_hub_mounted = 0;
     char *g_argv[MAX_ARGS];
     size_t n_args = 0;
     char *g_envp[MAX_ENVS];
@@ -640,6 +643,66 @@ void _start(void) {
                 if (!ro && n_rw_mounts < MAX_MOUNTS) {
                     rw_mount_targets[n_rw_mounts++] = target;
                 }
+            }
+        } else if (starts_with(line, "mount_rw_hub=")) {
+            const char *tag = line + 13;
+            sc6(SYS_mkdir, (long)"/mnt_rw", 0755, 0, 0, 0, 0);
+            long mrc = sc6(SYS_mount, (long)tag, (long)"/mnt_rw", (long)"virtiofs",
+                           MS_NODEV | MS_NOSUID, 0, 0);
+            if (mrc < 0) {
+                pstr("sandbox-vm-init: mount virtiofs hub "); pstr(tag);
+                pstr(" failed: "); pnum(mrc); pstr("\n");
+                poweroff();
+            }
+            rw_hub_mounted = 1;
+        } else if (starts_with(line, "bind_rw=")) {
+            char *spec = line + 8;
+            char *colon = spec;
+            while (*colon && *colon != ':') colon++;
+            if (*colon == ':') {
+                *colon = '\0';
+                const char *sub = spec;
+                const char *target = colon + 1;
+                char src[512];
+                size_t sl = slen(sub);
+                if (8 + sl + 1 < sizeof(src)) {
+                    mcpy(src, "/mnt_rw/", 8);
+                    mcpy(src + 8, sub, sl + 1);
+                    char dst[512];
+                    join_newroot(dst, sizeof(dst), target);
+                    mkdir_p(dst);
+                    long mrc = sc6(SYS_mount, (long)src, (long)dst, 0, MS_BIND, 0, 0);
+                    if (mrc < 0) {
+                        pstr("sandbox-vm-init: bind_rw "); pstr(sub); pstr(" -> "); pstr(target);
+                        pstr(" failed: "); pnum(mrc); pstr("\n");
+                        poweroff();
+                    }
+                    if (n_rw_mounts < MAX_MOUNTS) {
+                        rw_mount_targets[n_rw_mounts++] = target;
+                    }
+                }
+            }
+        } else if (starts_with(line, "bind_ro=")) {
+            char *spec = line + 8;
+            char *colon = spec;
+            while (*colon && *colon != ':') colon++;
+            if (*colon == ':') {
+                *colon = '\0';
+                const char *src_rel = spec;
+                const char *target = colon + 1;
+                char src[512];
+                char dst[512];
+                join_newroot(src, sizeof(src), src_rel);
+                join_newroot(dst, sizeof(dst), target);
+                mkdir_p(dst);
+                long mrc = sc6(SYS_mount, (long)src, (long)dst, 0, MS_BIND | MS_RDONLY, 0, 0);
+                if (mrc < 0) {
+                    pstr("sandbox-vm-init: bind_ro "); pstr(src_rel); pstr(" -> "); pstr(target);
+                    pstr(" failed: "); pnum(mrc); pstr("\n");
+                    poweroff();
+                }
+                sc6(SYS_mount, 0, (long)dst, 0,
+                    MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NODEV | MS_NOSUID, 0, 0);
             }
         } else if (starts_with(line, "tmpfs=")) {
             char *spec = line + 6;
@@ -685,6 +748,10 @@ void _start(void) {
     }
     g_argv[n_args] = NULL;
     g_envp[n_envs] = NULL;
+
+    if (rw_hub_mounted) {
+        sc6(SYS_umount2, (long)"/mnt_rw", MNT_DETACH, 0, 0, 0, 0);
+    }
 
     /* Move virtual filesystems into /newroot and chroot. */
     sc6(SYS_mount, (long)"/dev", (long)"/newroot/dev", 0, MS_MOVE, 0, 0);
