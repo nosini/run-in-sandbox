@@ -31,6 +31,23 @@ printf 'vm_tools/sommelier/\n' > "$WORK/src/.git/info/sparse-checkout"
 git -C "$WORK/src" fetch --depth=1 --filter=blob:none origin "$SOMMELIER_COMMIT"
 git -C "$WORK/src" checkout -q FETCH_HEAD
 
+# libkrun 1.19.7 advertises VIRTIO_GPU_F_BLOB_ALIGNMENT (page size) and Linux
+# 7.x virtio-gpu enforces IS_ALIGNED(size, blob_alignment) in verify_blob().
+# Host Wayland compositors (e.g. gamescope/wlroots) send non-page-aligned shmem
+# fds like zwp_linux_dmabuf_feedback_v1 format_table and XKB keymaps; round
+# drm_rc_blob.size up to PAGE_SIZE so RESOURCE_CREATE_BLOB does not return EINVAL.
+python3 - "$WORK/src/vm_tools/sommelier/virtualization/virtgpu_channel.cc" <<'PY'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+src = p.read_text()
+old = "  drm_rc_blob.size = size;\n"
+new = "  drm_rc_blob.size = size ? ((size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1)) : PAGE_SIZE;\n"
+assert src.count(old) == 1, f"unexpected virtgpu_channel.cc create_host_blob layout ({src.count(old)})"
+p.write_text(src.replace(old, new, 1))
+PY
+
 WL_CFLAGS="$(pkg-config --cflags wayland-client | xargs)"
 meson setup "$WORK/build" "$WORK/src/vm_tools/sommelier" \
     --buildtype=release \

@@ -398,7 +398,11 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
         vmm_args += ["--gpu-shm-mib", str(gpu_shm_mib), "--render-server-fd", str(rs_vmm_fd)]
 
     full_cmd = bwrap_cmd + ["--"] + ll_cmd + ["--"] + vmm_args
-    return subprocess.Popen(full_cmd, env=vmm_env, pass_fds=tuple(pass_fds))
+    # Keep stdin detached from the host TTY so libkrun's serial console never
+    # puts the user's terminal into raw mode (which leaves staircase output if
+    # the VM is killed).
+    return subprocess.Popen(full_cmd, env=vmm_env, stdin=subprocess.DEVNULL,
+                            pass_fds=tuple(pass_fds))
 
 
 def terminate_proc(proc, grace=2.5):

@@ -41,7 +41,7 @@ while [ $# -gt 0 ]; do
         --sommelier)   SOMMELIER="$2"; shift 2 ;;
         --mangoapp)    MANGOAPP=1; shift ;;
         --xwayland|--glamor) EXTRA_SUP+=( "$1" ); shift ;;
-        --game-dir|--capture-dir|--home-dir|--proton-dir|--prefix-dir|--workdir|--env|--share-ro|--share-rw)
+        --game-dir|--capture-dir|--home-dir|--proton-dir|--prefix-dir|--workdir|--env|--share-ro|--share-rw|--log-level)
             EXTRA_SUP+=( "$1" "$2" ); shift 2 ;;
         --)            shift; break ;;
         -h|--help)
@@ -62,7 +62,6 @@ GS_ARGS=(
     gamescope
     -W "$WIDTH" -H "$HEIGHT" -w "$WIDTH" -h "$HEIGHT"
     --expose-wayland
-    --xwayland-count 0
 )
 [ "$MANGOAPP" = 1 ] && GS_ARGS+=( --mangoapp )
 
