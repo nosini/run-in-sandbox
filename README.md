@@ -1170,7 +1170,7 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--headless` | no display sockets, compositor or GPU devices; mutually exclusive with display flags |
 | `--mangohud` | the MangoHud overlay. Exporting `MANGOHUD=1` opts in identically. |
 | `--hdr` | HDR for games that offer it; see [HDR](#hdr) |
-| `--virtual-gpu` | Vulkan through a render server of the launch's own, with no GPU device in the sandbox; see [Virtualized GPU](#virtualized-gpu) |
+| `--virtual-gpu` | Vulkan through a render server of the launch's own, keeping GPU device nodes out of the game's reach; see [Virtualized GPU](#virtualized-gpu) |
 | `--gamescope[=ARGS]` | run inside gamescope's nested compositor (default for X11 games); `ARGS` is word-split, so quote the lot |
 | `--proton[=VER]` | run `CMD` as a Windows program; the sandbox cwd becomes the `.exe`'s own directory, since games routinely load assets relative to it |
 | `--mod-loaders` | with `--proton`: load the mod loader a game ships, such as BepInEx; see [Mods](#mods-bepinex-melonloader-and-other-dll-loaders) |
@@ -1367,15 +1367,17 @@ python3 -I ~/.local/lib/sandbox-game/sandbox-discord-bridge --diagnose --name <n
 
 Normally a game opens the GPU's render node itself, and with it the whole
 kernel driver is within its reach. With **Virtualized GPU** in the game's
-preferences (`--virtual-gpu`), the game gets no GPU device at all. Its Vulkan
-goes to Mesa's Venus driver, which hands every command to a render server
-started for this launch alone, over a Unix socket; only the server opens the
-render node. Frames normally reach the display as GPU buffers, without a
-copy through the CPU.
+preferences (`--virtual-gpu`), the game cannot open any GPU device node. Its
+Vulkan goes to Mesa's Venus driver, which hands every command to a render
+server started for this launch alone, over a Unix socket. In `--wayland` and
+`--x11-backend=satellite` launches, no GPU device nodes are mounted in the
+sandbox at all; under gamescope, gamescope keeps render-node access in its
+outer Landlock domain while the game's inner domain cannot open them. Frames
+normally reach the display as GPU buffers, without a copy through the CPU.
 
 It needs Mesa's Venus driver and virglrenderer's server (openSUSE:
 `zypper in libvulkan_virtio virglrenderer-test-server`), Landlock ABI 6, and
-`./install.sh` for the Xwayland wrapper it uses under gamescope.
+`./install.sh` for the Xwayland wrapper it uses under gamescope and satellite.
 `sandbox-game --check` says whether all of that is there.
 
 What it covers:
@@ -1387,13 +1389,16 @@ What it covers:
 - **64-bit only.** There is no 32-bit Venus driver, so 32-bit programs draw on
   the CPU. Under Proton, 32-bit DXVK in a WoW64 prefix goes through the 64-bit
   driver and is not affected.
-- **Some Vulkan extensions don't come through**, such as
-  `VK_EXT_descriptor_buffer` (used by vkd3d-proton) and `VK_EXT_memory_budget`
-  (used by DXVK). A game that needs one may run slower or not start; turn
-  the setting off for it.
-- **The CPU can't write directly into the GPU's memory.** Through Venus,
-  vkd3d-proton finds the GPU's memory split as on a card without resizable
-  BAR, even where the card has it, and stages uploads through a slower path.
+- **Some Vulkan extensions are unavailable or opt-in.** `VK_EXT_descriptor_buffer`
+  (used by vkd3d-proton) does not come through Venus on Mesa 26.2;
+  `VK_EXT_memory_budget` (used by DXVK and vkd3d-proton) is off by default in
+  Mesa's Venus driver and can be enabled per game with `--env VN_DEBUG=mem_budget`
+  (`vtest` is preserved automatically). A game that needs an unsupported
+  extension may run slower or not start; turn the setting off for it.
+- **Direct CPU-to-VRAM BAR mappings are unavailable over vtest.** Without PCI
+  BAR / resizable BAR mappings over the socket transport, host-visible GPU
+  allocations stage through `dma-buf` exports, which can slow heavy uploads in
+  vkd3d-proton.
 
 It is refused with **host X11**, whose X server would hand the game a render
 node anyway, with the **systemd separate uid backend**, whose uid cannot reach
@@ -1434,11 +1439,13 @@ So this mode is for games that are light on the GPU, or ones you'd rather
 keep from the kernel driver at some cost in speed. Turn it off for a game
 that runs badly.
 
-The render server runs in the game's own memory, CPU and task limits, under
-the sandbox's syscall filter and Landlock rules of its own: no home folder,
-no `/tmp`, no desktop sockets, no network. It still runs as you, so a flaw
-in it that a game could exploit would be one in your account, not only in
-the game's sandbox. It ends with the game, and the game with it. Its log is
+The render server runs in the game's own memory, CPU and task limits, inside a
+minimal read-only rootfs of its own, under a dedicated 64-bit seccomp
+allowlist and Landlock rules with Unix-socket connection restriction and
+signal/abstract-socket scoping: no home folder, no `/tmp`, no desktop sockets,
+no network. It still runs under the host user's UID, so a flaw in it that a
+game could exploit would run as that account rather than inside the game's
+sandbox alone. It ends with the game, and the game with it. Its log is
 `~/game-sandboxes/NAME/venus-server.log`, and its shader cache, kept so
 pipelines are not compiled again on every launch, is
 `~/game-sandboxes/NAME/venus-cache`.

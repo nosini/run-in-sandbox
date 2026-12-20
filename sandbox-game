@@ -4217,7 +4217,7 @@ fi
 # --virtual-gpu: the game's Vulkan goes to Mesa's Venus driver, which
 # talks to a virglrenderer render server over a Unix socket; the server opens
 # the render nodes, the game never does. One server per launch, as the mode
-# would have it: without --multi-clients it forks a child for every
+# would have it: without --no-fork --multi-clients it forks a child for every
 # connection, so each game's contexts live and die with the game.
 #
 # What this sets up is mounts, environment and the script that starts the

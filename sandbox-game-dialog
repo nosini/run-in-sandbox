@@ -1058,7 +1058,7 @@ class Dialog:
         self.switch("hdr", "HDR, for games that offer it (turn it on in the desktop's display settings too)",
                     self.state.values["hdr"] == "1",
                     lambda widget, *_: self.set_value("hdr", "1" if widget.get_active() else "0"))
-        self.switch("virtual_gpu", "Virtualized GPU: Vulkan through a render server, no GPU device in the sandbox "
+        self.switch("virtual_gpu", "Virtualized GPU: Vulkan through a render server, no GPU device for the game "
                     "(OpenGL and 32-bit programs draw on the CPU)",
                     self.state.values["virtual_gpu"] == "1",
                     lambda widget, *_: self.set_value("virtual_gpu", "1" if widget.get_active() else "0"))

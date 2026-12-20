@@ -64,11 +64,10 @@ The satellite fork's popup lifetime regression tests and live Mutter check
 are maintained in [nosini/xwayland-satellite](https://github.com/nosini/xwayland-satellite),
 alongside the fix. The local fork checkout is `../xwayland-satellite`.
 
-The virtualized GPU's tests (`-k virtual`) skip without Mesa's Venus
-driver. They only record arguments and run the render server's wrapper with
-stubs, so in a container or VM without it they can run against a copy of the
-checkout whose `VIRTIO_ICD`, in `sandbox-game` and `tests/test_security.py`,
-names any existing file. Whether games actually reach the GPU through Venus
+The virtualized GPU's unit tests (`-k virtual`) record arguments and run
+the render server's wrapper with stubs, creating a temporary stub ICD when
+Mesa's Venus driver is absent so they run in containers and VMs without
+`libvulkan_virtio`. Whether games actually reach the GPU through Venus
 is for `virtual-gpu/desktop-venus-check.sh`, run in a Wayland desktop
 session: it starts a render server of its own and runs vkcube directly and
 through Venus, on the desktop and in gamescope with and without glamor,
@@ -180,7 +179,7 @@ Run them as an ordinary user from the checkout, with a fresh, short
   working render node descriptor opened outside the game's domain, so
   Landlock and a missing `/dev/dri` don't stop it. The mode therefore runs
   gamescope's and satellite's Xwayland through `virtual-gpu/xwayland-no-glamor`
-  (`-glamor off`, no DRI3), and refuses the host's X server.
+  (`-shm`, no glamor or DRI3), and refuses the host's X server.
 - Without DRI3, Mesa's X11 Vulkan WSI reports no presentation support for
   Venus, and a program that creates a swapchain anyway leaves its window
   unpainted: a browser-based launcher in split display came up white and
