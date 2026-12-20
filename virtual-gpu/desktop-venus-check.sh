@@ -30,6 +30,14 @@ while [ "$#" -gt 0 ]; do
 done
 [ "${#runs[@]}" -gt 0 ] || runs=( direct/desktop direct/gamescope venus/desktop venus/gamescope
                                    venus/gamescope-noglamor )
+for run in "${runs[@]}"; do
+    case "$run" in
+        direct/desktop|direct/gamescope|direct/gamescope-noglamor|\
+        venus/desktop|venus/gamescope|venus/gamescope-noglamor) ;;
+        *) echo "desktop-venus-check: unknown run '$run' (use direct|venus with desktop|gamescope|gamescope-noglamor)" >&2
+           exit 1 ;;
+    esac
+done
 results="${results:-$checkout/.gpu-check/venus-$(date +%Y%m%d-%H%M%S)}"
 
 die() { echo "desktop-venus-check: $*" >&2; exit 1; }
@@ -40,7 +48,7 @@ compgen -G '/dev/dri/renderD*' >/dev/null || die "no /dev/dri/renderD* here: no 
 for tool in bwrap gamescope vulkaninfo vkcube virgl_test_server bc python3; do
     command -v "$tool" >/dev/null || die "$tool not found"
 done
-[ -e /usr/share/vulkan/icd.d/virtio_icd.x86_64.json ] || die "libvulkan_virtio is not installed"
+[ -e "/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json" ] || die "libvulkan_virtio is not installed"
 
 mkdir -p "$results" || die "cannot make $results"
 results="$(realpath "$results")"
@@ -60,7 +68,10 @@ note() { printf '%s\n' "$*" | tee -a "$summary"; }
 
 server=""
 cleanup() {
-    [ -z "$server" ] || kill "$server" 2>/dev/null
+    if [ -n "$server" ]; then
+        kill -- -"$server" 2>/dev/null || kill "$server" 2>/dev/null || true
+        wait "$server" 2>/dev/null || true
+    fi
     rm -rf "$scratch"
 }
 trap cleanup EXIT
@@ -68,10 +79,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # One render process per game, as the mode would have it: without
-# --multi-clients the server forks a child for every connection. Only the
-# GPU's drivers: with lavapipe there too, Zink picks that CPU device.
+# --no-fork --multi-clients the server forks a child for every connection.
+# Only the GPU's drivers: with lavapipe there too, Zink picks that CPU device.
 export VENUS_SOCKET="$scratch/venus.sock"
-VK_LOADER_DRIVERS_DISABLE='*lvp*' virgl_test_server --venus --no-virgl --socket-path "$VENUS_SOCKET" > "$results/server.log" 2>&1 &
+VK_LOADER_DRIVERS_DISABLE='*lvp*' setsid virgl_test_server --venus --no-virgl --socket-path "$VENUS_SOCKET" > "$results/server.log" 2>&1 &
 server=$!
 for _ in $(seq 50); do [ -S "$VENUS_SOCKET" ] && break; sleep 0.1; done
 [ -S "$VENUS_SOCKET" ] || die "the Venus server did not start; see $results/server.log"

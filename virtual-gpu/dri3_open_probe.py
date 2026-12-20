@@ -28,12 +28,18 @@ def recv_exact(sock, n, fds):
 def reply(sock, fds):
     while True:
         head = recv_exact(sock, 32, fds)
-        if head[0] == 0:
+        kind = head[0] & 0x7F
+        if kind == 0:
             raise RuntimeError(f"X error {head[1]}")
-        if head[0] == 1:
-            extra = struct.unpack("=I", head[4:8])[0] * 4
+        if kind == 1:
+            extra = struct.unpack("<I", head[4:8])[0] * 4
             return head + recv_exact(sock, extra, fds)
-        # an event: skip
+        # XGE GenericEvent (type 35) carries an extra 4-byte length field.
+        if kind == 35:
+            extra = struct.unpack("<I", head[4:8])[0] * 4
+            if extra:
+                recv_exact(sock, extra, fds)
+        # other events are fixed 32 bytes: skip
 
 
 def pad(b):
@@ -44,28 +50,28 @@ def main():
     path = sys.argv[1]
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.connect(path)
-    sock.sendall(struct.pack("=BxHHHHxx", ord("l"), 11, 0, 0, 0))
+    sock.sendall(struct.pack("<BxHHHHxx", ord("l"), 11, 0, 0, 0))
     fds = []
     head = recv_exact(sock, 8, fds)
     if head[0] != 1:
         print(f"connection refused by the X server (status {head[0]})")
         return
-    setup = recv_exact(sock, struct.unpack("=H", head[6:8])[0] * 4, fds)
-    vendor_len, = struct.unpack("=H", setup[16:18])
+    setup = recv_exact(sock, struct.unpack("<H", head[6:8])[0] * 4, fds)
+    vendor_len, = struct.unpack("<H", setup[16:18])
     formats = setup[21]
     screen = 32 + vendor_len + (-vendor_len % 4) + 8 * formats
-    root, = struct.unpack("=I", setup[screen:screen + 4])
+    root, = struct.unpack("<I", setup[screen:screen + 4])
 
     name = b"DRI3"
-    sock.sendall(struct.pack("=BxHHxx", 98, 2 + len(pad(name)) // 4, len(name)) + pad(name))
+    sock.sendall(struct.pack("<BxHHxx", 98, 2 + len(pad(name)) // 4, len(name)) + pad(name))
     r = reply(sock, fds)
     if not r[8]:
         print("DRI3: not offered by this X server")
         return
     opcode = r[9]
-    sock.sendall(struct.pack("=BBHII", opcode, 0, 3, 1, 2))  # QueryVersion 1.2
+    sock.sendall(struct.pack("<BBHII", opcode, 0, 3, 1, 2))  # QueryVersion 1.2
     reply(sock, fds)
-    sock.sendall(struct.pack("=BBHII", opcode, 1, 3, root, 0))  # Open
+    sock.sendall(struct.pack("<BBHII", opcode, 1, 3, root, 0))  # Open
     try:
         reply(sock, fds)
     except RuntimeError as e:

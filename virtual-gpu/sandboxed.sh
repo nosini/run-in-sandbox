@@ -13,31 +13,47 @@
 # Needs VENUS_SOCKET in venus mode.
 set -euo pipefail
 mode=$1 display=$2; shift 2
+case "$mode" in
+    direct|venus) ;;
+    *) echo "sandboxed.sh: invalid mode '$mode' (use direct or venus)" >&2; exit 1 ;;
+esac
+case "$display" in
+    desktop|gamescope|gamescope-noglamor) ;;
+    *) echo "sandboxed.sh: invalid display '$display' (use desktop, gamescope or gamescope-noglamor)" >&2; exit 1 ;;
+esac
 here="$(cd "$(dirname "$(realpath "$0")")" && pwd)"
 checkout="$(dirname "$here")"
 
+case "$WAYLAND_DISPLAY" in
+    /*) wl_sock="$WAYLAND_DISPLAY" ;;
+    *)  wl_sock="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ;;
+esac
 nodes=(); for n in /dev/dri/renderD*; do [ -c "$n" ] && nodes+=( "$n" ); done
 bw=( --ro-bind /usr /usr --symlink usr/lib64 /lib64 --symlink usr/lib /lib
      --symlink usr/bin /bin --symlink usr/sbin /sbin --ro-bind /etc /etc
      --dev /dev --proc /proc --ro-bind /sys /sys --tmpfs /tmp --dir /tmp/.X11-unix
      --tmpfs /run --perms 0700 --dir /run/user/1
      --ro-bind "$here" /run/check --ro-bind "$checkout/sandbox-landlock" /run/sandbox-landlock
-     --bind "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" /run/host-wayland/wayland-0
+     --ro-bind "$wl_sock" /run/host-wayland/wayland-0
      --clearenv --setenv PATH /usr/bin --setenv LANG C.UTF-8
      --setenv XDG_RUNTIME_DIR /run/user/1 --setenv HOME /tmp
-     --unshare-all --die-with-parent --new-session )
-for n in "${nodes[@]}"; do bw+=( --dev-bind "$n" "$n" ); done
+     --unshare-all --unshare-user --disable-userns --die-with-parent --new-session )
+if [ "$mode" != venus ] || [ "$display" != desktop ]; then
+    for n in "${nodes[@]}"; do bw+=( --dev-bind "$n" "$n" ); done
+fi
 common=( --ls / --ro /usr --ro /etc --ro /sys --ro /run/check --ro /run/sandbox-landlock
          --rw /tmp --rw /proc --ls /dev --rw /dev/null --rw /dev/zero --rw /dev/full
          --rw /dev/random --rw /dev/urandom --rw /dev/shm --rw /dev/pts --rw /run/user/1 )
 outer=( "${common[@]}" --unix-connect /run/host-wayland/wayland-0 ); inner=( "${common[@]}" )
-for n in "${nodes[@]}"; do outer+=( --rw "$n" ); done
+if [ "$mode" != venus ] || [ "$display" != desktop ]; then
+    for n in "${nodes[@]}"; do outer+=( --rw "$n" ); done
+fi
 # What the game alone is given.
 game=( env CHECK_MODE="$mode" CHECK_DISPLAY="$display" )
 if [ "$mode" = venus ]; then
-    bw+=( --bind "$VENUS_SOCKET" /run/venus.sock )
+    bw+=( --ro-bind "$VENUS_SOCKET" /run/venus.sock )
     outer+=( --unix-connect /run/venus.sock ); inner+=( --unix-connect /run/venus.sock )
-    game+=( VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.x86_64.json VN_DEBUG=vtest
+    game+=( VK_DRIVER_FILES="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json" VN_DEBUG=vtest
             VTEST_SOCKET_NAME=/run/venus.sock LIBGL_ALWAYS_SOFTWARE=1
             MESA_LOADER_DRIVER_OVERRIDE=zink )
 else

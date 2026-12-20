@@ -5,7 +5,10 @@
 set -u
 r() { echo "RESULT $CHECK_MODE/$CHECK_DISPLAY $*"; }
 
-node=$(ls /dev/dri/renderD* 2>/dev/null | head -1)
+node=""
+for n in /dev/dri/renderD*; do
+    [ -c "$n" ] && { node="$n"; break; }
+done
 if [ -n "$node" ]; then
     r "render node open: $(python3 -I -c "import os,sys
 try: os.open(sys.argv[1], os.O_RDWR); print('opens')
@@ -13,7 +16,14 @@ except OSError as e: print('refused,', e.strerror)" "$node")"
 else
     r "render node open: none present"
 fi
-r "inherited GPU descriptors: $(ls -l /proc/self/fd/ 2>/dev/null | grep -c -E '/dev/dri|anon_inode:\[?drm' )"
+gpu_fds=0
+for fd in /proc/self/fd/*; do
+    target="$(readlink -- "$fd" 2>/dev/null || true)"
+    case "$target" in
+        /dev/dri*|anon_inode:drm*|anon_inode:\[drm*) gpu_fds=$((gpu_fds + 1)) ;;
+    esac
+done
+r "inherited GPU descriptors: $gpu_fds"
 r "vulkan device: $(vulkaninfo --summary 2>&1 | grep -m1 deviceName | sed 's/.*= //')"
 
 # Frames of a trivial scene, as fast as the present mode allows: what each
@@ -54,6 +64,10 @@ else
         r "OpenGL in gamescope: glxinfo not installed (Mesa-demo-x)"
     fi
     r "DISPLAY: ${DISPLAY:-unset}, GAMESCOPE_WAYLAND_DISPLAY: ${GAMESCOPE_WAYLAND_DISPLAY:-unset}"
-    x="${DISPLAY#*:}"; x="/tmp/.X11-unix/X${x%%.*}"
-    r "X11 DRI3Open: $(python3 -I /run/check/dri3_open_probe.py "$x" 2>&1 | tail -1)"
+    if [ -n "${DISPLAY:-}" ]; then
+        x="${DISPLAY#*:}"; x="/tmp/.X11-unix/X${x%%.*}"
+        r "X11 DRI3Open: $(python3 -I /run/check/dri3_open_probe.py "$x" 2>&1 | tail -1)"
+    else
+        r "X11 DRI3Open: DISPLAY unset"
+    fi
 fi
