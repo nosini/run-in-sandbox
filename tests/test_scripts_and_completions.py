@@ -348,7 +348,9 @@ exit 0
     def test_fetched_commit_is_checked_before_checkout(self):
         stubbin, mark, log = self.satellite_stubs()
         _, script = self.satellite_copy()
-        env = {**os.environ, "PATH": str(stubbin) + ":" + SAFE_PATH,
+        home = self.base / "home"
+        home.mkdir()
+        env = {**os.environ, "HOME": str(home), "PATH": str(stubbin) + ":" + SAFE_PATH,
                "FAKE_REV": "0" * 40,
                "SATELLITE_BUILD_DIR": str(self.base / "build")}
         result = subprocess.run(["bash", str(script), "--from-source"], env=env,
@@ -361,7 +363,9 @@ exit 0
     def test_source_build_checks_out_with_hooks_disabled(self):
         stubbin, mark, log = self.satellite_stubs()
         root, script = self.satellite_copy()
-        env = {**os.environ, "PATH": str(stubbin) + ":" + SAFE_PATH,
+        home = self.base / "home"
+        home.mkdir()
+        env = {**os.environ, "HOME": str(home), "PATH": str(stubbin) + ":" + SAFE_PATH,
                "SATELLITE_BUILD_DIR": str(self.base / "build")}
         result = subprocess.run(["bash", str(script), "--from-source"], env=env,
                                 capture_output=True, text=True, timeout=60)
@@ -371,8 +375,11 @@ exit 0
                     if " checkout " in line]
         self.assertEqual(len(checkout), 1)
         self.assertIn("core.hooksPath=/dev/null", checkout[0])
-        self.assertTrue((root / "sandbox-xwayland-satellite").exists())
-        self.assertTrue((root / "satellite-LICENSE").exists())
+        helpers = home / ".local/lib/sandbox-game"
+        self.assertTrue((helpers / "sandbox-xwayland-satellite").exists())
+        self.assertTrue((helpers / "satellite-LICENSE").exists())
+        self.assertFalse((root / "sandbox-xwayland-satellite").exists())
+        self.assertFalse((root / "satellite-LICENSE").exists())
 
     def test_downloaded_hash_is_taken_from_the_file_itself(self):
         asset = b"satellite payload\n"
@@ -414,14 +421,19 @@ printf 'binary\\n' > "$destination/xwayland-satellite/xwayland-satellite"
         # A backslash and a newline in the work directory used to split the
         # "hash  filename" line that sha256sum --check read.
         build = self.base / "build\\slash\nnewline"
-        env = {**os.environ, "PATH": str(stubbin) + ":" + SAFE_PATH,
+        home = self.base / "home"
+        home.mkdir()
+        env = {**os.environ, "HOME": str(home), "PATH": str(stubbin) + ":" + SAFE_PATH,
                "SATELLITE_BUILD_DIR": str(build)}
         result = subprocess.run(["bash", str(script)], env=env,
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Installed", result.stdout)
-        self.assertTrue((root / "sandbox-xwayland-satellite").exists())
-        self.assertTrue((root / "satellite-LICENSE").exists())
+        helpers = home / ".local/lib/sandbox-game"
+        self.assertTrue((helpers / "sandbox-xwayland-satellite").exists())
+        self.assertTrue((helpers / "satellite-LICENSE").exists())
+        self.assertFalse((root / "sandbox-xwayland-satellite").exists())
+        self.assertFalse((root / "satellite-LICENSE").exists())
 
 
 class CasefoldTests(ScriptTestCase):

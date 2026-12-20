@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Get our private satellite helper without replacing the system package: the
 # fork's prebuilt x86_64 release, or with --from-source a build of it here.
+# Installs directly into ~/.local/lib/sandbox-game/.
 set -euo pipefail
-ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
-BUILD_DIR="${SATELLITE_BUILD_DIR:-$ROOT/.satellite-build}"
+HELPERS="${SANDBOX_HELPERS_DIR:-$HOME/.local/lib/sandbox-game}"
+BUILD_DIR="${SATELLITE_BUILD_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/sandbox-game/satellite-build}"
 # The reviewed fork commit with the popup lifetime fixes and -app-id, and the release
 # built from it. Moving to another one is a change to these lines, never
 # whatever the branch or the tag says today.
@@ -40,7 +41,7 @@ mkdir -p "$BUILD_DIR"
 BUILD_DIR="$(cd -- "$BUILD_DIR" && pwd)"
 WORK="$(mktemp -d "$BUILD_DIR/work.XXXXXX")"
 # -f: Git writes its pack files read-only.
-trap 'rm -rf -- "$WORK"' EXIT
+trap 'rm -rf -- "$WORK"; rmdir -- "$BUILD_DIR" 2>/dev/null || true' EXIT
 
 if [ "$FROM_SOURCE" = 1 ]; then
     git -C "$WORK" init --quiet
@@ -68,6 +69,6 @@ else
     BIN="$WORK/xwayland-satellite/xwayland-satellite"
     LICENSE="$WORK/xwayland-satellite/LICENSE"
 fi
-install -m755 "$BIN" "$ROOT/sandbox-xwayland-satellite"
-install -m644 "$LICENSE" "$ROOT/satellite-LICENSE"
-printf 'Installed %s\nRun ./install.sh to use it from the installed launcher.\n' "$ROOT/sandbox-xwayland-satellite"
+install -Dm755 "$BIN" "$HELPERS/sandbox-xwayland-satellite"
+install -Dm644 "$LICENSE" "$HELPERS/satellite-LICENSE"
+printf 'Installed %s\n' "$HELPERS/sandbox-xwayland-satellite"

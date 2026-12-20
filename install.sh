@@ -321,21 +321,8 @@ elif [ "$SELINUX_MODE" = uninstall ]; then
     fi
     exit 0
 fi
-# The private satellite build travels with its licence; checked before
-# anything is installed, so a missing one stops nothing halfway.
-SATELLITE=0
-if [ -x "$SRC/sandbox-xwayland-satellite" ]; then
-    [ -f "$SRC/satellite-LICENSE" ] || {
-        echo "sandbox-xwayland-satellite needs satellite-LICENSE beside it; rerun ./scripts/get-satellite.sh" >&2
-        exit 1; }
-    SATELLITE=1
-fi
 each_old remove_one
 each install_one
-if [ "$SATELLITE" = 1 ]; then
-    install_one 755 sandbox-xwayland-satellite "$HELPERS"
-    install -Dm644 "$SRC/satellite-LICENSE" "$HELPERS/satellite-LICENSE"
-fi
 # Optional compiled microVM helpers: build when toolchain/libkrun-devel are
 # present, or install prebuilt binaries from the checkout. Missing build deps
 # only leave --microvm unavailable rather than blocking normal installation.

@@ -11537,9 +11537,11 @@ class SatelliteScriptTests(unittest.TestCase):
              'printf license > "$work/LICENSE"')
         shared = base / "shared"
         shared.mkdir()
+        home = base / "home"
+        home.mkdir()
         result = subprocess.run(
             [str(checkout / "scripts/get-satellite.sh"), "--from-source"], text=True,
-            env={**os.environ, "PATH": str(bindir) + ":/usr/bin:/bin",
+            env={**os.environ, "HOME": str(home), "PATH": str(bindir) + ":/usr/bin:/bin",
                  "SATELLITE_BUILD_DIR": str(shared), "CARGO_LOG": str(target_log)},
             cwd=base, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -11548,8 +11550,11 @@ class SatelliteScriptTests(unittest.TestCase):
         self.assertEqual(target.parent.name[:5], "work.")
         self.assertNotEqual(target, shared / "target")
         self.assertFalse((shared / "target").exists())
-        self.assertTrue((checkout / "sandbox-xwayland-satellite").is_file())
-        self.assertTrue((checkout / "satellite-LICENSE").is_file())
+        helpers = home / ".local/lib/sandbox-game"
+        self.assertTrue((helpers / "sandbox-xwayland-satellite").is_file())
+        self.assertTrue((helpers / "satellite-LICENSE").is_file())
+        self.assertFalse((checkout / "sandbox-xwayland-satellite").exists())
+        self.assertFalse((checkout / "satellite-LICENSE").exists())
 
 
 if __name__ == "__main__":
