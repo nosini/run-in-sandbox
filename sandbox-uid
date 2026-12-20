@@ -2010,30 +2010,47 @@ def is_whiteout_dev(st):
 
 def collect_overlay_layer(rw):
     """Walk overlay upper layer RW (without following symlinks or crossing
-    submounts) and return [(dir_path, whiteouts, stale_tmps), ...]."""
+    submounts) and return [(dir_path, whiteouts, stale_tmps), ...].
+
+    Temporarily unlocks owner-owned directories lacking r-x (0o500) during
+    traversal and restores their original permissions bottom-up on exit."""
     layer = []
     if not os.path.isdir(rw) or os.path.islink(rw):
         return layer
+    me = os.getuid()
     root_dev = os.lstat(rw).st_dev
     todo = [rw]
-    while todo:
-        d = todo.pop()
-        whiteouts, stale_tmps = [], []
-        with os.scandir(d) as it:
-            for e in it:
-                st = os.lstat(e.path)
-                if stat.S_ISLNK(st.st_mode) or st.st_dev != root_dev:
-                    continue
-                if stat.S_ISDIR(st.st_mode):
-                    todo.append(e.path)
-                elif e.name.startswith(".sandbox-uid-adopt-") and is_whiteout_dev(st):
-                    stale_tmps.append(e.name)
-                elif e.name.startswith(".wh.") \
-                        and e.name[4:].strip(".") \
-                        and not e.name[4:].startswith(".wh.") \
-                        and stat.S_ISREG(st.st_mode):
-                    whiteouts.append(e.name)
-        layer.append((d, whiteouts, stale_tmps))
+    unlocked = []
+    try:
+        while todo:
+            d = todo.pop()
+            st_d = os.lstat(d)
+            orig_d = stat.S_IMODE(st_d.st_mode)
+            if st_d.st_uid == me and (orig_d & 0o500) != 0o500:
+                os.chmod(d, orig_d | 0o700)
+                unlocked.append((d, orig_d))
+            whiteouts, stale_tmps = [], []
+            with os.scandir(d) as it:
+                for e in it:
+                    st = os.lstat(e.path)
+                    if stat.S_ISLNK(st.st_mode) or st.st_dev != root_dev:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        todo.append(e.path)
+                    elif e.name.startswith(".sandbox-uid-adopt-") and is_whiteout_dev(st):
+                        stale_tmps.append(e.name)
+                    elif e.name.startswith(".wh.") \
+                            and e.name[4:].strip(".") \
+                            and not e.name[4:].startswith(".wh.") \
+                            and stat.S_ISREG(st.st_mode):
+                        whiteouts.append(e.name)
+            layer.append((d, whiteouts, stale_tmps))
+    finally:
+        for d, orig in reversed(unlocked):
+            try:
+                os.chmod(d, orig)
+            except OSError:
+                pass
     return layer
 
 
@@ -2045,13 +2062,14 @@ def convert_overlay_layer(layer, me):
     before unlinking .wh..wh..opq, stale temporary whiteout devices are cleaned
     up, and an already-renamed 0/0 char-device whiteout lets a retry finish
     unlinking its .wh.<name> source cleanly."""
-    for d, whiteouts, stale_tmps in layer:
-        st = os.lstat(d)
-        orig = stat.S_IMODE(st.st_mode)
-        unlocked = st.st_uid == me and (orig & 0o700) != 0o700
-        if unlocked:
-            os.chmod(d, orig | 0o700)
-        try:
+    unlocked = []
+    try:
+        for d, whiteouts, stale_tmps in layer:
+            st = os.lstat(d)
+            orig = stat.S_IMODE(st.st_mode)
+            if st.st_uid == me and (orig & 0o700) != 0o700:
+                os.chmod(d, orig | 0o700)
+                unlocked.append((d, orig))
             try:
                 opaque = os.getxattr(d, "user.fuseoverlayfs.opaque",
                                      follow_symlinks=False) == b"y"
@@ -2115,9 +2133,12 @@ def convert_overlay_layer(layer, me):
                         os.unlink(temporary)
                     raise
                 os.unlink(os.path.join(d, name))
-        finally:
-            if unlocked:
+    finally:
+        for d, orig in reversed(unlocked):
+            try:
                 os.chmod(d, orig)
+            except OSError:
+                pass
 
 
 def clear_fuse_overlay_marker(top):

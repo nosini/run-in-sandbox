@@ -1220,6 +1220,44 @@ class CaptureTests(unittest.TestCase):
         uid.adopt_fuse_overlay(str(cap))
         self.assertEqual(os.getxattr(sub, "user.overlay.opaque"), b"y")
 
+    def test_adopt_fuse_overlay_handles_mode_0000_nested_dirs(self):
+        cap = self.base / "cap"
+        locked = cap / "overlay" / "rw" / "locked"
+        inner = locked / "inner"
+        inner.mkdir(parents=True)
+        (inner / ".wh..wh..opq").write_text("")
+        (inner / ".wh.gone").write_text("")
+        marker = cap / ".overlay-fuse"
+        marker.write_text("")
+        try:
+            os.mknod(cap / "probe", stat.S_IFCHR, 0)
+            os.unlink(cap / "probe")
+            os.setxattr(cap, "user.test_probe", b"1")
+            os.removexattr(cap, "user.test_probe")
+        except OSError as e:
+            self.skipTest(f"no user xattrs or whiteouts here: {e}")
+
+        def _restore():
+            for p in (locked, inner):
+                try:
+                    os.chmod(p, 0o700)
+                except OSError:
+                    pass
+        self.addCleanup(_restore)
+        os.chmod(inner, 0o100)
+        os.chmod(locked, 0o000)
+
+        uid.adopt_fuse_overlay(str(cap))
+        self.assertFalse(marker.exists())
+        self.assertEqual(stat.S_IMODE(os.lstat(locked).st_mode), 0o000)
+        os.chmod(locked, 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(inner).st_mode), 0o100)
+        os.chmod(inner, 0o700)
+        self.assertEqual(os.getxattr(inner, "user.overlay.opaque"), b"y")
+        self.assertFalse((inner / ".wh..wh..opq").exists())
+        self.assertFalse((inner / ".wh.gone").exists())
+        self.assertTrue(uid.is_whiteout_dev(os.lstat(inner / "gone")))
+
     def test_forget_reads_each_entry_once(self):
         cap = self.base / "cap"
         for d in ("overlay/rw/a/b", "home"):

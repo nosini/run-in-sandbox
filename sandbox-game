@@ -481,9 +481,55 @@ list_sandboxes() {
     done
 }
 
+# Unmount a stale FUSE mountpoint (e.g. $CAP/merged left by a SIGKILLed launch)
+# before touching or deleting its directory tree. Fails if still mounted.
+unmount_if_mounted() {                # $1 = mountpoint
+    local mp="$1" i
+    [ -e "$mp" ] || return 0
+    _is_mountpoint() {
+        python3 -I - "$1" <<'PY'
+import os, sys
+p = os.path.abspath(sys.argv[1])
+parent, base = os.path.dirname(p), os.path.basename(p)
+try:
+    parent = os.path.realpath(parent)
+except OSError:
+    pass
+target = os.path.join(parent, base) if base else parent
+try:
+    with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.split(" ")
+            if len(parts) < 5:
+                continue
+            mp = (parts[4].replace("\\040", " ").replace("\\011", "\t")
+                          .replace("\\012", "\n").replace("\\134", "\\"))
+            if mp == target:
+                sys.exit(0)
+except OSError:
+    pass
+sys.exit(1)
+PY
+    }
+    _is_mountpoint "$mp" || return 0
+    for i in 1 2 3 4 5; do
+        fusermount3 -u -- "$mp" 2>/dev/null || fusermount -u -- "$mp" 2>/dev/null || true
+        _is_mountpoint "$mp" || return 0
+        sleep 0.1
+    done
+    fusermount3 -uz -- "$mp" 2>/dev/null || fusermount -uz -- "$mp" 2>/dev/null || true
+    ! _is_mountpoint "$mp"
+}
+
 delete_sandbox() {                    # $1 = NAME
     stopped_sandbox "$1" || return 1
     local d="$SANDBOXES/$1"
+    unmount_if_mounted "$d/merged" || {
+        echo "sandbox-game: cannot unmount stale overlay at $d/merged; refusing to delete $d" >&2
+        return 1; }
+    unmount_if_mounted "$d/proton/merged" || {
+        echo "sandbox-game: cannot unmount stale overlay at $d/proton/merged; refusing to delete $d" >&2
+        return 1; }
     confirm "Delete $d ($(du -sh "$d" 2>/dev/null | cut -f1 || true)) -- saves, settings and Wine prefix with it?" || {
         echo "left alone"; return 1; }
     reclaim "$d" || return 1
@@ -4525,9 +4571,14 @@ if [ "$MICROVM" = 1 ]; then
 elif [ "$SEPARATE_UID" != 0 ] || [[ "$(bwrap --help 2>&1)" == *--overlay* ]]; then     # no grep -q: see probe_limits
     # A prior launch (e.g. --microvm or bwrap without --overlay) may have
     # mounted overlay/rw through fuse-overlayfs, whose .wh..wh..opq markers
-    # kernel overlayfs ignores. Convert under the capture lock before mounting.
-    if [ "$SEPARATE_UID" = 0 ] && [ -e "$CAP/.overlay-fuse" ]; then
-        "$(helper sandbox-uid)" adopt-overlay "$CAP" 18>&- || exit 1
+    # kernel overlayfs ignores. Unmount any stale FUSE mount before converting.
+    if [ "$SEPARATE_UID" = 0 ]; then
+        unmount_if_mounted "$CAP/merged" || {
+            echo "sandbox-game: cannot unmount stale overlay at $CAP/merged" >&2
+            exit 1; }
+        if [ -e "$CAP/.overlay-fuse" ]; then
+            "$(helper sandbox-uid)" adopt-overlay "$CAP" 18>&- || exit 1
+        fi
     fi
     OVERLAY_ARGS=( --overlay-src "$GAMEDIR" --overlay "$CAP/overlay/rw" "$CAP/overlay/work" /game )
     [ -z "$PROTON" ] || OVERLAY_ARGS+=( --overlay-src "$PROTON" --tmp-overlay /proton )
@@ -4535,6 +4586,9 @@ else
     command -v fuse-overlayfs >/dev/null || {
         echo "bwrap lacks --overlay and fuse-overlayfs is not installed" >&2
         echo "install fuse-overlayfs (openSUSE: zypper in fuse-overlayfs)" >&2; exit 1; }
+    unmount_if_mounted "$CAP/merged" || {
+        echo "sandbox-game: cannot unmount stale overlay at $CAP/merged" >&2
+        exit 1; }
     # Mark before mounting so even a SIGKILL-interrupted launch triggers
     # conversion before returning to kernel overlayfs.
     : > "$CAP/.overlay-fuse"

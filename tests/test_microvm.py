@@ -993,6 +993,99 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             self.assertNotEqual(r_compat.returncode, 0)
             self.assertIn("symbolic link is on the way there in /compat", r_compat.stderr)
 
+    def test_delete_and_bwrap_unmount_stale_fuse_merged(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            bindir = base / "repo"
+            bindir.mkdir()
+            mi_file = base / "fake-mountinfo"
+            sg = bindir / "sandbox-game"
+            src = SANDBOX_GAME.read_text()
+            self.assertIn('"/proc/self/mountinfo"', src)
+            src = src.replace('"/proc/self/mountinfo"', f'"{mi_file}"', 1)
+            sg.write_text(src)
+            sg.chmod(0o755)
+            for helper_name in ("sandbox-game-lib", "sandbox-landlock", "sandbox-seccomp", "sandbox-uid"):
+                (bindir / helper_name).symlink_to(ROOT / helper_name)
+
+            log_file = base / "fusermount.log"
+            stubs = base / "stubs"
+            stubs.mkdir()
+            fm = stubs / "fusermount3"
+            fm.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "with open(os.environ['FM_LOG'], 'a') as f:\n"
+                "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "if os.environ.get('FM_FAIL') == '1':\n"
+                "    sys.exit(1)\n"
+                "open(os.environ['FAKE_MI'], 'w').write('')\n"
+            )
+            fm.chmod(0o755)
+            bwrap_stub = stubs / "bwrap"
+            bwrap_stub.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = --help ]; then echo '  --overlay'; exit 0; fi\n"
+                "exit 0\n"
+            )
+            bwrap_stub.chmod(0o755)
+
+            home = base / "home"
+            cap = home / "game-sandboxes" / "stalecap"
+            (cap / "merged").mkdir(parents=True)
+            (cap / "overlay" / "rw").mkdir(parents=True)
+            (cap / "overlay" / "work").mkdir(parents=True)
+            (cap / "home").mkdir(parents=True)
+            (cap / ".overlay-fuse").write_text("")
+            (base / "rt").mkdir(mode=0o700)
+            gdir = base / "game"
+            gdir.mkdir()
+
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["XDG_CONFIG_HOME"] = str(base / "cfg")
+            env["XDG_RUNTIME_DIR"] = str(base / "rt")
+            env["PATH"] = f"{stubs}:{env.get('PATH', '')}"
+            env["FM_LOG"] = str(log_file)
+            env["FAKE_MI"] = str(mi_file)
+
+            mp = str((cap / "merged").resolve())
+            mi_line = f"123 100 0:99 / {mp} rw,nosuid,nodev - fuse.fuse-overlayfs fuse-overlayfs rw\n"
+
+            # 1. If fusermount3 fails to unmount, --delete must refuse and leave $CAP intact.
+            mi_file.write_text(mi_line)
+            e_fail = env.copy()
+            e_fail["FM_FAIL"] = "1"
+            r_fail = subprocess.run(
+                [str(sg), "--delete", "stalecap"],
+                input="y\n", env=e_fail, capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(r_fail.returncode, 0)
+            self.assertIn("cannot unmount stale overlay", r_fail.stderr)
+            self.assertTrue(cap.exists())
+
+            # 2. Switching back to bwrap (--overlay) unmounts stale $CAP/merged before adopt-overlay.
+            log_file.write_text("")
+            mi_file.write_text(mi_line)
+            r_bwrap = subprocess.run(
+                [str(sg), "--headless", "--name", "stalecap", str(gdir), "/bin/true"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_bwrap.returncode, 0, r_bwrap.stderr)
+            self.assertIn(f"-u -- {mp}", log_file.read_text())
+            self.assertFalse((cap / ".overlay-fuse").exists())
+
+            # 3. --delete unmounts stale $CAP/merged and deletes $CAP cleanly.
+            log_file.write_text("")
+            mi_file.write_text(mi_line)
+            r_del = subprocess.run(
+                [str(sg), "--delete", "stalecap"],
+                input="y\n", env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_del.returncode, 0, r_del.stderr)
+            self.assertIn(f"-u -- {mp}", log_file.read_text())
+            self.assertFalse(cap.exists())
+
 
 class GuestInitAndVmmCTests(unittest.TestCase):
     def test_sandbox_vm_init_nofollow_and_read_file_exact(self):
