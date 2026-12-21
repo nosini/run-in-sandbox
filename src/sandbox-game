@@ -4348,8 +4348,14 @@ if [ "$OUTER_DISPLAY" = 0 ] && [ "$HEADLESS" = 0 ] && [ -z "$PROTON" ] && [ "$MI
                 explicit_display=1 ;;
         esac
     done
-    if [ "$relay" = auto ] && [ -z "$WL_CONTEXT_HELPER$RENPY_SPEC$MKXP_SPEC$KIRI_SPEC$PGMMV_SPEC" ]; then
-        relay=1
+    if [ "$relay" = auto ]; then
+        if [ "$HOST_X11" = 1 ]; then
+            # Host X11 clients (including SDL and NW.js) also need WM_CLIENT_MACHINE
+            # stripped so --hostname localhost does not mark the window remote on GNOME.
+            relay=1
+        elif [ -z "$WL_CONTEXT_HELPER$RENPY_SPEC$MKXP_SPEC$KIRI_SPEC$PGMMV_SPEC" ]; then
+            relay=1
+        fi
     fi
     if [ "$relay" = 1 ] && [ "$explicit_display" = 0 ] && relay_path="$(sandbox_helper sandbox-display)"; then
         if [ "$WAYLAND" = 1 ]; then

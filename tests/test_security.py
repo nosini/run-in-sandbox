@@ -9520,6 +9520,18 @@ time.sleep(60)
         self.assertNotIn(helper, tcp_args)
         self.assertEqual(tcp_args[tcp_args.index("/tmp/.X11-unix") - 1], "--ro-bind")
 
+        # Dedicated SDL runners skip the relay on --wayland (SDL hints suffice),
+        # but keep it on --host-x11 so WM_CLIENT_MACHINE=localhost is stripped.
+        self.env["DISPLAY"] = ":123"
+        bundle = self.home / ".local" / "opt" / "pgmmv-player-decrypt-1"
+        (bundle / "bin").mkdir(parents=True)
+        player = bundle / "bin" / "pgmmv-player"
+        player.write_text("#!/bin/sh\n")
+        player.chmod(0o755)
+        self.assertNotIn(helper, self.recorded_args("--pgmmv", "--wayland"))
+        pg_x11 = self.recorded_args("--pgmmv", "--host-x11")
+        self.assertIn(helper, pg_x11)
+
     def test_wayland_relay_can_use_the_security_context_socket(self):
         contexts = []
         self.fake_compositor([(1920, 1080, 0, 0, 0, 1920, 1080)], contexts)

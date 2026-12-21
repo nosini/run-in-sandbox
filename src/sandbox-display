@@ -320,6 +320,12 @@ class X11Requests:
                         self.discard = True
                         if len(self.classed) < MAX_OBJECTS:
                             self.classed.add(window)
+                    # Drop XA_WM_CLIENT_MACHINE (36) on owned windows via NoOperation:
+                    # --hostname localhost otherwise differs from the host's name,
+                    # making Mutter treat the window as remote and skip app matching.
+                    elif self._owns(window) and prop == 36:
+                        out.extend(struct.pack(self.order + "BBH", 127, 0, 1))
+                        self.discard = True
                 elif opcode == 19 and req_len == header + 8:  # DeleteProperty
                     if avail < header + 8:
                         break

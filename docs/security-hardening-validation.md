@@ -168,12 +168,15 @@ Automated (`tests/test_security.py`, against a faked compositor):
   checks that gamescope and headless launches receive neither hint.
 - `test_display_relay_runs_only_inside_direct_native_games` checks the
   placement of the relay after the final Landlock helper for both direct
-  Wayland and local host X11 launches, the host X11 socket mount, and the
-  overrides that bypass it. `test_wayland_relay_can_use_the_security_context_socket`
+  Wayland and local host X11 launches, the host X11 socket mount, the
+  default skip for dedicated SDL runners on `--wayland` versus keeping the
+  relay on `--host-x11` to strip `WM_CLIENT_MACHINE`, and the overrides
+  that bypass it. `test_wayland_relay_can_use_the_security_context_socket`
   checks forced matching with a security context. `tests/test_display.py`
   covers Wayland and X11 protocol rewriting (fragmented requests, object
   reuse, `BIG-REQUESTS`, foreign-window preservation, missing `WM_CLASS`
   injection with sequence-number rewriting and synthetic-error dropping,
+  `XA_WM_CLIENT_MACHINE` stripping via `NoOperation` on owned windows,
   descriptor passing in both directions, concurrent clients, fallback on
   bind failure, and exit status). `tests/test_microvm.py` covers
   `--wayland-app-id` confinement inside the VMM domain (`--unix-connect-only`,
@@ -188,15 +191,22 @@ By hand on the test machine:
 - The live checks were rerun against the final helper on the VM's KDE Plasma
   desktop, and passed: the game runs on the compositor's socket for its
   security context, and `--check` reports it.
+- Live headless validation on stock GNOME Shell 51.2 (without Wayland
+  security contexts; `sandbox-game --check` reports none): all 11 paths
+  matched their hidden `sandbox-game-NAME.desktop` entry with
+  `window_backed=False` and `sandboxed=None` — direct Wayland (app-ID
+  rewrite and missing app ID), SDL 3 and SDL 2 on direct Wayland, direct
+  host X11 (`WM_CLASS` rewrite, missing `WM_CLASS`, and SDL 3 and SDL 2
+  with `WM_CLIENT_MACHINE` stripped so windows are not marked remote),
+  `gamescope-app-id.so` with `libdecor`, the confined MicroVM
+  `wayland-socket` relay, and the manual `StartupWMClass` fallback.
 
 Not covered:
 
-- Mutter, and any other compositor without security contexts, only through the
-  fallback paths the faked-compositor tests exercise; no live run.
 - A compositor that offers the manager but refuses a context, live; the
   faked-compositor test stands in for it.
-- How compositors other than KWin treat a sandboxed connection, and real GPU
-  hardware: as above, not on the test machine.
+- Real GPU hardware on compositors other than KWin and headless Mutter: as
+  above, not on the test machine.
 
 ## Results
 

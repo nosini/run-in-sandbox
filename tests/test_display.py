@@ -297,12 +297,20 @@ class X11Tests(unittest.TestCase):
         malformed = struct.pack("<BBHIIIB3xI", 18, 0, 7, wid, 67, 31, 8, 99) + b"abcd"
         # Large BIG-REQUESTS payload (PutImage-like opcode 72) streams intact.
         big_other = struct.pack("<BBHI", 72, 0, 0, 2 + 100) + b"\xab" * 400
+        # XA_WM_CLIENT_MACHINE (36) on owned windows is replaced with NoOperation (127),
+        # leaving foreign windows untouched and keeping sequence numbers aligned.
+        own_machine = x11_change_prop(wid, 36, 31, 8, b"localhost")
+        foreign_machine = x11_change_prop(foreign, 36, 31, 8, b"otherhost")
+        noop = struct.pack("<BBH", 127, 0, 1)
         self.assertEqual(stream.feed(big_cls), expected_cls)
         self.assertEqual(stream.feed(foreign_cls), foreign_cls)
         self.assertEqual(stream.feed(wrong_type), wrong_type)
         self.assertEqual(stream.feed(wrong_mode), wrong_mode)
         self.assertEqual(stream.feed(malformed), malformed)
         self.assertEqual(stream.feed(big_other[:11]) + stream.feed(big_other[11:]), big_other)
+        self.assertEqual(stream.feed(own_machine), noop)
+        self.assertEqual(stream.feed(foreign_machine), foreign_machine)
+        self.assertEqual(stream.inserted, [])
 
     def test_missing_wm_class_injected_before_map_with_sequence_tracking(self):
         root = 0x100

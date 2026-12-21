@@ -521,10 +521,13 @@ if [ -n "$APPDIR" ]; then
     # selects the game's profile and saves.
     if [ -n "$NW_CLASS" ]; then
         CMD+=( "--class=$NW_CLASS" )
-        # Under --microvm, Sommelier prefixes guest Wayland app IDs with
-        # org.chromium.guest_os.termina.wayland., so keep the display relay
-        # enabled there on desktops without security contexts.
-        [ "$(cfg_isolation)" = microvm ] || export SANDBOX_DISPLAY_RELAY="${SANDBOX_DISPLAY_RELAY:-0}"
+        # Direct Wayland NW.js sets its own app_id; --host-x11 still needs
+        # sandbox-display to drop WM_CLIENT_MACHINE=localhost (so GNOME does
+        # not treat the window as remote), and --microvm needs it because
+        # Sommelier prefixes guest Wayland app IDs.
+        if [ "$WL" = 1 ] && [ "$(cfg_isolation)" != microvm ]; then
+            export SANDBOX_DISPLAY_RELAY="${SANDBOX_DISPLAY_RELAY:-0}"
+        fi
     fi
     if [ "$(cfg_get webgl auto)" = vulkan ]; then
         CMD+=( --use-angle=vulkan

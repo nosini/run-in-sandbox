@@ -178,16 +178,19 @@ desktop file ID, which is why the entries sit directly in `applications/`.
 
 On stock GNOME, window matching depends on how the game draws its windows.
 
-- For direct native Wayland and host X11 games such as Godot,
-  `sandbox-display` gives each standard Wayland window (`xdg_toplevel`)
-  the app ID `sandbox-game-NAME` and each top-level X11 window owned by
-  the sandbox the `WM_CLASS` `sandbox-game-NAME`. This also works when a
-  game supplies no ID or changes it later; other host X11 clients'
-  windows are left untouched. The relay runs inside the sandbox and
-  passes protocol messages and file descriptors between the game and the
-  display server. It adds a process and can increase latency. Wayland
-  desktops that provide a security context skip it for `--wayland`, and
-  games using the dedicated SDL or NW.js runners skip it by default.
+- For direct native Wayland and host X11 games, `sandbox-display` gives
+  each standard Wayland window (`xdg_toplevel`) the app ID
+  `sandbox-game-NAME` and each top-level X11 window owned by the sandbox
+  the `WM_CLASS` `sandbox-game-NAME`. Under `--host-x11`, it also drops
+  `WM_CLIENT_MACHINE` on owned windows so `--hostname localhost` does not
+  cause GNOME to treat them as remote and skip app matching. This works
+  when a game supplies no ID or changes it later; other host X11 clients'
+  windows are left untouched. The relay runs inside the sandbox and passes
+  protocol messages and file descriptors between the game and the display
+  server. It adds a process and can increase latency. For `--wayland`,
+  desktops that provide a security context and games using the dedicated
+  SDL or NW.js runners skip it by default; for `--host-x11`, it runs by
+  default for those runners too so `WM_CLIENT_MACHINE` is stripped.
 - Native SDL games running directly on the desktop with `--wayland` or
   `--host-x11` get the app ID or window class `sandbox-game-NAME`. The
   launcher sets `SDL_APP_ID` for SDL 3 and `SDL_VIDEO_WAYLAND_WMCLASS` or
