@@ -521,7 +521,10 @@ if [ -n "$APPDIR" ]; then
     # selects the game's profile and saves.
     if [ -n "$NW_CLASS" ]; then
         CMD+=( "--class=$NW_CLASS" )
-        export SANDBOX_DISPLAY_RELAY="${SANDBOX_DISPLAY_RELAY:-0}"
+        # Under --microvm, Sommelier prefixes guest Wayland app IDs with
+        # org.chromium.guest_os.termina.wayland., so keep the display relay
+        # enabled there on desktops without security contexts.
+        [ "$(cfg_isolation)" = microvm ] || export SANDBOX_DISPLAY_RELAY="${SANDBOX_DISPLAY_RELAY:-0}"
     fi
     if [ "$(cfg_get webgl auto)" = vulkan ]; then
         CMD+=( --use-angle=vulkan

@@ -588,6 +588,17 @@ def find_security_helper(repo_root, name):
     return repo_root / name
 
 
+def find_display_helper(repo_root):
+    for candidate in (
+        repo_root / "src/sandbox-display",
+        repo_root / "sandbox-display",
+        Path.home() / ".local/lib/sandbox-game/sandbox-display",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def compile_seccomp(repo_root, mode_flag, out_path):
     seccomp_tool = find_security_helper(repo_root, "sandbox-seccomp")
     if not seccomp_tool.is_file():
@@ -712,7 +723,7 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
                        ro_binds, rw_root, rw_binds, ctrl_sock, wayland_sock,
                        vmm_xdg_dir, vcpus, ram_mib, gpu_shm_mib, rs_vmm_fd, log_level,
                        pulse_sock=None, discord_sock=None, attach_dir=None, attach_sock=None,
-                       net_vmm_fd=-1, net_mac="", seccomp_bpf=None):
+                       net_vmm_fd=-1, net_mac="", seccomp_bpf=None, wayland_app_id=""):
     landlock = str(find_security_helper(repo_root, "sandbox-landlock"))
     if not os.path.exists("/dev/kvm"):
         fail("/dev/kvm is not available")
@@ -831,12 +842,37 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
         "HOME": "/tmp",
         "XDG_RUNTIME_DIR": vmm_xdg,
     }
+    vmm_sock_path = ""
     if wayland_sock:
         sock_name = os.path.basename(wayland_sock)
         vmm_sock_path = f"{vmm_xdg}/{sock_name}"
         bwrap_cmd += ["--ro-bind", wayland_sock, vmm_sock_path]
         ll_cmd += ["--unix-connect", vmm_sock_path]
         vmm_env["WAYLAND_DISPLAY"] = sock_name
+
+    display_wrap = []
+    if wayland_sock and wayland_app_id:
+        display_helper = find_display_helper(repo_root)
+        if display_helper is not None:
+            vmm_display_helper = "/sandbox-display"
+            vmm_display_dir = "/run/vm/display"
+            vmm_display_sock = f"{vmm_display_dir}/wayland-0"
+            bwrap_cmd += [
+                "--ro-bind", str(display_helper), vmm_display_helper,
+                "--perms", "0700", "--dir", vmm_display_dir,
+            ]
+            ll_cmd += [
+                "--ro", vmm_display_helper,
+                "--rw", vmm_display_dir,
+                "--unix-connect", vmm_display_dir,
+            ]
+            display_wrap = [
+                "/usr/bin/python3", "-I", vmm_display_helper,
+                "wayland-socket", vmm_sock_path, vmm_display_sock, wayland_app_id,
+            ]
+        else:
+            sys.stderr.write("sandbox-vm-supervisor: warning: sandbox-display helper not found; "
+                             "skipping Wayland app ID rewrite\n")
 
     if pulse_sock:
         bwrap_cmd += ["--ro-bind", pulse_sock, vmm_pulse_sock]
@@ -873,7 +909,7 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
             pass_fds.append(net_vmm_fd)
             vmm_args += ["--net-fd", f"{net_vmm_fd}:{net_mac}"]
 
-        full_cmd = bwrap_cmd + ["--"] + ll_cmd + ["--"] + vmm_args
+        full_cmd = bwrap_cmd + ["--"] + ll_cmd + ["--"] + display_wrap + vmm_args
         # Keep stdin detached from the host TTY so libkrun's serial console never
         # puts the user's terminal into raw mode (which leaves staircase output if
         # the VM is killed).
@@ -1057,7 +1093,9 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
         gdir = os.path.dirname(guest_path)
         lines += [
             f"mkdir -p {shlex.quote(gdir)}",
-            f"ln -snf {shlex.quote(helper_path)} {shlex.quote(guest_path)}",
+            f"if [ -x {shlex.quote(helper_path)} ]; then "
+            f"cp -p {shlex.quote(helper_path)} {shlex.quote(guest_path)}; "
+            f"else ln -snf {shlex.quote(helper_path)} {shlex.quote(guest_path)}; fi",
         ]
     if use_sommelier:
         lines += [
@@ -1221,6 +1259,8 @@ def main():
     p.add_argument("--home-dir", default="", help="Writable guest /home/sandbox host directory")
     p.add_argument("--wayland-socket", default="",
                    help="Single permitted host Wayland socket (gamescope or security-context)")
+    p.add_argument("--wayland-app-id", default="",
+                   help="Rewrite guest xdg_toplevel app IDs to this desktop file ID via sandbox-display")
     p.add_argument("--sommelier", default="",
                    help="Path to sommelier binary (auto-detected when --wayland-socket is set)")
     p.add_argument("--xwayland", action="store_true",
@@ -1290,6 +1330,11 @@ def main():
         fail("--skip-gpu-probe is not permitted when GPU is enabled", 2)
     if args.xwayland and not args.wayland_socket:
         fail("--xwayland requires --wayland-socket", 2)
+    if args.wayland_app_id:
+        if "\x00" in args.wayland_app_id:
+            fail("NUL bytes in --wayland-app-id are not supported", 2)
+        if not args.wayland_socket:
+            fail("--wayland-app-id requires --wayland-socket", 2)
     if args.gpu_shm_mib > 0 and not args.render_node and not args.allow_lavapipe:
         nodes = sorted(Path("/dev/dri").glob("renderD*"))
         if nodes:
@@ -1668,6 +1713,7 @@ def main():
             net_vmm_fd=(policy_net.vmm_sock.fileno() if policy_net is not None else -1),
             net_mac=args.net_mac,
             seccomp_bpf=vmm_seccomp,
+            wayland_app_id=args.wayland_app_id,
         )
         if vmm_pair is not None:
             vmm_pair[1].close()

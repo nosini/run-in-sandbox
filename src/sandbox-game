@@ -4026,14 +4026,12 @@ if [ "$GS" = 1 ]; then
         fi
     fi
     GS_CMD=( env WAYLAND_DISPLAY="$HOST_WL" )
-    # Only the sandboxed gamescope gets this fixed preload. Its constructor
-    # drops both variables before gamescope starts any children. Never look
-    # up a shared library on PATH or load one into the host's VM launcher.
-    if [ "$MICROVM" = 0 ]; then
-        GS_APP_ID_LIB="$(sandbox_helper gamescope-app-id.so || true)"
-        if [ -n "$GS_APP_ID_LIB" ]; then
-            GS_CMD+=( LD_PRELOAD=/run/gamescope-app-id.so "SANDBOX_GAMESCOPE_APP_ID=sandbox-game-$NAME" )
-        fi
+    # Give gamescope this fixed preload. Its constructor drops both variables
+    # before gamescope starts any children. Never look up a shared library on
+    # PATH.
+    GS_APP_ID_LIB="$(sandbox_helper gamescope-app-id.so || true)"
+    if [ "$MICROVM" = 0 ] && [ -n "$GS_APP_ID_LIB" ]; then
+        GS_CMD+=( LD_PRELOAD=/run/gamescope-app-id.so "SANDBOX_GAMESCOPE_APP_ID=sandbox-game-$NAME" )
     fi
     GS_CMD+=( gamescope "${GS_ARGS[@]}" )
     # gamescope serves no Wayland socket to its children unless asked, and
@@ -5449,7 +5447,11 @@ if [ "$MICROVM" = 1 ]; then
         wait "$BW" && rc=0 || rc=$?
         BW=""
     elif [ "$GS" = 1 ]; then
-        MVM_GS=( env WAYLAND_DISPLAY="$WL_HOST" gamescope "${GS_ARGS[@]}" )
+        MVM_GS=( env WAYLAND_DISPLAY="$WL_HOST" )
+        if [ -n "$GS_APP_ID_LIB" ]; then
+            MVM_GS+=( "LD_PRELOAD=$GS_APP_ID_LIB" "SANDBOX_GAMESCOPE_APP_ID=sandbox-game-$NAME" )
+        fi
+        MVM_GS+=( gamescope "${GS_ARGS[@]}" )
         [[ " ${GS_ARGS[*]} " == *" --expose-wayland "* ]] || MVM_GS+=( --expose-wayland )
         [ "$HDR" != 1 ] || [[ " ${GS_ARGS[*]} " == *" --hdr-enabled "* ]] || MVM_GS+=( --hdr-enabled )
         ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_GS[@]}" -- /bin/sh -c '
@@ -5472,8 +5474,19 @@ if [ "$MICROVM" = 1 ]; then
         wait "$BW" && rc=0 || rc=$?
         BW=""
     else
+        mvm_relay="${SANDBOX_DISPLAY_RELAY:-auto}"
+        for ((i = 0; i < ${#ENV_ARGS[@]}; i += 3)); do
+            if [ "${ENV_ARGS[i + 1]}" = SANDBOX_DISPLAY_RELAY ]; then
+                mvm_relay="${ENV_ARGS[i + 2]}"
+            fi
+        done
+        if [ "$mvm_relay" = auto ] && [ -z "$WL_CONTEXT_HELPER" ]; then
+            mvm_relay=1
+        fi
+        MVM_WL_ID=()
+        [ "$mvm_relay" != 1 ] || MVM_WL_ID=( --wayland-app-id "sandbox-game-$NAME" )
         ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_CMD[@]}" \
-            --wayland-socket "$WL_HOST" --xwayland --glamor -- "$@" ) &
+            --wayland-socket "$WL_HOST" "${MVM_WL_ID[@]}" --xwayland --glamor -- "$@" ) &
         BW=$!
         wait "$BW" && rc=0 || rc=$?
         BW=""

@@ -204,6 +204,53 @@ sys.exit(37)
                                              "WAYLAND_DISPLAY": "wayland-0"})
                 self.assertEqual(result.returncode, -sig)
 
+    def test_wayland_socket_mode_rewrites_id_and_preserves_inherited_fds(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as server:
+            host_dir = Path(tmp) / "host"
+            listen_dir = Path(tmp) / "display"
+            host_dir.mkdir()
+            listen_dir.mkdir()
+            host_sock = str(host_dir / "wayland-0")
+            listen_sock = str(listen_dir / "wayland-0")
+            server.bind(host_sock)
+            server.listen()
+            server.settimeout(5)
+            r_fd, w_fd = os.pipe()
+            try:
+                os.write(w_fd, b"vmm-ok")
+                os.close(w_fd)
+                w_fd = -1
+                script = """
+import os, socket, sys
+assert os.environ["XDG_RUNTIME_DIR"] == sys.argv[1]
+assert os.environ["WAYLAND_DISPLAY"] == sys.argv[2]
+assert os.read(int(sys.argv[3]), 6) == b"vmm-ok"
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"]))
+    client.sendall(bytes.fromhex(sys.argv[4]))
+    assert client.recv(1) == b"!"
+sys.exit(41)
+"""
+                with subprocess.Popen(
+                    [sys.executable, "-I", HELPER, "wayland-socket", host_sock, listen_sock, APP_ID,
+                     sys.executable, "-c", script, str(listen_dir), "wayland-0", str(r_fd), CREATE.hex()],
+                    pass_fds=(r_fd,),
+                ) as proc:
+                    try:
+                        with server.accept()[0] as desktop:
+                            desktop.settimeout(3)
+                            expected = CREATE + SET_ID
+                            self.assertEqual(desktop.recv(len(expected), socket.MSG_WAITALL), expected)
+                            desktop.sendall(b"!")
+                        self.assertEqual(proc.wait(timeout=5), 41)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+            finally:
+                os.close(r_fd)
+                if w_fd >= 0:
+                    os.close(w_fd)
+
 
 class X11Tests(unittest.TestCase):
     def _ready(self, order="<", base=0x00400000, mask=0x001fffff, roots=(0x100,), scope=None):

@@ -412,7 +412,9 @@ def accept_clients(listener, desktop, app_id, protocol, scope):
 
 def main(argv):
     if len(argv) < 3:
-        print("usage: sandbox-display wayland APP_ID CMD... | x11 DESKTOP LISTEN APP_ID CMD...",
+        print("usage: sandbox-display wayland APP_ID CMD... | "
+              "wayland-socket DESKTOP LISTEN APP_ID CMD... | "
+              "x11 DESKTOP LISTEN APP_ID CMD...",
               file=sys.stderr)
         return 2
     mode = argv[0]
@@ -425,6 +427,12 @@ def main(argv):
         desktop = os.path.join(runtime, env["WAYLAND_DISPLAY"])
         env["WAYLAND_DISPLAY"] = "wayland-sandbox"
         path = os.path.join(runtime, env["WAYLAND_DISPLAY"])
+    elif mode == "wayland-socket" and len(argv) >= 5:
+        protocol = WaylandRequests
+        scope = None
+        desktop, path, app_id, cmd = argv[1], argv[2], argv[3], argv[4:]
+        env["XDG_RUNTIME_DIR"] = os.path.dirname(path)
+        env["WAYLAND_DISPLAY"] = os.path.basename(path)
     elif mode == "x11" and len(argv) >= 5:
         protocol = X11Requests
         scope = X11Scope()
@@ -449,7 +457,9 @@ def main(argv):
                 print(f"sandbox-display: {exec_error}", file=sys.stderr)
                 return 127
         try:
-            game = subprocess.Popen(cmd, env=env)
+            # Preserve explicitly inherited descriptors (e.g. VMM render-server
+            # and network sockets); listener is SOCK_CLOEXEC and closes on exec.
+            game = subprocess.Popen(cmd, env=env, close_fds=False)
         except OSError as error:
             print(f"sandbox-display: {error}", file=sys.stderr)
             return 127

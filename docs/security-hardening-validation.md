@@ -175,7 +175,10 @@ Automated (`tests/test_security.py`, against a faked compositor):
   reuse, `BIG-REQUESTS`, foreign-window preservation, missing `WM_CLASS`
   injection with sequence-number rewriting and synthetic-error dropping,
   descriptor passing in both directions, concurrent clients, fallback on
-  bind failure, and exit status).
+  bind failure, and exit status). `tests/test_microvm.py` covers
+  `--wayland-app-id` confinement inside the VMM domain (`--unix-connect-only`,
+  non-`/tmp` paths, inherited-fd preservation) and `gamescope-app-id.so`
+  preloading for `--microvm` gamescope launches.
 
 By hand on the test machine:
 

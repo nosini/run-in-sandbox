@@ -206,18 +206,24 @@ On stock GNOME, window matching depends on how the game draws its windows.
 - Gamescope's Wayland backend normally uses the same app ID, `gamescope`,
   for every game. When a C compiler and libc headers are available,
   `./install.sh` builds an optional helper, `gamescope-app-id.so`. The
-  launcher preloads it into sandboxed gamescope to replace that ID with
-  `sandbox-game-NAME` when gamescope calls libdecor. Gamescope keeps its
-  usual ID without the helper, with builds that bypass libdecor, or with
-  `--microvm`, which runs gamescope on the host.
+  launcher preloads it into gamescope (including under `--microvm`) to
+  replace that ID with `sandbox-game-NAME` when gamescope calls libdecor,
+  and clears its preload before gamescope starts any child processes.
+  Gamescope keeps its usual ID without the helper or with builds that
+  bypass libdecor.
+- For `--microvm --wayland` (without gamescope) on desktops without
+  Wayland security contexts, `sandbox-vm-supervisor` runs
+  `sandbox-display` inside the confined VMM domain to give every guest
+  window (Wayland and Xwayland, including Proton) the app ID
+  `sandbox-game-NAME`.
 
 To disable the relay for a game, add `SANDBOX_DISPLAY_RELAY=0` to its
 environment in **Settings**. Set it to `1` to force the relay even on a
 desktop with Wayland security contexts or for an SDL runner. The CLI
 accepts `--wayland --env SANDBOX_DISPLAY_RELAY=1` or
 `--host-x11 --env SANDBOX_DISPLAY_RELAY=0`. Explicit display or SDL ID
-overrides take precedence. The relay never runs for Proton, gamescope,
-headless or microVM launches, or for TCP X11 `DISPLAY` addresses.
+overrides take precedence. The relay never runs for non-microVM Proton,
+gamescope, headless launches, or TCP X11 `DISPLAY` addresses.
 
 For other games with a missing or incorrect icon, open **Overview → Game
 details → Taskbar window class**. Enter the exact Wayland app ID or X11

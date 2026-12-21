@@ -304,6 +304,66 @@ class ConfinementCommandTests(unittest.TestCase):
                 "WAYLAND_DISPLAY": "wayland-0",
             })
 
+    def test_start_confined_vmm_wraps_with_sandbox_display_when_wayland_app_id_set(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix="sandbox-vm-run-") as td:
+            run_tmp = Path(td)
+            stage_root = run_tmp / "root"
+            rw_root = run_tmp / "rw"
+            vmm_xdg = run_tmp / "vmm-xdg"
+            ctrl_sock = run_tmp / "ctrl.sock"
+            seccomp_bpf = run_tmp / "vmm-seccomp.bpf"
+            seccomp_bpf.write_bytes(b"BPF")
+            for d in (stage_root, rw_root, vmm_xdg):
+                d.mkdir(parents=True, exist_ok=True)
+            ctrl_sock.touch()
+
+            rs_a, rs_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            self.addCleanup(rs_a.close)
+            self.addCleanup(rs_b.close)
+
+            captured = {}
+            def fake_popen(cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = kwargs.get("env")
+                return mock.Mock()
+
+            with mock.patch.object(SUPERVISOR.os.path, "exists", return_value=True), \
+                 mock.patch.object(SUPERVISOR.subprocess, "Popen", side_effect=fake_popen):
+                SUPERVISOR.start_confined_vmm(
+                    ROOT, run_tmp / "sandbox-vm", run_tmp / "vmlinuz", run_tmp / "initramfs.cpio.gz",
+                    stage_root, [("/usr", str(stage_root / "usr"))],
+                    rw_root, [], ctrl_sock, "/run/user/1000/wayland-0", vmm_xdg,
+                    4, 4096, 2048, rs_b.fileno(), 1,
+                    seccomp_bpf=seccomp_bpf, wayland_app_id="sandbox-game-Demo",
+                )
+
+            cmd = captured["cmd"]
+            sep1 = cmd.index("--")
+            sep2 = cmd.index("--", sep1 + 1)
+            bwrap_part = cmd[:sep1]
+            ll_part = cmd[sep1 + 1:sep2]
+            vmm_part = cmd[sep2 + 1:]
+
+            self.assertIn("/sandbox-display", bwrap_part)
+            self.assertIn("/run/vm/display", bwrap_part)
+            self.assertIn("--unix-connect-only", ll_part)
+            for pair in (("--ro", "/sandbox-display"), ("--rw", "/run/vm/display"),
+                         ("--unix-connect", "/run/vm/display"),
+                         ("--unix-connect", "/run/vm/xdg/wayland-0")):
+                self.assertTrue(
+                    any(ll_part[i:i + 2] == list(pair) for i in range(len(ll_part) - 1)),
+                    f"missing {pair} in {ll_part}",
+                )
+            for i in range(len(ll_part) - 1):
+                if ll_part[i] in ("--ro", "--unix-connect"):
+                    self.assertFalse(ll_part[i + 1].startswith("/tmp/"))
+            self.assertEqual(vmm_part[:8], [
+                "/usr/bin/python3", "-I", "/sandbox-display", "wayland-socket",
+                "/run/vm/xdg/wayland-0", "/run/vm/display/wayland-0",
+                "sandbox-game-Demo", "/run/vm/sandbox-vm",
+            ])
+
     def test_start_confined_render_server_namespaces_and_env(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as td:
@@ -493,6 +553,16 @@ class SupervisorHelperTests(unittest.TestCase):
             # Colon in host path must fail closed instead of misparsing.
             with self.assertRaises(SystemExit):
                 SUPERVISOR.stage_bind_ro_files(["/tmp/a:b:/etc/x"], ["/game"], helpers)
+
+            # Executable /tmp binds must be copied rather than symlinked in guest-run.sh
+            # so $ORIGIN and /proc/self/exe stay in the target directory (e.g. NW.js /tmp/nwrun).
+            wrapper = base / "guest-run.sh"
+            SUPERVISOR.write_guest_wrapper(
+                wrapper, False, False, False, False,
+                tmp_ro_links=[("/helpers/rofile-0-nw", "/tmp/nwrun/Game")],
+            )
+            text = wrapper.read_text()
+            self.assertIn("if [ -x /helpers/rofile-0-nw ]; then cp -p /helpers/rofile-0-nw /tmp/nwrun/Game", text)
 
     def test_wait_for_guest_exit_monitors_helper_crashes(self):
         from unittest import mock
@@ -1089,6 +1159,118 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             )
             self.assertNotEqual(r_colon.returncode, 0)
             self.assertIn("path with ':' cannot be bound read-only", r_colon.stderr)
+
+    def test_microvm_taskbar_matching_for_gamescope_and_wayland(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            bindir = base / "repo"
+            bindir.mkdir()
+            (bindir / "microvm").mkdir()
+            sg = bindir / "sandbox-game"
+            src = SANDBOX_GAME.read_text()
+            for needle in (
+                'if [ ! -c /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then',
+                'if [ ! -r "/usr/lib/modules/$(uname -r)/vmlinuz" ]; then',
+                'if [ ! -x /usr/libexec/virgl_render_server ]; then',
+                'if [ ! -e "$VIRTIO_ICD" ]; then',
+            ):
+                self.assertIn(needle, src)
+                src = src.replace(needle, 'if false; then', 1)
+            sg.write_text(src)
+            sg.chmod(0o755)
+            for helper_name in ("sandbox-game-lib", "sandbox-landlock", "sandbox-seccomp"):
+                (bindir / helper_name).symlink_to(repo_path(helper_name))
+
+            args_out = base / "sup-args.json"
+            sup = bindir / "microvm" / "sandbox-vm-supervisor"
+            sup.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "with open(os.environ['OUT_ARGS'], 'w') as f:\n"
+                "    json.dump(sys.argv[1:], f)\n"
+            )
+            sup.chmod(0o755)
+
+            gs_out = base / "gs-env.json"
+            stubs = base / "stubs"
+            stubs.mkdir()
+            for tool in ("pasta", "passt", "ip", "bwrap", "fuse-overlayfs"):
+                p = stubs / tool
+                p.write_text("#!/bin/sh\nexit 0\n")
+                p.chmod(0o755)
+            gs = stubs / "gamescope"
+            gs.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "with open(os.environ['GS_OUT'], 'w') as f:\n"
+                "    json.dump({'argv': sys.argv[1:], 'LD_PRELOAD': os.environ.get('LD_PRELOAD'), "
+                "'SANDBOX_GAMESCOPE_APP_ID': os.environ.get('SANDBOX_GAMESCOPE_APP_ID')}, f)\n"
+            )
+            gs.chmod(0o755)
+
+            gdir = base / "game"
+            gdir.mkdir()
+            rt = base / "rt"
+            rt.mkdir(mode=0o700)
+            wl_sock = socket.socket(socket.AF_UNIX)
+            wl_sock.bind(str(rt / "wayland-0"))
+            self.addCleanup(wl_sock.close)
+
+            home = base / "home"
+            home.mkdir()
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["XDG_CONFIG_HOME"] = str(base / "cfg")
+            env["XDG_RUNTIME_DIR"] = str(rt)
+            env["WAYLAND_DISPLAY"] = "wayland-0"
+            env["PATH"] = f"{stubs}:{env.get('PATH', '')}"
+            env["OUT_ARGS"] = str(args_out)
+            env["GS_OUT"] = str(gs_out)
+            env.pop("SANDBOX_DISPLAY_RELAY", None)
+
+            # 1. --microvm --wayland without security context passes --wayland-app-id.
+            r1 = subprocess.run(
+                [str(sg), "--microvm", "--wayland", "--name", "MvmWl", str(gdir), "/bin/true"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            argv1 = json.loads(args_out.read_text())
+            self.assertEqual(argv1[argv1.index("--wayland-app-id") + 1], "sandbox-game-MvmWl")
+
+            # 2. SANDBOX_DISPLAY_RELAY=0 disables --wayland-app-id.
+            args_out.unlink()
+            r2 = subprocess.run(
+                [str(sg), "--microvm", "--wayland", "--name", "MvmWl",
+                 "--env", "SANDBOX_DISPLAY_RELAY=0", str(gdir), "/bin/true"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertNotIn("--wayland-app-id", json.loads(args_out.read_text()))
+
+            # 3. --microvm (gamescope) preloads gamescope-app-id.so when present.
+            helper = home / ".local/lib/sandbox-game/gamescope-app-id.so"
+            helper.parent.mkdir(parents=True, exist_ok=True)
+            helper.touch()
+            r3 = subprocess.run(
+                [str(sg), "--microvm", "--name", "MvmGs", str(gdir), "/bin/true"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            gs_data = json.loads(gs_out.read_text())
+            self.assertEqual(gs_data["LD_PRELOAD"], str(helper))
+            self.assertEqual(gs_data["SANDBOX_GAMESCOPE_APP_ID"], "sandbox-game-MvmGs")
+
+            # Without the helper, gamescope still runs with no LD_PRELOAD.
+            helper.unlink()
+            gs_out.unlink()
+            r4 = subprocess.run(
+                [str(sg), "--microvm", "--name", "MvmGs", str(gdir), "/bin/true"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            gs_data2 = json.loads(gs_out.read_text())
+            self.assertIsNone(gs_data2["LD_PRELOAD"])
+            self.assertIsNone(gs_data2["SANDBOX_GAMESCOPE_APP_ID"])
 
     def test_microvm_ro_bind_rejects_symlinks_in_game_and_compat(self):
         with tempfile.TemporaryDirectory() as td:
