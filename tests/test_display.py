@@ -253,8 +253,8 @@ sys.exit(41)
 
 
 class X11Tests(unittest.TestCase):
-    def _ready(self, order="<", base=0x00400000, mask=0x001fffff, roots=(0x100,), scope=None):
-        stream = relay["X11Requests"](APP_ID, scope)
+    def _ready(self, order="<", base=0x00400000, mask=0x001fffff, roots=(0x100,), scope=None, app_id=APP_ID):
+        stream = relay["X11Requests"](app_id, scope)
         req = x11_setup_req(order, b"MIT-MAGIC-COOKIE-1", b"1234567890abcdef")
         self.assertEqual(stream.feed(req), req)
         rep = x11_setup_reply(order, base=base, mask=mask, roots=roots)
@@ -386,6 +386,55 @@ class X11Tests(unittest.TestCase):
         self.assertEqual(stream.events(x11_reply(65535)), x11_reply(65535))
         self.assertEqual(stream.events(x11_error(0)), b"")
         self.assertEqual(stream.events(x11_reply(1)), x11_reply(0))
+
+    def test_repeated_window_cycles_retire_acknowledged_insertions(self):
+        root = 0x100
+        stream = self._ready(roots=(root,))
+        cycles = relay["MAX_OBJECTS"] + 500
+        client_seq = 0
+        server_seq = 0
+        for i in range(cycles):
+            wid = 0x00400001 + (i & 0xfff)
+            stream.feed(x11_create_window(wid, root) + x11_map_window(wid) + x11_destroy_window(wid))
+            client_seq += 3
+            server_seq += 4  # Create + injected ChangeProperty + Map + Destroy
+            ev = stream.events(x11_event(19, server_seq & 0xffff))
+            self.assertEqual(ev, x11_event(19, client_seq & 0xffff))
+        self.assertEqual(stream.inserted, [])
+        self.assertEqual(stream.retired, cycles)
+
+    def test_delayed_reply_survives_injected_wraparound(self):
+        root = 0x100
+        stream = self._ready(roots=(root,))
+        # Client request 1 expects a reply that is delayed while subsequent
+        # requests (including 2 injected ChangeProperty calls) push server_seq
+        # past 65536 (client_seq = 65535, server_seq = 65537).
+        stream.feed(x11_get_input_focus())  # client 1, server 1
+        stream.feed(x11_create_window(0x00400001, root) + x11_map_window(0x00400001))  # server 2, ins 3, map 4
+        stream.feed(x11_create_window(0x00400002, root) + x11_map_window(0x00400002))  # server 5, ins 6, map 7
+        stream.server_seq += 65530  # 65530 trailing client requests -> server_seq 65537
+        self.assertEqual(stream.inserted, [3, 6])
+        self.assertEqual(stream.events(x11_reply(1)), x11_reply(1))
+        self.assertEqual(stream.events(x11_error(3)), b"")
+        self.assertEqual(stream.events(x11_event(19, 4)), x11_event(19, 3))
+        self.assertEqual(stream.events(x11_event(19, 7)), x11_event(19, 5))
+        self.assertEqual(stream.events(x11_reply(65537 & 0xffff)), x11_reply(65535))
+        self.assertEqual(stream.inserted, [])
+        self.assertEqual(stream.retired, 2)
+
+    def test_empty_app_id_strips_client_machine_without_rewriting_wm_class(self):
+        root = 0x100
+        wid = 0x00400010
+        foreign = 0x00600010
+        stream = self._ready(roots=(root,), app_id="")
+        cls = x11_change_prop(wid, 67, 31, 8, b"custom\0Custom\0")
+        own_machine = x11_change_prop(wid, 36, 31, 8, b"localhost")
+        foreign_machine = x11_change_prop(foreign, 36, 31, 8, b"otherhost")
+        noop = struct.pack("<BBH", 127, 0, 1)
+        reqs = x11_create_window(wid, root) + x11_map_window(wid) + cls + own_machine + foreign_machine
+        expected = x11_create_window(wid, root) + x11_map_window(wid) + cls + noop + foreign_machine
+        self.assertEqual(stream.feed(reqs), expected)
+        self.assertEqual(stream.inserted, [])
 
     def test_cross_connection_window_owned_by_same_sandbox(self):
         scope = relay["X11Scope"]()

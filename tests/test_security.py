@@ -9422,9 +9422,11 @@ time.sleep(60)
         self.assertEqual(args[i - 2], "--ro-bind-data")
 
     def test_host_x11_authority_rewrites_family_local_to_wild(self):
-        # FamilyLocal entries carry the host's real hostname, which would not
-        # match --hostname localhost inside the sandbox.
-        import struct
+        # FamilyLocal entries for the current host carry its real hostname, which
+        # would not match --hostname localhost inside the sandbox. Only entries
+        # matching this host are converted to FamilyWild; other hosts' FamilyLocal
+        # entries are dropped so libXau cannot select an unrelated cookie.
+        import socket, struct
 
         def rec(family, addr, num, name, data):
             parts = [struct.pack(">H", family)]
@@ -9432,9 +9434,21 @@ time.sleep(60)
                 parts.append(struct.pack(">H", len(part)) + part)
             return b"".join(parts)
 
+        host = socket.gethostname().encode()
         auth = self.home / ".Xauthority"
+        stale = b"\x22" * 16
         cookie = b"\x11" * 16
-        auth.write_bytes(rec(256, b"real-host.example", b"0", b"MIT-MAGIC-COOKIE-1", cookie))
+        tcp_cookie = b"\x33" * 16
+        entries = [
+            rec(256, b"other-host.example", b"0", b"MIT-MAGIC-COOKIE-1", stale),
+        ]
+        if host != b"localhost":
+            entries.append(rec(256, b"localhost", b"0", b"MIT-MAGIC-COOKIE-1", stale))
+        entries.extend([
+            rec(256, host, b"0", b"MIT-MAGIC-COOKIE-1", cookie),
+            rec(0, b"\x7f\x00\x00\x01", b"0", b"MIT-MAGIC-COOKIE-1", tcp_cookie),
+        ])
+        auth.write_bytes(b"".join(entries))
         auth.chmod(0o600)
         self.env.pop("XAUTHORITY", None)
         # Capture FD 14 as bwrap would receive it.
@@ -9454,7 +9468,11 @@ time.sleep(60)
         self.env["PATH"] = str(bindir) + ":/usr/bin:/bin"
         self.env["DISPLAY"] = ":0"
         self.cli("--host-x11", self.game, "/bin/true")
-        self.assertEqual(out.read_bytes(), rec(65535, b"", b"0", b"MIT-MAGIC-COOKIE-1", cookie))
+        self.assertEqual(
+            out.read_bytes(),
+            rec(65535, b"", b"0", b"MIT-MAGIC-COOKIE-1", cookie)
+            + rec(0, b"\x7f\x00\x00\x01", b"0", b"MIT-MAGIC-COOKIE-1", tcp_cookie),
+        )
 
     def test_host_x11_game_reads_the_authority(self):
         if not Path("/tmp/.X11-unix").is_dir():
@@ -9504,15 +9522,28 @@ time.sleep(60)
 
         for options in (("--headless",), ("--wayland", "--gamescope"),
                         ("--wayland", "--env=SANDBOX_DISPLAY_RELAY=0"),
+                        ("--wayland", "--env=SANDBOX_DISPLAY_RELAY=keep-class"),
                         ("--wayland", "--env=WAYLAND_DISPLAY=custom"),
                         ("--wayland", "--env=SDL_APP_ID=custom"),
                         ("--wayland", "--env=SDL_VIDEO_WAYLAND_WMCLASS=custom"),
                         ("--host-x11", "--env=SANDBOX_DISPLAY_RELAY=0"),
-                        ("--host-x11", "--env=DISPLAY=:9"),
-                        ("--host-x11", "--env=SDL_APP_ID=custom"),
-                        ("--host-x11", "--env=SDL_VIDEO_X11_WMCLASS=custom")):
+                        ("--host-x11", "--env=DISPLAY=:9")):
             with self.subTest(options=options):
                 self.assertNotIn(helper, self.recorded_args(*options))
+
+        # Manual class / SDL ID overrides on --host-x11 keep WM_CLIENT_MACHINE
+        # stripping active with an empty APP_ID (no WM_CLASS rewriting).
+        self.env["DISPLAY"] = ":123"
+        for options in (("--host-x11", "--env=SANDBOX_DISPLAY_RELAY=keep-class"),
+                        ("--host-x11", "--env=SDL_APP_ID=custom"),
+                        ("--host-x11", "--env=SDL_VIDEO_X11_WMCLASS=custom")):
+            with self.subTest(keep_class=options):
+                keep_args = self.recorded_args("--name", "Some-Game", *options)
+                self.assertEqual(keep_args[-8:], [
+                    "/usr/bin/python3", "-I", helper, "x11",
+                    "/run/sandbox-host-x11/X123", "/tmp/.X11-unix/X123",
+                    "", "/bin/true",
+                ])
 
         # Non-local TCP DISPLAY skips the socket relay and keeps host /tmp/.X11-unix read-only.
         self.env["DISPLAY"] = "localhost:10.0"

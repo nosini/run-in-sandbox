@@ -3,6 +3,7 @@
 Runs inside the game's final Landlock domain. The original socket remains
 available to the game. This is window matching, never an isolation boundary.
 """
+import bisect
 import os
 import signal
 import socket
@@ -106,7 +107,7 @@ class X11Requests:
     """
 
     def __init__(self, app_id, scope=None):
-        self.value = (app_id.encode() + b"\0") * 2  # instance and class
+        self.value = (app_id.encode() + b"\0") * 2 if app_id else b""  # instance and class
         self.scope = scope
         self.lock = threading.Lock()
         self.order = None
@@ -121,6 +122,7 @@ class X11Requests:
         self.toplevels = set()
         self.classed = set()
         self.server_seq = 0
+        self.ack_seq = 0
         self.inserted = []
         self.retired = 0
         self.ev_buffer = bytearray()
@@ -161,10 +163,13 @@ class X11Requests:
         if self.scope is not None:
             self.scope.add(id(self), base, mask)
 
-    def _prune_inserted(self):
-        while self.inserted and self.server_seq - self.inserted[0] >= 0x10000:
-            self.inserted.pop(0)
-            self.retired += 1
+    def _retire_inserted(self):
+        # Retire insertions strictly before ack_seq; the server processes
+        # requests in order so no later reply or error can name them.
+        count = bisect.bisect_left(self.inserted, self.ack_seq)
+        if count:
+            del self.inserted[:count]
+            self.retired += count
 
     def _make_change_class(self, window):
         words = (len(self.value) + 3) // 4
@@ -212,18 +217,27 @@ class X11Requests:
             drop = False
             if (code & 0x7f) != 11:  # KeymapNotify carries no sequence number
                 with self.lock:
-                    if self.retired or self.inserted:
-                        seq16 = struct.unpack_from(self.order + "H", header, 2)[0]
+                    seq16 = struct.unpack_from(self.order + "H", header, 2)[0]
+                    # Reconstruct forward from ack_seq (clamped to the valid
+                    # 16-bit client window) so delayed replies survive server
+                    # sequence wraparound caused by injected requests.
+                    floor = max(self.ack_seq, self.server_seq - 0xffff - len(self.inserted))
+                    full = floor + ((seq16 - floor) & 0xffff)
+                    if full > self.server_seq:
                         full = self.server_seq - ((self.server_seq - seq16) & 0xffff)
-                        if code == 0 and full in self.inserted:
+                    if full > self.ack_seq:
+                        self.ack_seq = full
+                        self._retire_inserted()
+                    if self.retired or self.inserted:
+                        idx = bisect.bisect_right(self.inserted, full)
+                        if code == 0 and idx > 0 and self.inserted[idx - 1] == full:
                             drop = True
                         else:
-                            offset = self.retired + sum(1 for s in self.inserted if s <= full)
+                            offset = self.retired + idx
                             if offset:
                                 header = (header[:2]
                                           + struct.pack(self.order + "H", (full - offset) & 0xffff)
                                           + header[4:])
-                        self._prune_inserted()
             pos += 32
             if not drop:
                 out.extend(header)
@@ -274,7 +288,7 @@ class X11Requests:
                     if avail < header + 8:
                         break
                     wid, parent = struct.unpack_from(self.order + "II", self.buffer, pos + header)
-                    if self._owns(wid) and parent in self.roots:
+                    if self.value and self._owns(wid) and parent in self.roots:
                         if len(self.toplevels) < MAX_OBJECTS:
                             self.toplevels.add(wid)
                         self.classed.discard(wid)
@@ -288,7 +302,7 @@ class X11Requests:
                     if avail < header + 8:
                         break
                     wid, parent = struct.unpack_from(self.order + "II", self.buffer, pos + header)
-                    if self._owns(wid):
+                    if self.value and self._owns(wid):
                         if parent in self.roots:
                             if len(self.toplevels) < MAX_OBJECTS:
                                 self.toplevels.add(wid)
@@ -298,12 +312,11 @@ class X11Requests:
                     if avail < header + 4:
                         break
                     wid = struct.unpack_from(self.order + "I", self.buffer, pos + header)[0]
-                    if wid in self.toplevels and wid not in self.classed:
+                    if self.value and wid in self.toplevels and wid not in self.classed:
                         out.extend(self._make_change_class(wid))
                         if len(self.classed) < MAX_OBJECTS:
                             self.classed.add(wid)
                         with self.lock:
-                            self._prune_inserted()
                             if len(self.inserted) >= MAX_OBJECTS:
                                 raise ValueError("too many pending X11 requests")
                             self.server_seq += 1
@@ -314,7 +327,7 @@ class X11Requests:
                     window, prop, kind, fmt, units = struct.unpack_from(
                         self.order + "IIIB3xI", self.buffer, pos + header)
                     # XA_WM_CLASS, XA_STRING, format 8. Ignore malformed properties.
-                    if (self._owns(window) and prop == 67 and kind == 31 and fmt == 8
+                    if (self.value and self._owns(window) and prop == 67 and kind == 31 and fmt == 8
                             and header + 20 + ((units + 3) // 4) * 4 == req_len):
                         out.extend(self._make_change_class(window))
                         self.discard = True
@@ -334,7 +347,6 @@ class X11Requests:
                         self.classed.discard(window)
             with self.lock:
                 self.server_seq += 1
-                self._prune_inserted()
             self.remaining = req_len
         del self.buffer[:pos]
         return out

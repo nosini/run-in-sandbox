@@ -235,8 +235,9 @@ On GNOME, press **Alt+F2**, enter `lg`, and check the game's class in
 **Windows**. This setting writes `StartupWMClass` to the desktop entry.
 It can group other copies of the game under the same icon, including
 unsandboxed copies. Avoid shared classes such as `gamescope`. Clear the
-field to restore automatic matching. The manager skips the relay by
-default when this field is filled in.
+field to restore automatic matching. When this field is filled in, the
+manager skips app-ID and `WM_CLASS` rewriting while keeping host X11
+`WM_CLIENT_MACHINE` stripping active so GNOME still matches the window.
 
 Visible shortcuts can be edited by hand. The manager updates the name,
 `Exec`, `TryExec`, and the icon unless another icon was chosen. It updates

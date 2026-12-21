@@ -1683,7 +1683,7 @@ Examples
 
 Read on the host: PROTON_DIR, MKXP_DIR, KAWARIKI_DIR, PGMMV_DIR, NWJS_DIR, DOTNET_ROOT, RENPY_SDK_DIR, GODOT_RUNTIME, KRKRSDL3, SANDBOX_TOOLS_DIR,
 SANDBOX_SECCOMP=log, SANDBOX_SECCOMP_POLICY=allowlist, SANDBOX_GPU_CARD=1,
-SANDBOX_SEPARATE_UID=1, SANDBOX_X11_TIMEOUT=SECONDS, SANDBOX_DISPLAY_RELAY=0|1,
+SANDBOX_SEPARATE_UID=1, SANDBOX_X11_TIMEOUT=SECONDS, SANDBOX_DISPLAY_RELAY=0|1|keep-class,
 MANGOHUD=1. Sound is playback only
 once `install.sh --restrict-audio` has set that up.
 Saved separate_uid, seccomp_policy and seccomp preferences override their
@@ -4219,7 +4219,8 @@ if [ "$HEADLESS" = 0 ]; then
             [ -d "$xauth_dir" ] && [ -w "$xauth_dir" ] || xauth_dir="${TMPDIR:-/tmp}"
             xauth_tmp="$(mktemp "$xauth_dir/.sandbox-xauth.XXXXXX")" || exit 1
             if python3 -I -c '
-import struct, sys
+import socket, struct, sys
+host = socket.gethostname().encode()
 raw = open(sys.argv[1], "rb").read()
 pos, out, count = 0, bytearray(), 0
 ok = bool(raw)
@@ -4238,12 +4239,14 @@ while ok and pos < len(raw):
     if not ok:
         break
     addr, num, name, data = fields
+    count += 1
     if family == 256:
+        if addr not in (host, b""):
+            continue
         family, addr = 65535, b""
     out.extend(struct.pack(">H", family))
     for part in (addr, num, name, data):
         out.extend(struct.pack(">H", len(part)) + part)
-    count += 1
 with open(sys.argv[2], "wb") as f:
     f.write(out if ok and count else raw)
 ' "$XAUTH_HOST" "$xauth_tmp" 2>/dev/null && command exec 14< "$xauth_tmp"; then
@@ -4337,37 +4340,54 @@ fi
 if [ "$OUTER_DISPLAY" = 0 ] && [ "$HEADLESS" = 0 ] && [ -z "$PROTON" ] && [ "$MICROVM" = 0 ]; then
     relay="${SANDBOX_DISPLAY_RELAY:-auto}"
     explicit_display=0
+    explicit_id=0
     for ((i = 0; i < ${#ENV_ARGS[@]}; i += 3)); do
         case "${ENV_ARGS[i + 1]}" in
             SANDBOX_DISPLAY_RELAY) relay="${ENV_ARGS[i + 2]}" ;;
-            WAYLAND_DISPLAY|WAYLAND_SOCKET|XDG_RUNTIME_DIR|SDL_VIDEO_WAYLAND_WMCLASS)
+            WAYLAND_DISPLAY|WAYLAND_SOCKET|XDG_RUNTIME_DIR)
                 [ "$WAYLAND" = 1 ] && explicit_display=1 ;;
-            DISPLAY|SDL_VIDEO_X11_WMCLASS)
+            SDL_VIDEO_WAYLAND_WMCLASS)
+                [ "$WAYLAND" = 1 ] && explicit_id=1 ;;
+            DISPLAY)
                 [ "$HOST_X11" = 1 ] && explicit_display=1 ;;
+            SDL_VIDEO_X11_WMCLASS)
+                [ "$HOST_X11" = 1 ] && explicit_id=1 ;;
             SDL_APP_ID)
-                explicit_display=1 ;;
+                explicit_id=1 ;;
         esac
     done
     if [ "$relay" = auto ]; then
         if [ "$HOST_X11" = 1 ]; then
-            # Host X11 clients (including SDL and NW.js) also need WM_CLIENT_MACHINE
-            # stripped so --hostname localhost does not mark the window remote on GNOME.
-            relay=1
-        elif [ -z "$WL_CONTEXT_HELPER$RENPY_SPEC$MKXP_SPEC$KIRI_SPEC$PGMMV_SPEC" ]; then
+            if [ "$explicit_id" = 1 ]; then
+                relay="keep-class"
+            else
+                # Host X11 clients (including SDL and NW.js) also need WM_CLIENT_MACHINE
+                # stripped so --hostname localhost does not mark the window remote on GNOME.
+                relay=1
+            fi
+        elif [ "$explicit_id" = 0 ] && [ -z "$WL_CONTEXT_HELPER$RENPY_SPEC$MKXP_SPEC$KIRI_SPEC$PGMMV_SPEC" ]; then
             relay=1
         fi
+    elif [ "$relay" = 1 ] && [ "$explicit_id" = 1 ]; then
+        if [ "$HOST_X11" = 1 ]; then
+            relay="keep-class"
+        else
+            relay=0
+        fi
     fi
-    if [ "$relay" = 1 ] && [ "$explicit_display" = 0 ] && relay_path="$(sandbox_helper sandbox-display)"; then
-        if [ "$WAYLAND" = 1 ]; then
+    if [ "$explicit_display" = 0 ] && relay_path="$(sandbox_helper sandbox-display)"; then
+        if [ "$WAYLAND" = 1 ] && [ "$relay" = 1 ]; then
             DISPLAY_ARGS+=( --ro-bind "$relay_path" /run/sandbox-display )
             set -- /usr/bin/python3 -I /run/sandbox-display wayland "sandbox-game-$NAME" "$@"
-        elif [ "$HOST_X11" = 1 ] && [ -n "${HOST_X11_NAME:-}" ]; then
+        elif [ "$HOST_X11" = 1 ] && [ -n "${HOST_X11_NAME:-}" ] && { [ "$relay" = 1 ] || [ "$relay" = "keep-class" ]; }; then
+            x11_app_id="sandbox-game-$NAME"
+            [ "$relay" = "keep-class" ] && x11_app_id=""
             XSOCK_ARGS=( --dir /tmp/.X11-unix "${XAUTH_ARGS[@]}" )
             DISPLAY_ARGS+=( --ro-bind "$HOST_X11_BIND" /run/sandbox-host-x11
                             --ro-bind "$relay_path" /run/sandbox-display )
             set -- /usr/bin/python3 -I /run/sandbox-display x11 \
                 "/run/sandbox-host-x11/$HOST_X11_NAME" "/tmp/.X11-unix/$HOST_X11_NAME" \
-                "sandbox-game-$NAME" "$@"
+                "$x11_app_id" "$@"
         fi
     fi
 fi

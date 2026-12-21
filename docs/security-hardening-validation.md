@@ -170,15 +170,18 @@ Automated (`tests/test_security.py`, against a faked compositor):
   placement of the relay after the final Landlock helper for both direct
   Wayland and local host X11 launches, the host X11 socket mount, the
   default skip for dedicated SDL runners on `--wayland` versus keeping the
-  relay on `--host-x11` to strip `WM_CLIENT_MACHINE`, and the overrides
-  that bypass it. `test_wayland_relay_can_use_the_security_context_socket`
+  relay on `--host-x11` to strip `WM_CLIENT_MACHINE`, `keep-class` mode
+  for manual `StartupWMClass` / SDL ID overrides on `--host-x11`, and the
+  overrides that bypass it. `test_wayland_relay_can_use_the_security_context_socket`
   checks forced matching with a security context. `tests/test_display.py`
   covers Wayland and X11 protocol rewriting (fragmented requests, object
   reuse, `BIG-REQUESTS`, foreign-window preservation, missing `WM_CLASS`
-  injection with sequence-number rewriting and synthetic-error dropping,
-  `XA_WM_CLIENT_MACHINE` stripping via `NoOperation` on owned windows,
-  descriptor passing in both directions, concurrent clients, fallback on
-  bind failure, and exit status). `tests/test_microvm.py` covers
+  injection with sequence-number rewriting, acknowledged-insertion
+  retirement across repeated window cycles, delayed-reply translation
+  across wraparound, and synthetic-error dropping, `XA_WM_CLIENT_MACHINE`
+  stripping via `NoOperation` on owned windows with or without `WM_CLASS`
+  rewriting, descriptor passing in both directions, concurrent clients,
+  fallback on bind failure, and exit status). `tests/test_microvm.py` covers
   `--wayland-app-id` confinement inside the VMM domain (`--unix-connect-only`,
   non-`/tmp` paths, inherited-fd preservation) and `gamescope-app-id.so`
   preloading for `--microvm` gamescope launches.
@@ -192,14 +195,16 @@ By hand on the test machine:
   desktop, and passed: the game runs on the compositor's socket for its
   security context, and `--check` reports it.
 - Live headless validation on stock GNOME Shell 51.2 (without Wayland
-  security contexts; `sandbox-game --check` reports none): all 11 paths
+  security contexts; `sandbox-game --check` reports none): all 12 paths
   matched their hidden `sandbox-game-NAME.desktop` entry with
   `window_backed=False` and `sandboxed=None` — direct Wayland (app-ID
   rewrite and missing app ID), SDL 3 and SDL 2 on direct Wayland, direct
   host X11 (`WM_CLASS` rewrite, missing `WM_CLASS`, and SDL 3 and SDL 2
   with `WM_CLIENT_MACHINE` stripped so windows are not marked remote),
   `gamescope-app-id.so` with `libdecor`, the confined MicroVM
-  `wayland-socket` relay, and the manual `StartupWMClass` fallback.
+  `wayland-socket` relay, and the manual `StartupWMClass` fallback on
+  both direct Wayland and `--host-x11` (`keep-class` mode preserving
+  `WM_CLASS` while still stripping `WM_CLIENT_MACHINE`).
 
 Not covered:
 
