@@ -1247,6 +1247,20 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertNotIn("--wayland-app-id", json.loads(args_out.read_text()))
 
+            # An ID or class chosen by hand does the same, except that Wine
+            # does not go by SDL's.
+            for choice in ("SANDBOX_DISPLAY_RELAY=keep-class", "SDL_APP_ID=custom",
+                           "SDL_VIDEO_WAYLAND_WMCLASS=custom"):
+                with self.subTest(choice=choice):
+                    args_out.unlink()
+                    result = subprocess.run(
+                        [str(sg), "--microvm", "--wayland", "--name", "MvmWl",
+                         "--env", choice, str(gdir), "/bin/true"],
+                        env=env, capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertNotIn("--wayland-app-id", json.loads(args_out.read_text()))
+
             # 3. --microvm (gamescope) preloads gamescope-app-id.so when present.
             helper = home / ".local/lib/sandbox-game/gamescope-app-id.so"
             helper.parent.mkdir(parents=True, exist_ok=True)
@@ -1259,6 +1273,20 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             gs_data = json.loads(gs_out.read_text())
             self.assertEqual(gs_data["LD_PRELOAD"], str(helper))
             self.assertEqual(gs_data["SANDBOX_GAMESCOPE_APP_ID"], "sandbox-game-MvmGs")
+
+            # ld.so would take a path with a space or colon for several.
+            for folder in ("ho me", "ho:me", "ho$me"):
+                with self.subTest(folder=folder):
+                    other = base / folder / ".local/lib/sandbox-game/gamescope-app-id.so"
+                    other.parent.mkdir(parents=True)
+                    other.touch()
+                    gs_out.unlink()
+                    result = subprocess.run(
+                        [str(sg), "--microvm", "--name", "MvmGs", str(gdir), "/bin/true"],
+                        env={**env, "HOME": str(base / folder)}, capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIsNone(json.loads(gs_out.read_text())["LD_PRELOAD"])
 
             # Without the helper, gamescope still runs with no LD_PRELOAD.
             helper.unlink()

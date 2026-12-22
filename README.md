@@ -213,7 +213,9 @@ On stock GNOME, window matching depends on how the game draws its windows.
   replace that ID with `sandbox-game-NAME` when gamescope calls libdecor,
   and clears its preload before gamescope starts any child processes.
   Gamescope keeps its usual ID without the helper or with builds that
-  bypass libdecor.
+  bypass libdecor. Under `--microvm` it also does so when gamescope has
+  file capabilities, such as `cap_sys_nice`, or when the helper's path
+  contains a space, a colon or a dollar sign.
 - For `--microvm --wayland` (without gamescope) on desktops without
   Wayland security contexts, `sandbox-vm-supervisor` runs
   `sandbox-display` inside the confined VMM domain to give every guest
@@ -236,7 +238,8 @@ On GNOME, press **Alt+F2**, enter `lg`, and check the game's class in
 It can group other copies of the game under the same icon, including
 unsandboxed copies. Avoid shared classes such as `gamescope`. Clear the
 field to restore automatic matching. When this field is filled in, the
-manager skips app-ID and `WM_CLASS` rewriting while keeping host X11
+manager skips app-ID and `WM_CLASS` rewriting, the SDL hints and the
+NW.js class while keeping host X11
 `WM_CLIENT_MACHINE` stripping active so GNOME still matches the window.
 
 Visible shortcuts can be edited by hand. The manager updates the name,
@@ -2440,6 +2443,8 @@ It also needs `nsenter` (util-linux), `setfacl` (`acl`) and `fuse-overlayfs`.
   but outside the seccomp filter and Landlock.
 - The desktop's Wayland socket and the playback-only sound server are opened
   to the sandboxes with an ACL entry for one group that all of them share.
+  With `--host-x11`, the desktop's X11 socket is opened to that sandbox
+  alone, and closed again when the game ends.
   The desktop's full PipeWire and Pulse sockets are not bound in at all:
   without `install.sh --restrict-audio` the game has no sound.
 

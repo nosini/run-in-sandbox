@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import runpy
+import select
 import signal
 import socket
 import struct
@@ -251,6 +252,54 @@ sys.exit(41)
                 if w_fd >= 0:
                     os.close(w_fd)
 
+    def test_descriptors_for_the_command_are_not_kept(self):
+        # The VMM's render server and network must see it close them.
+        with tempfile.TemporaryDirectory() as tmp:
+            r_fd, w_fd = os.pipe()
+            with subprocess.Popen(
+                [sys.executable, "-I", HELPER, "wayland-socket", tmp + "/host", tmp + "/listen", APP_ID,
+                 sys.executable, "-c", "import os, sys; os.close(int(sys.argv[1])); sys.stdin.read()",
+                 str(w_fd)], pass_fds=(w_fd,), stdin=subprocess.PIPE,
+            ) as proc:
+                try:
+                    os.close(w_fd)
+                    self.assertTrue(select.select([r_fd], [], [], 5)[0], "the relay kept the descriptor")
+                    self.assertEqual(os.read(r_fd, 1), b"")
+                    self.assertIsNone(proc.poll())
+                    proc.stdin.close()
+                    self.assertEqual(proc.wait(timeout=5), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                    os.close(r_fd)
+
+    def test_client_that_stops_sending_still_gets_its_reply(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as server:
+            server.bind(tmp + "/wayland-0")
+            server.listen()
+            server.settimeout(5)
+            client, ours = socket.socketpair()
+            slots = threading.BoundedSemaphore(1)
+            slots.acquire()
+            worker = threading.Thread(target=relay["connection"], daemon=True, args=(
+                ours, tmp + "/wayland-0", relay["WaylandRequests"](APP_ID), slots))
+            worker.start()
+            with client:
+                client.settimeout(3)
+                with server.accept()[0] as desktop:
+                    desktop.settimeout(3)
+                    client.sendall(CREATE)
+                    client.shutdown(socket.SHUT_WR)
+                    sent = b""
+                    while chunk := desktop.recv(4096):
+                        sent += chunk
+                    self.assertEqual(sent, CREATE + SET_ID)
+                    desktop.sendall(b"reply")
+                self.assertEqual(client.recv(5, socket.MSG_WAITALL), b"reply")
+                self.assertEqual(client.recv(1), b"")
+            worker.join(3)
+            self.assertFalse(worker.is_alive())
+
 
 class X11Tests(unittest.TestCase):
     def _ready(self, order="<", base=0x00400000, mask=0x001fffff, roots=(0x100,), scope=None, app_id=APP_ID):
@@ -369,23 +418,35 @@ class X11Tests(unittest.TestCase):
         dw = x11_destroy_window(top)
         self.assertEqual(stream.feed(dw + c_top + m_top), dw + c_top + injected + m_top)
 
+    def _serve(self, stream, sent, seq):
+        """An X server reading SENT: its replies, and its new sequence number."""
+        replies, pos = b"", 0
+        while pos < len(sent):
+            opcode, _, size = struct.unpack_from("<BBH", sent, pos)
+            pos += size * 4
+            seq += 1
+            if opcode == 43:
+                replies += x11_reply(seq & 0xffff)
+        return stream.events(replies), seq
+
     def test_sequence_wraparound_across_65536(self):
-        root = 0x100
-        top = 0x00400020
-        stream = self._ready(roots=(root,))
-        # Simulate 65534 prior requests, then CreateWindow (65535) and MapWindow
-        # (inserts ChangeProperty at 65536 -> wire 0, MapWindow at 65537 -> wire 1).
-        stream.server_seq = 65534
-        self.assertEqual(
-            stream.feed(x11_create_window(top, root) + x11_map_window(top)),
-            x11_create_window(top, root)
-            + x11_change_prop(top, 67, 31, 8, (APP_ID.encode() + b"\0") * 2)
-            + x11_map_window(top),
-        )
-        self.assertEqual(stream.inserted, [65536])
-        self.assertEqual(stream.events(x11_reply(65535)), x11_reply(65535))
-        self.assertEqual(stream.events(x11_error(0)), b"")
-        self.assertEqual(stream.events(x11_reply(1)), x11_reply(0))
+        # A client may leave 65535 requests unanswered, and Xlib and XCB do.
+        # Ours come on top of those: only the replies to the client's own
+        # requests may reach it, with the client's numbers.
+        root, top = 0x100, 0x00400020
+        noop = struct.pack("<BBH", 127, 0, 1)
+        window = x11_create_window(top, root) + x11_map_window(top)
+        for name, before, after in (("early", 0, 65532), ("late", 65532, 0), ("middle", 32000, 33532)):
+            with self.subTest(window=name):
+                stream = self._ready(roots=(root,))
+                sent = stream.feed(noop * before + window + noop * after + x11_get_input_focus())
+                got, seq = self._serve(stream, sent, 0)
+                self.assertEqual(got, x11_reply(65535))
+                self.assertEqual(seq, stream.server_seq)
+                for expected in (0, 1):
+                    got, seq = self._serve(stream, stream.feed(x11_get_input_focus()), seq)
+                    self.assertEqual(got, x11_reply(expected))
+                self.assertEqual(stream.inserted, [])
 
     def test_repeated_window_cycles_retire_acknowledged_insertions(self):
         root = 0x100
@@ -535,9 +596,12 @@ sys.exit(29)
             Path(fallback_sock).write_text("busy")
             res = subprocess.run(
                 [sys.executable, "-I", HELPER, "x11", host_sock, fallback_sock, APP_ID,
-                 "/bin/sh", "-c", "exit 13"],
+                 "/bin/sh", "-c", "grep SigIgn /proc/self/status; exit 13"],
                 capture_output=True, text=True, timeout=5,
             )
+            ignored = int(res.stdout.split()[1], 16)
+            for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+                self.assertFalse(ignored & 1 << sig - 1, sig)
             self.assertEqual(res.returncode, 13)
             self.assertIn("using the original display", res.stderr)
 

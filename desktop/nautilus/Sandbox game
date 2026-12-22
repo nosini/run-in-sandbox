@@ -520,7 +520,8 @@ if [ -n "$APPDIR" ]; then
     # Chromium's desktop identity is independent of the package name that
     # selects the game's profile and saves.
     if [ -n "$NW_CLASS" ]; then
-        CMD+=( "--class=$NW_CLASS" )
+        # A class set in Game details is the game's own.
+        [ "${SANDBOX_DISPLAY_RELAY:-}" = keep-class ] || CMD+=( "--class=$NW_CLASS" )
         # Direct Wayland NW.js sets its own app_id; --host-x11 still needs
         # sandbox-display to drop WM_CLIENT_MACHINE=localhost (so GNOME does
         # not treat the window as remote), and --microvm needs it because

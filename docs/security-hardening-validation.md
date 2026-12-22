@@ -178,10 +178,15 @@ Automated (`tests/test_security.py`, against a faked compositor):
   reuse, `BIG-REQUESTS`, foreign-window preservation, missing `WM_CLASS`
   injection with sequence-number rewriting, acknowledged-insertion
   retirement across repeated window cycles, delayed-reply translation
-  across wraparound, and synthetic-error dropping, `XA_WM_CLIENT_MACHINE`
+  across wraparound, a client leaving 65535 requests unanswered around an
+  insertion, and synthetic-error dropping, `XA_WM_CLIENT_MACHINE`
   stripping via `NoOperation` on owned windows with or without `WM_CLASS`
   rewriting, descriptor passing in both directions, concurrent clients,
-  fallback on bind failure, and exit status). `tests/test_microvm.py` covers
+  half-closed connections, closing descriptors meant for the command alone,
+  fallback on bind failure, and exit status).
+  `test_host_x11_socket_is_open_to_this_sandbox_alone_while_it_runs` checks
+  the X11 socket's ACL entry under `SANDBOX_SEPARATE_UID=1` and its removal.
+  `tests/test_microvm.py` covers
   `--wayland-app-id` confinement inside the VMM domain (`--unix-connect-only`,
   non-`/tmp` paths, inherited-fd preservation) and `gamescope-app-id.so`
   preloading for `--microvm` gamescope launches.

@@ -2088,6 +2088,9 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.assertEqual(launch()[-1], "wayland")
         defaults.write_text("wayland=1\n")
         self.assertEqual(launch()[-2:], ["wayland", "--class=sandbox-game-game"])
+        self.env["SANDBOX_DISPLAY_RELAY"] = "keep-class"      # a class set in Game details
+        self.assertEqual(launch()[-1], "wayland")
+        del self.env["SANDBOX_DISPLAY_RELAY"]
         on = fix_package(args, "1")
         self.assertEqual((on["name"], on["inject_js_start"]), ("game", "/nwjs-casefold.js"))
         # Turned off after a launch that had it on: the entry comes out again.
@@ -9421,6 +9424,23 @@ time.sleep(60)
         i = args.index("/tmp/.Xauthority")
         self.assertEqual(args[i - 2], "--ro-bind-data")
 
+    def test_host_x11_authority_copy_goes_when_interrupted(self):
+        auth = self.home / ".Xauthority"
+        auth.write_bytes(b"\x01\x00cookie")
+        self.env["XAUTHORITY"] = str(auth)
+        self.recorded_args("--host-x11")                      # the stand-in bwrap
+        python = self.base / "bin/python3"
+        reached = self.base / "reached"
+        python.write_text(f"""#!/bin/sh
+case "$*" in *.sandbox-xauth.*) : > {reached}; kill -TERM "$PPID" ;; esac
+exec {sys.executable} "$@"
+""")
+        python.chmod(0o755)
+        result = self.cli("--host-x11", self.game, "/bin/true", check=False)
+        self.assertTrue(reached.exists(), result.stderr)
+        self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+        self.assertEqual(list(self.runtime.glob(".sandbox-xauth.*")), [])
+
     def test_host_x11_authority_rewrites_family_local_to_wild(self):
         # FamilyLocal entries for the current host carry its real hostname, which
         # would not match --hostname localhost inside the sandbox. Only entries
@@ -9587,6 +9607,10 @@ time.sleep(60)
                                           "--env", "SDL_APP_ID=custom", "--env", hint + "=custom")
                 for key in ("SDL_APP_ID", hint):
                     self.assertEqual(self.env_values(args, key), ["sandbox-game-Some-Game", "custom"])
+                # A class set by hand is the game's own: no hint replaces it.
+                args = self.recorded_args(display, "--env", "SANDBOX_DISPLAY_RELAY=keep-class")
+                for key in ("SDL_APP_ID", hint):
+                    self.assertEqual(self.env_values(args, key), [])
 
     def test_nested_and_headless_games_keep_their_own_sdl_identity(self):
         for options in ((), ("--gamescope", "--wayland"), ("--headless",)):
@@ -10719,6 +10743,50 @@ class SeparateUidTests(unittest.TestCase):
         self.assertNotIn("SANDBOX_SEPARATE_UID=", result.stderr)
         self.assertFalse((capture / "uid").exists())
         self.assertEqual((capture / "home/save").stat().st_uid, os.getuid())
+
+    def test_host_x11_socket_is_open_to_this_sandbox_alone_while_it_runs(self):
+        folder = Path("/tmp/.X11-unix")
+        if not os.access(folder, os.W_OK | os.X_OK):
+            self.skipTest("cannot make a socket in /tmp/.X11-unix")
+        number = next(n for n in range(700, 900) if not os.path.lexists(folder / f"X{n}"))
+        path = folder / f"X{number}"
+
+        def entries():
+            acl = subprocess.run(["getfacl", "-cnp", str(path)], capture_output=True,
+                                 text=True, check=True).stdout
+            return re.findall(r"(?m)^(?:user|group):[^:]+:.*$", acl)
+
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(path))
+            self.addCleanup(path.unlink)
+            path.chmod(0o700)
+            server.listen()
+            server.settimeout(15)
+            self.env["DISPLAY"] = f":{number}"
+            script = f"""
+import socket
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect("/run/sandbox-host-x11/X{number}")
+    client.recv(1)
+"""
+            with subprocess.Popen([str(repo_path("sandbox-game")), "--host-x11", str(self.game),
+                                   "/usr/bin/python3", "-c", script],
+                                  env=self.env, stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    try:
+                        connection = server.accept()[0]
+                    except TimeoutError:
+                        proc.terminate()
+                        self.fail(proc.communicate(timeout=10)[1])
+                    with connection:
+                        name = self.cli("--print-name", self.game).stdout.strip()
+                        self.assertEqual(entries(), [f"user:{self.sandbox_uid(name)}:rw-"])
+                    _, stderr = proc.communicate(timeout=15)
+                    self.assertEqual(proc.returncode, 0, stderr)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+            self.assertEqual(entries(), [])
 
     def test_requirements_hold_under_a_uid_of_its_own(self):
         # Without the sandbox sound server a uid of its own gets no sound at

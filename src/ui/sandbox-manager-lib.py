@@ -2100,7 +2100,8 @@ done
                 raise ValueError("Choose the installed game or launcher on the Programs page first")
             self.program_host(entry, target)
             command = [target, *shlex.split(entry.get("arguments", ""))]
-        return [*flags, "--", entry["directory"], *command], None
+        env = {**os.environ, "SANDBOX_DISPLAY_RELAY": "keep-class"} if entry.get("window_class") else None
+        return [*flags, "--", entry["directory"], *command], env
 
     def windows_drive(self, name):
         """The prefix's C: drive, only as a real folder: games can replace any part of the path."""

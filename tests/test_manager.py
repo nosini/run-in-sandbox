@@ -2494,6 +2494,10 @@ has_windows_exe() {
         self.assertIn("StartupWMClass=Example.Game\n", change("Example.Game"))
         _, env = library.command(library.entry(name))
         self.assertEqual(env["SANDBOX_DISPLAY_RELAY"], "keep-class")
+        # Other programs of the game, and Windows games, go straight to sandbox-game.
+        command, env = library.command(library.entry(name), tool="winecfg")
+        self.assertEqual(command[-1], "winecfg.exe")
+        self.assertEqual(env["SANDBOX_DISPLAY_RELAY"], "keep-class")
         self.assertTrue(library.hidden_entry(path))
         library.set_shortcut(name, "menu", True)
         self.assertIn("StartupWMClass=New Game\n", change("New Game"))

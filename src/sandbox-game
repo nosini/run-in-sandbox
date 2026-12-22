@@ -2665,6 +2665,7 @@ PLAY_START=""; FIFOS=""; BW=""; CHILD=""; NET_FAILED=""
 WL_CONTEXT_HELPER=""; WL_CONTEXT_FD=""
 HOSTS_TMP=""; CLEANED=0
 RUNTIME_SOCKETS=""; SOCKET_BIND=""; DISCORD_SOCKETS=""; HOST_X11_LINK_DIR=""; HOST_X11_SOCK=""
+HOST_X11_ACL=""; XAUTH_TMP=""
 
 remove_runtime_sockets() {
     [ -z "$RUNTIME_SOCKETS" ] || {
@@ -2764,6 +2765,11 @@ cleanup() {
     remove_runtime_sockets
     remove_discord_sockets
     if [ -n "$HOST_X11_LINK_DIR" ]; then rm -rf -- "$HOST_X11_LINK_DIR"; HOST_X11_LINK_DIR=""; fi
+    if [ -n "$HOST_X11_ACL" ]; then
+        setfacl -P -x "u:$HOST_X11_ACL" -- "$HOST_X11_SOCK" 2>/dev/null || true
+        HOST_X11_ACL=""
+    fi
+    if [ -n "$XAUTH_TMP" ]; then rm -f -- "$XAUTH_TMP"; XAUTH_TMP=""; fi
     end_security_context
     if [ -n "$FIFOS" ]; then rm -rf -- "$FIFOS"; FIFOS=""; fi
     if [ -n "$HOSTS_TMP" ]; then rm -f -- "$HOSTS_TMP"; HOSTS_TMP=""; fi
@@ -4195,7 +4201,9 @@ if [ "$HEADLESS" = 0 ]; then
             # Under SANDBOX_SEPARATE_UID=systemd, /tmp/.X11-unix is root-owned
             # so mountfsd cannot idmap it. Hard-link a user-owned X socket into
             # a private folder on /tmp so the transient uid connects as its owner.
-            if [ "$SEPARATE_UID" = systemd ] && [ -S "$HOST_X11_SOCK" ] && [ -O "$HOST_X11_SOCK" ]; then
+            # Anyone may put a link in /tmp/.X11-unix: never follow one.
+            if [ "$SEPARATE_UID" = systemd ] && [ ! -L "$HOST_X11_SOCK" ] \
+               && [ -S "$HOST_X11_SOCK" ] && [ -O "$HOST_X11_SOCK" ]; then
                 HOST_X11_LINK_DIR="$(mktemp -d /tmp/sandbox-game-x11.XXXXXX)" || exit 1
                 chmod 0700 -- "$HOST_X11_LINK_DIR"
                 if ln -L -- "$HOST_X11_SOCK" "$HOST_X11_LINK_DIR/$HOST_X11_NAME" 2>/dev/null; then
@@ -4217,7 +4225,7 @@ if [ "$HEADLESS" = 0 ]; then
         if [ -f "$XAUTH_HOST" ] && [ -r "$XAUTH_HOST" ]; then
             xauth_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
             [ -d "$xauth_dir" ] && [ -w "$xauth_dir" ] || xauth_dir="${TMPDIR:-/tmp}"
-            xauth_tmp="$(mktemp "$xauth_dir/.sandbox-xauth.XXXXXX")" || exit 1
+            XAUTH_TMP="$(mktemp "$xauth_dir/.sandbox-xauth.XXXXXX")" || exit 1
             if python3 -I -c '
 import socket, struct, sys
 host = socket.gethostname().encode()
@@ -4249,12 +4257,12 @@ while ok and pos < len(raw):
         out.extend(struct.pack(">H", len(part)) + part)
 with open(sys.argv[2], "wb") as f:
     f.write(out if ok and count else raw)
-' "$XAUTH_HOST" "$xauth_tmp" 2>/dev/null && command exec 14< "$xauth_tmp"; then
-                rm -f -- "$xauth_tmp"
+' "$XAUTH_HOST" "$XAUTH_TMP" 2>/dev/null && command exec 14< "$XAUTH_TMP"; then
+                rm -f -- "$XAUTH_TMP"; XAUTH_TMP=""
                 XAUTH_ARGS=( --ro-bind-data 14 /tmp/.Xauthority
                              --setenv XAUTHORITY /tmp/.Xauthority )
             else
-                rm -f -- "$xauth_tmp"
+                rm -f -- "$XAUTH_TMP"; XAUTH_TMP=""
                 if command exec 14< "$XAUTH_HOST"; then
                     XAUTH_ARGS=( --ro-bind-data 14 /tmp/.Xauthority
                                  --setenv XAUTHORITY /tmp/.Xauthority )
@@ -4321,10 +4329,31 @@ elif [ "$WAYLAND" = 1 ]; then
         VIDEO_ENV+=( --setenv SDL_VIDEODRIVER wayland )
     fi
 fi
+# How the display relay below was asked for, and whether --env names a display
+# or a window ID of its own.
+DISPLAY_RELAY="${SANDBOX_DISPLAY_RELAY:-auto}"
+EXPLICIT_DISPLAY=0
+EXPLICIT_ID=0
+for ((i = 0; i < ${#ENV_ARGS[@]}; i += 3)); do
+    case "${ENV_ARGS[i + 1]}" in
+        SANDBOX_DISPLAY_RELAY) DISPLAY_RELAY="${ENV_ARGS[i + 2]}" ;;
+        WAYLAND_DISPLAY|WAYLAND_SOCKET|XDG_RUNTIME_DIR)
+            [ "$WAYLAND" != 1 ] || EXPLICIT_DISPLAY=1 ;;
+        SDL_VIDEO_WAYLAND_WMCLASS)
+            [ "$WAYLAND" != 1 ] || EXPLICIT_ID=1 ;;
+        DISPLAY)
+            [ "$HOST_X11" != 1 ] || EXPLICIT_DISPLAY=1 ;;
+        SDL_VIDEO_X11_WMCLASS)
+            [ "$HOST_X11" != 1 ] || EXPLICIT_ID=1 ;;
+        SDL_APP_ID)
+            EXPLICIT_ID=1 ;;
+    esac
+done
 # Direct SDL windows can match the manager's desktop entry even without
 # a security context. SDL 3 uses one app ID, SDL 2 a hint per driver.
-# Leave nested windows and Proton's steam_app_NAME alone. --env wins.
-if [ "$OUTER_DISPLAY" = 0 ] && [ "$HEADLESS" = 0 ] && [ -z "$PROTON" ]; then
+# Leave nested windows and Proton's steam_app_NAME alone. --env wins, and
+# keep-class leaves the game its own class.
+if [ "$OUTER_DISPLAY" = 0 ] && [ "$HEADLESS" = 0 ] && [ -z "$PROTON" ] && [ "$DISPLAY_RELAY" != keep-class ]; then
     VIDEO_ENV+=( --setenv SDL_APP_ID "sandbox-game-$NAME" )
     if [ "$HOST_X11" = 1 ]; then
         VIDEO_ENV+=( --setenv SDL_VIDEO_X11_WMCLASS "sandbox-game-$NAME" )
@@ -4338,44 +4367,27 @@ fi
 # runtimes already have the hints above. Preserve explicit display and ID
 # choices.
 if [ "$OUTER_DISPLAY" = 0 ] && [ "$HEADLESS" = 0 ] && [ -z "$PROTON" ] && [ "$MICROVM" = 0 ]; then
-    relay="${SANDBOX_DISPLAY_RELAY:-auto}"
-    explicit_display=0
-    explicit_id=0
-    for ((i = 0; i < ${#ENV_ARGS[@]}; i += 3)); do
-        case "${ENV_ARGS[i + 1]}" in
-            SANDBOX_DISPLAY_RELAY) relay="${ENV_ARGS[i + 2]}" ;;
-            WAYLAND_DISPLAY|WAYLAND_SOCKET|XDG_RUNTIME_DIR)
-                [ "$WAYLAND" = 1 ] && explicit_display=1 ;;
-            SDL_VIDEO_WAYLAND_WMCLASS)
-                [ "$WAYLAND" = 1 ] && explicit_id=1 ;;
-            DISPLAY)
-                [ "$HOST_X11" = 1 ] && explicit_display=1 ;;
-            SDL_VIDEO_X11_WMCLASS)
-                [ "$HOST_X11" = 1 ] && explicit_id=1 ;;
-            SDL_APP_ID)
-                explicit_id=1 ;;
-        esac
-    done
+    relay="$DISPLAY_RELAY"
     if [ "$relay" = auto ]; then
         if [ "$HOST_X11" = 1 ]; then
-            if [ "$explicit_id" = 1 ]; then
+            if [ "$EXPLICIT_ID" = 1 ]; then
                 relay="keep-class"
             else
                 # Host X11 clients (including SDL and NW.js) also need WM_CLIENT_MACHINE
                 # stripped so --hostname localhost does not mark the window remote on GNOME.
                 relay=1
             fi
-        elif [ "$explicit_id" = 0 ] && [ -z "$WL_CONTEXT_HELPER$RENPY_SPEC$MKXP_SPEC$KIRI_SPEC$PGMMV_SPEC" ]; then
+        elif [ "$EXPLICIT_ID" = 0 ] && [ -z "$WL_CONTEXT_HELPER$RENPY_SPEC$MKXP_SPEC$KIRI_SPEC$PGMMV_SPEC" ]; then
             relay=1
         fi
-    elif [ "$relay" = 1 ] && [ "$explicit_id" = 1 ]; then
+    elif [ "$relay" = 1 ] && [ "$EXPLICIT_ID" = 1 ]; then
         if [ "$HOST_X11" = 1 ]; then
             relay="keep-class"
         else
             relay=0
         fi
     fi
-    if [ "$explicit_display" = 0 ] && relay_path="$(sandbox_helper sandbox-display)"; then
+    if [ "$EXPLICIT_DISPLAY" = 0 ] && relay_path="$(sandbox_helper sandbox-display)"; then
         if [ "$WAYLAND" = 1 ] && [ "$relay" = 1 ]; then
             DISPLAY_ARGS+=( --ro-bind "$relay_path" /run/sandbox-display )
             set -- /usr/bin/python3 -I /run/sandbox-display wayland "sandbox-game-$NAME" "$@"
@@ -5474,7 +5486,9 @@ if [ "$MICROVM" = 1 ]; then
         BW=""
     elif [ "$GS" = 1 ]; then
         MVM_GS=( env WAYLAND_DISPLAY="$WL_HOST" )
-        if [ -n "$GS_APP_ID_LIB" ]; then
+        # ld.so splits LD_PRELOAD at spaces and colons and expands $ in it, and
+        # has no way to quote them: do without the ID from such a path.
+        if [ -n "$GS_APP_ID_LIB" ] && [[ "$GS_APP_ID_LIB" != *[[:space:]:\$]* ]]; then
             MVM_GS+=( "LD_PRELOAD=$GS_APP_ID_LIB" "SANDBOX_GAMESCOPE_APP_ID=sandbox-game-$NAME" )
         fi
         MVM_GS+=( gamescope "${GS_ARGS[@]}" )
@@ -5482,6 +5496,9 @@ if [ "$MICROVM" = 1 ]; then
         [ "$HDR" != 1 ] || [[ " ${GS_ARGS[*]} " == *" --hdr-enabled "* ]] || MVM_GS+=( --hdr-enabled )
         ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_GS[@]}" -- /bin/sh -c '
             set -eu
+            # Left over where gamescope has file capabilities: ld.so then
+            # ignores the preload that would have dropped it.
+            unset SANDBOX_GAMESCOPE_APP_ID
             if [ -z "${WAYLAND_DISPLAY:-}" ] || [ -z "${XDG_RUNTIME_DIR:-}" ]; then
                 echo "sandbox-game: gamescope did not expose a Wayland socket for --microvm" >&2
                 exit 1
@@ -5500,15 +5517,12 @@ if [ "$MICROVM" = 1 ]; then
         wait "$BW" && rc=0 || rc=$?
         BW=""
     else
-        mvm_relay="${SANDBOX_DISPLAY_RELAY:-auto}"
-        for ((i = 0; i < ${#ENV_ARGS[@]}; i += 3)); do
-            if [ "${ENV_ARGS[i + 1]}" = SANDBOX_DISPLAY_RELAY ]; then
-                mvm_relay="${ENV_ARGS[i + 2]}"
-            fi
-        done
+        mvm_relay="$DISPLAY_RELAY"
         if [ "$mvm_relay" = auto ] && [ -z "$WL_CONTEXT_HELPER" ]; then
             mvm_relay=1
         fi
+        # Wine names its windows whatever SDL's variables say.
+        if [ "$EXPLICIT_ID" = 1 ] && [ -z "$PROTON" ]; then mvm_relay=0; fi
         MVM_WL_ID=()
         [ "$mvm_relay" != 1 ] || MVM_WL_ID=( --wayland-app-id "sandbox-game-$NAME" )
         ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_CMD[@]}" \
@@ -5528,7 +5542,9 @@ fi
 # than as you, so a slip in any layer above meets permissions that are not
 # yours. sandbox-uid says how; this grants the sockets the game must connect
 # to -- they are yours, and connecting takes write permission -- to the group
-# every sandbox user is in, with an ACL entry their owner may add.
+# every sandbox user is in, with an ACL entry their owner may add. The X socket
+# is different: it outlives the game in a folder open to everyone, so it is
+# granted to this sandbox's uid alone, and only while the game runs.
 UID_WRAP=()
 if [ "$SEPARATE_UID" = 1 ]; then
     UIDHELPER="$(helper sandbox-uid)"
@@ -5541,8 +5557,9 @@ if [ "$SEPARATE_UID" = 1 ]; then
         [ -S "$s" ] || continue
         setfacl -m "g:$SB_CLIENTS:rw" "$s" || { echo "could not let the sandbox connect to $s" >&2; exit 1; }
     done
-    if [ -n "$HOST_X11_SOCK" ] && [ -S "$HOST_X11_SOCK" ] && [ -O "$HOST_X11_SOCK" ]; then
-        setfacl -m "g:$SB_CLIENTS:rw" "$HOST_X11_SOCK" || { echo "could not let the sandbox connect to $HOST_X11_SOCK" >&2; exit 1; }
+    if [ -n "$HOST_X11_SOCK" ] && [ ! -L "$HOST_X11_SOCK" ] && [ -S "$HOST_X11_SOCK" ] && [ -O "$HOST_X11_SOCK" ]; then
+        HOST_X11_ACL="$SB_UID"
+        setfacl -P -m "u:$SB_UID:rw" -- "$HOST_X11_SOCK" || { echo "could not let the sandbox connect to $HOST_X11_SOCK" >&2; exit 1; }
     fi
     # The desktop's own sound sockets would carry recording too, and its
     # PipeWire socket is open to every uid: none of them, only the
