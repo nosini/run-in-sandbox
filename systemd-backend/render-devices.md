@@ -4,7 +4,7 @@ This is part of the [systemd backend](README.md); its probes are in
 [`probes/`](probes/) and described in
 [docs/development.md](../docs/development.md). The administrator
 helper provisions render-device aliases for configured host users. It has been
-tested on an isolated VM with SELinux enforcing, including a real udev change
+tested on an isolated machine with SELinux enforcing, including a real udev change
 event and a protected process using an idmapped, bind-mounted alias. The
 launcher uses these aliases when present;
 `sudo ./install.sh --systemd-backend UID...` installs this setup persistently.
@@ -73,7 +73,7 @@ reported and does not stop the others, and revoked users' directories are
 locked before their aliases are retired. Interrupted creation/publication is
 repaired on the next reconciliation.
 
-## Temporary setup on a dedicated test VM
+## Temporary setup on a dedicated test machine
 
 Use a complete checkout, the 261.4 delegation services and the enforcing
 SELinux service-policy fixture described in [README.md](README.md). Do not
@@ -114,7 +114,7 @@ setup; individual game namespaces and mapped mounts remain unprivileged.
 
 ## Validation
 
-Run the isolated lifecycle tests as root on the VM:
+Run the isolated lifecycle tests as root on the test machine:
 
 ```sh
 sudo python3 -I systemd-backend/test_render_devices.py -v
@@ -133,9 +133,9 @@ device is removed or unbound.
 The protected access check runs as the ordinary user:
 
 ```sh
-mkdir -p ~/run-in-sandbox/builds/systemd-probe
+mkdir -p ~/sandbox-probe
 python3 -I systemd-backend/probes/access.py \
-  --work-dir ~/run-in-sandbox/builds/systemd-probe \
+  --work-dir ~/sandbox-probe \
   --device-dir "/run/sandboxgame/render/$(id -u)"
 ```
 
@@ -173,8 +173,8 @@ a supported administrative revocation procedure.
 The real udev change hook also republished a deliberately removed alias. Mount
 stop/start discarded and rebuilt the runtime tree, and a direct helper call
 with the dedicated mount absent refused to create aliases on the surrounding
-filesystem. A VM reboot was not performed. Boot
-ordering is supplied by the units but has not been validated through reboot.
+filesystem. Boot ordering, supplied by the units, passed the reboot check
+described in [validation.md](validation.md#boot-ordering).
 Rendering workloads and the production installer were separate integration
 work.
 

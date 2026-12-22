@@ -29,7 +29,7 @@ if [ "$FROM_SOURCE" = 1 ]; then
         command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
     done
     pkg-config --exists xcb xcb-cursor || {
-        echo 'Build needs the XCB and xcb-util-cursor development packages; see docs/satellite.md.' >&2
+        echo 'Build needs the XCB and xcb-util-cursor development packages; see docs/display.md.' >&2
         exit 1
     }
 else

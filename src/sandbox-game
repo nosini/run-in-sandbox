@@ -1324,7 +1324,7 @@ check_host() {
     if ! probe_limits; then
         _check_line '!!' limits "no systemd user manager: no memory, CPU or task limits"
     elif [ -n "$UNLIMITED" ]; then
-        _check_line '!!' limits "no ${UNLIMITED// / or } limit: not delegated to the user manager (README: \"Memory, CPU and task limits\")"
+        _check_line '!!' limits "no ${UNLIMITED// / or } limit: not delegated to the user manager (docs/isolation.md: \"Memory, CPU and task limits\")"
     elif [ "$CPUS" -ge 2 ]; then
         _check_line ok limits "80% of memory, $((CPUS - 1)) of $CPUS cores, 4096 tasks"
     else
@@ -1527,7 +1527,7 @@ requirement_failures() {
                     echo "limits: no systemd user manager to set memory, CPU and task limits"
                 elif [ -n "$UNLIMITED" ]; then
                     echo "limits: no ${UNLIMITED// / or } limit: the controller is not delegated to the user manager" \
-                         "(README: \"Memory, CPU and task limits\")"
+                         "(docs/isolation.md: \"Memory, CPU and task limits\")"
                 fi ;;
             audio)
                 # A uid of its own or --microvm gets no sound at all without that server.
@@ -1688,7 +1688,7 @@ MANGOHUD=1. Sound is playback only
 once `install.sh --restrict-audio` has set that up.
 Saved separate_uid, seccomp_policy and seccomp preferences override their
 environment variables (per-game settings, then defaults).
-More in the README.
+More at https://github.com/nosini/run-in-sandbox, in the README and docs/.
 EOF
 }
 
@@ -5283,7 +5283,7 @@ if probe_limits; then
     SCOPE+=( --unit "sandbox-game-$NAME-$$" "${LIMITS[@]}" -- )
     [ -z "$UNLIMITED" ] || echo "sandbox-game: warning: running without ${UNLIMITED// / or } limits: the systemd" \
         "user manager has no ${UNLIMITED// / or } controller delegated to it" \
-        "(see \"Memory, CPU and task limits\" in the README)" >&2
+        "(see \"Memory, CPU and task limits\" in docs/isolation.md)" >&2
 else
     required limits && { echo "sandbox-game: not starting $NAME: it requires limits, and there is no systemd user manager" >&2
                          exit 1; }

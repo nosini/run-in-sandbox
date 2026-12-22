@@ -1,17 +1,17 @@
 # Systemd backend validation
 
 The backend remains opt-in. Storage and namespace tests cover several
-filesystems, and accelerated graphics and real games ran on a desktop GPU;
-boot ordering still needs validation on a suitable dedicated machine.
+filesystems, accelerated graphics and real games ran on a desktop GPU, and boot
+ordering passed a desktop reboot check.
 
 ## Storage and namespace lifetime
 
-Install the [administrator setup](README.md) on a dedicated test VM first.
-The VM needs the ext4/XFS utilities and loop-mount support. From a complete
+Install the [administrator setup](README.md) on a dedicated test machine first.
+It needs the ext4/XFS utilities and loop-mount support. From a complete
 checkout, run as the ordinary test user:
 
 ```sh
-run="$HOME/work/run-in-sandbox/validation-$(date -u +%Y%m%d-%H%M%S)"
+run="$HOME/sandbox-validation/$(date -u +%Y%m%d-%H%M%S)"
 mkdir -p "$run"
 sudo python3 -I systemd-backend/test_storage_live.py \
   --uid "$(id -u)" --work-dir "$run/storage"
@@ -69,7 +69,7 @@ A DRM open or ioctl alone is not acceleration evidence. To require hardware:
 
 ```sh
 dbus-run-session -- python3 -I systemd-backend/probes/media.py \
-  --work-dir "$HOME/work/run-in-sandbox/m-hw" \
+  --work-dir "$HOME/sandbox-m-hw" \
   --device-dir "/run/sandboxgame/render/$(id -u)" --require-hardware
 ```
 
@@ -84,7 +84,7 @@ explicitly; this does not bypass the hardware requirement.
 Both modes check pixel readback and a compositor frame callback. The probe
 currently binds `renderD128`; other GPU selections need separate coverage.
 Passing EGL does not establish DMA-BUF transport, Vulkan, gamescope, Xwayland
-or Proton behavior. On the VM, `--gamescope` aborts identically under
+or Proton behavior. On a virtual machine without a GPU, `--gamescope` aborts identically under
 `SANDBOX_SEPARATE_UID=0` and `systemd`: gamescope selects llvmpipe and fails
 `vkAllocateMemory` before showing anything. llvmpipe has no
 `VK_EXT_physical_device_drm`, so the card/render node matching gamescope does
@@ -138,10 +138,8 @@ known and harmless: stock policy keeps `systemd-mountfsd` from searching
 `/proc/pressure`, where systemd daemons watch for memory pressure, once per
 start; the check counts it apart.
 
-Use a dedicated VM or agree a reboot window with everyone using a shared VM.
-Keep the task's durable VM hold through reboot and preserve its SSH recovery
-path. Record the run directory in the task notes so it can be restored after
-reconnecting. Before rebooting:
+To check by hand, use a dedicated test machine, or one whose other users have
+agreed to a reboot. Before rebooting:
 
 ```sh
 cat /proc/sys/kernel/random/boot_id > "$run/boot-before"
@@ -150,7 +148,7 @@ systemctl is-enabled sandbox-game-render-devices.service \
 sudo systemctl reboot
 ```
 
-After reconnecting, restore `run` to the same directory. Verify a new boot ID
+After the reboot, set `run` to the same directory again. Verify a new boot ID
 and inspect activation from that boot, rather than manually starting a service
 and treating it as boot coverage:
 

@@ -279,7 +279,7 @@ def layout(cap, allocate=True):
     if not uids or not gids:
         fail(f"no subordinate range of at least {OFFSET + n + 1} ids for "
              f"{pwd.getpwuid(os.getuid()).pw_name} in /etc/subuid and /etc/subgid "
-             "(see \"A uid of its own\" in the README)")
+             "(see docs/advanced-isolation.md)")
     if os.getgid() in (CLIENTS_OUTER, RENDER_OUTER):
         fail("your gid collides with the outer group ids")
     lay = {"uid": uids[0] + OFFSET + n, "gid": gids[0] + OFFSET + n,

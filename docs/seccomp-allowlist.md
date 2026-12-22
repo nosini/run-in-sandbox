@@ -1,11 +1,11 @@
 # The seccomp allowlist
 
-`SANDBOX_SECCOMP_POLICY=allowlist` makes `sandbox-seccomp` refuse every
-syscall a game is not known to need, on top of the default denylist. It is
-opt-in; the denylist alone stays the default. The README's
-"Kernel attack surface and resource limits" says what it does for a player;
-this records how it was built, what has run under it and what has not.
-The list itself, with a reason for each group, is in `src/security/sandbox-seccomp`.
+`SANDBOX_SECCOMP_POLICY=allowlist` makes `sandbox-seccomp` refuse every syscall
+a game is not known to need, on top of the default denylist. It is opt-in; the
+denylist alone stays the default. [Isolation](isolation.md#allowlist) says what
+it does for a player; this page explains how it was built, what has run under it
+and what has not. The list itself, with a reason for each group, is in
+`src/security/sandbox-seccomp`.
 
 ## How it is put together
 
@@ -63,7 +63,7 @@ The list itself, with a reason for each group, is in `src/security/sandbox-secco
 ## The list, against the references
 
 It started from podman's default allowlist (containers/common,
-`pkg/seccomp/default_linux.go`, main as of 2026-11-07) and Flatpak's filter
+`pkg/seccomp/default_linux.go`) and Flatpak's filter
 (`common/flatpak-run.c`), then was checked against runtime traces. Compared
 with podman's unconditional list:
 
@@ -84,11 +84,10 @@ with podman's unconditional list:
 - **Kept for Wine and attachment:** `ptrace`, `process_vm_readv`,
   `process_vm_writev`, `pidfd_open`, `pidfd_send_signal`.
 
-## A second filter for attached programs
+## Attached programs
 
-The plan asked whether attached programs should get a stricter second filter
-so that `setns` and `chroot`, needed by the attachment bootstrap, would not
-reach the workload. Every attachment path was checked:
+Attached programs run under the same filter as the game, and need no second,
+stricter one to keep `setns` and `chroot` from them:
 
 - `sandbox-attach --exec`, `--shell`, `--put` and the Wine mode all send a
   request over `/run/sandbox-attach/socket` (the Wine mode over
@@ -101,27 +100,21 @@ reach the workload. Every attachment path was checked:
   bwrap's user namespace (subordinate-uid backend) or `sandbox-uid
   managed-enter` (systemd backend). Neither is under the game's filter, and
   nothing inside the sandbox calls `setns` or `chroot`.
-- `sandbox-seccomp CMD...` is no longer used by `sandbox-attach`; it predates
-  the starter. The denylist's comment about leaving `setns` and `chroot` to
-  `nsenter` was out of date and now says so.
 
 So no attachment needs `setns` or `chroot` under the filter, and the
-allowlist leaves both out for the game and attached programs alike, which
-gives what the second filter was meant to. A second filter could take little
-else away: Cheat Engine needs `ptrace` and `process_vm_*`, the very calls a
-compromised game would like. It was not implemented. (The default denylist
-still allows `setns` and `chroot`; refusing them there too would be a
-separate change to the default.)
+allowlist leaves both out for the game and attached programs alike. A second
+filter could take little else away: Cheat Engine needs `ptrace` and
+`process_vm_*`, the very calls a compromised game would like. The default
+denylist still allows `setns` and `chroot`.
 
 ## Coverage
 
-All on one test machine, a virtual machine without a GPU: openSUSE
-Tumbleweed, kernel 7.2.8, x86_64 with
-`ia32_emulation` on and no x32, bubblewrap 0.12.0, libseccomp 2.6.1, passt
-2026-06-12, Wine 11.19 (with 32-bit Unix libraries), the 32-bit glibc in
-`/usr/lib`, Xvfb, headless Weston, xwayland-satellite. The filter was also
-built and loaded (`sandbox-seccomp CMD...`) in a Debian container with
-libseccomp 2.5.4, under podman's own filter.
+All on one test machine, a virtual machine without a GPU: openSUSE Tumbleweed,
+kernel 7.2.8, x86_64 with `ia32_emulation` on and no x32, bubblewrap 0.12.0,
+libseccomp 2.6.1, passt 2026-06-12, Wine 11.19 (with 32-bit Unix libraries), the
+32-bit glibc in `/usr/lib`, Xvfb, headless Weston, xwayland-satellite. The
+filter was also built and loaded (`sandbox-seccomp CMD...`) in a Debian
+container with libseccomp 2.5.4, under podman's own filter.
 
 ```sh
 # everything, default policy (includes tests/test_seccomp_allowlist.py)
@@ -135,10 +128,7 @@ TEST_SATELLITE=1 TEST_SECCOMP_ALLOWLIST=1 GDK_BACKEND=x11 GSK_RENDERER=gl \
 
 `TEST_SECCOMP_ALLOWLIST=1` runs `SecurityTests`, `SeparateUidTests` and
 `SystemdBackendTests` from `test_security.py` again with
-`SANDBOX_SECCOMP_POLICY=allowlist` in each launch's environment. Results
-(2026-11-07): the full suite ran 346 tests, OK, 36 skipped; the allowlist
-run 194 tests, OK, 34 skipped (32 systemd backend not set up on the test
-machine, no playback-only sound server, no cpu controller delegated).
+`SANDBOX_SECCOMP_POLICY=allowlist` in each launch's environment.
 
 Exercised under the allowlist:
 
@@ -174,9 +164,8 @@ Not covered:
   vkd3d-proton, NTSYNC and installers under Proton; the suite's Proton tests
   use a stand-in script.
 - **GPUs and gamescope:** the test machine has only llvmpipe, and gamescope
-  aborts there.
-  Vulkan and GL drivers make many `ioctl`s, which are allowed whole, but
-  their other calls were not observed.
+  aborts there. Vulkan and GL drivers make many `ioctl`s, which are allowed
+  whole, but their other calls were not observed.
 - **Real sound** (the playback-only server is not set up on the test machine),
   **NW.js** (RPG Maker MV/MZ), **mkxp-z**, the **PGMMV** player, **.NET**,
   MangoHud, and actual games.

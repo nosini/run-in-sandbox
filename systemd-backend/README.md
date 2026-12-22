@@ -1,7 +1,8 @@
 # Administrator setup for the systemd backend
 
-`SANDBOX_SEPARATE_UID=systemd` (see "The systemd backend" in the main
-[README](../README.md)) runs unprivileged, but needs administrator setup once.
+`SANDBOX_SEPARATE_UID=systemd` (see
+[The systemd backend](../docs/advanced-isolation.md#the-systemd-backend)) runs
+unprivileged, but needs administrator setup once.
 The backend is opt-in and is never selected automatically.
 The [validation runbook](validation.md) records coverage and the remaining checks.
 
@@ -36,7 +37,8 @@ render helper, dedicated tmpfs mount, service and udev rule. A drop-in for
 `polkit.service` sets `SYSTEMD_BYPASS_USERDB=io.systemd.NamespaceResource`,
 so that polkitd's group lookups for each delegation call skip
 systemd-nsresourced: they used up its workers, which then started cold for
-every launch (see [The systemd backend](../README.md#the-systemd-backend)). polkitd then
+every launch (see
+[Launch time](../docs/development.md#launch-time-under-the-systemd-backend)). polkitd then
 no longer resolves the sandboxes' transient users, which only makes its rules
 stricter for them; install and uninstall restart polkit. Updates revoke
 old render aliases before replacing the helper or allowlist. Details of the
@@ -170,9 +172,9 @@ Without the module the services answer `io.systemd.System` with ENXIO, and
 mountfsd's debug log says `SCM_RIGHTS truncated`: SELinux kept the descriptors
 from them.
 
-Every rule was checked by removing it on an enforcing Tumbleweed VM and
-running the storage tests, the render-alias access probe and the write
-restriction check from [validation.md](validation.md); each removal broke one
+Every rule was checked by removing it on a Tumbleweed test machine with
+SELinux enforcing and running the storage tests, the render-alias access probe
+and the write restriction check from [validation.md](validation.md); each removal broke one
 of them. Rules found unnecessary that way were dropped: `sys_chroot`, reading
 the callers' process files, and nsresourced's runtime-directory access,
 which stock policy already grants. Of the types for game folders outside
@@ -185,7 +187,7 @@ nsresourced's `sys_admin` is the subtle one. It loads its BPF restriction once
 per boot, and keeps it pinned. Without `sys_admin`, libbpf cannot find the
 overlay module's types: the restriction then refuses every overlay mount, and
 only a reboot replaces it. A restriction whose programs are not attached
-fails open: on the VM, launches still worked, but a managed namespace could
+fails open: on the test machine, launches still worked, but a managed namespace could
 write anywhere its uid could. Only the write restriction check notices that.
 
 It was written for and tested on Tumbleweed only. The installer builds and

@@ -2,7 +2,7 @@
 
 `sandbox_pasta.te` is a policy module for the `pasta` that `--net` starts:
 the copy named after the game in `$XDG_RUNTIME_DIR/sandbox-game/` (see
-"Network" in the main [README](../README.md)). It is optional and for SELinux
+[Network](../docs/isolation.md#network)). It is optional and for SELinux
 systems only. Without it, those copies run in the unconfined domain of the
 user who started the game. passt's own policy confines the packaged program
 (`pasta_t`, entered from files labeled `pasta_exec_t`), but a copy takes the

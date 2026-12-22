@@ -29,7 +29,7 @@ DROPIN = Path('/etc/systemd/system/systemd-nsresourced.service.d/50-sandbox-game
 # polkitd checks every delegation call and resolves the caller's groups to
 # do it; through nss-systemd those lookups reached nsresourced's workers too,
 # 13 per call for a user in seven groups, and a worker exits after 64
-# requests: each launch met cold workers (see README.md, launch time). The
+# requests: each launch met cold workers (see docs/development.md, launch time). The
 # variable is the one nsresourced sets for its own lookups.
 POLKIT = 'polkit.service'
 POLKIT_DROPIN = Path('/etc/systemd/system/polkit.service.d/50-sandbox-game-userdb.conf')

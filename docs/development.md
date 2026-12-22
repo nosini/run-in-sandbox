@@ -3,10 +3,6 @@
 This is for working on the sandbox itself. For installing and using it, see
 the [README](../README.md).
 
-Planned security work is tracked in
-[security-hardening-plan.md](security-hardening-plan.md), and what of it was
-tested, and how, in [security-hardening-validation.md](security-hardening-validation.md).
-
 ## Running the tests
 
 The tests are in `tests/` and use Python's `unittest`. They make temporary
@@ -62,7 +58,9 @@ also run without a display or bubblewrap.
 
 The satellite fork's popup lifetime regression tests and live Mutter check
 are maintained in [nosini/xwayland-satellite](https://github.com/nosini/xwayland-satellite),
-alongside the fix. The local fork checkout is `../xwayland-satellite`.
+alongside the fix. To move to a new fork commit, push it with a new
+`sandbox-*` tag, wait for its release, and update `COMMIT`, `TAG` and `SHA256`
+in `scripts/get-satellite.sh` from the release's `SHA256SUMS`.
 
 The virtualized GPU's unit tests (`-k virtual`) record arguments and run
 the render server's wrapper with stubs, creating a temporary stub ICD when
@@ -116,6 +114,9 @@ render copies on their own:
 Run them as an ordinary user from the checkout, with a fresh, short
 `--work-dir` (Unix socket paths are limited in length).
 
+Other notes for developers: [the seccomp allowlist](seccomp-allowlist.md) and
+the [systemd backend's setup](../systemd-backend/README.md).
+
 ## Findings worth knowing
 
 ### mountfsd and nsresourced
@@ -154,6 +155,31 @@ Run them as an ordinary user from the checkout, with a fresh, short
 - Fedora's policy, which openSUSE's follows, gives mountfsd almost nothing:
   it was permissive until v45.8. Our module's comparison with it is in
   [systemd-backend/README.md](../systemd-backend/README.md).
+
+### Launch time under the systemd backend
+
+systemd-nsresourced serves requests from a pool of worker processes, and each
+worker loads its BPF write restriction the first time it registers a namespace or
+a mount, at a second or two of CPU. A launch makes one such request for the
+namespace and one for each folder it delegates, and a worker is replaced after
+five minutes or 64 requests. Two things keep a launch from meeting many cold
+workers:
+
+- polkitd looks up the caller's groups for each of a launch's requests, and
+  through nss-systemd those lookups reached nsresourced too: 13 per request for a
+  user in seven groups. The administrator setup keeps them away from it (see
+  [systemd-backend/README.md](../systemd-backend/README.md)).
+- When `sandbox-uid` meets a cold worker, it holds an idle connection to
+  nsresourced's socket for each other waiting worker, so that the remaining
+  requests go to the one just warmed. With ten folders and cold workers, that took
+  a launch from 6.8 s to 1.2–1.4 s. It counts workers by their process titles and
+  relies on the order they accept connections in; if systemd changes either, it
+  only stops helping. Launches take turns with nsresourced, because one holding
+  connections would leave another's allocation without a free worker.
+
+`SANDBOX_GAME_TRACE=1`, set for `sandbox-game` or the manager, writes every step of
+a launch and the backend's phases, timed, to standard error (the manager's
+`lastrun.log`).
 
 ### Storage and identities
 

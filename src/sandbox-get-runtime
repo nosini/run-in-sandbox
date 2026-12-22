@@ -256,7 +256,7 @@ class RangeFile(io.RawIOBase):
         match = re.fullmatch(r"bytes 0-0/([0-9]{1,18})", content_range.strip())
         if not ranged or not match:
             raise Failure(f"{url} is not served in byte ranges; download it whole and "
-                          "unpack its Linux runtime by hand (see the README)")
+                          "unpack its Linux runtime by hand (see docs/engines.md)")
         self.size = int(match.group(1))
         self.pos = 0
         self.buf_start, self.buf = 0, b""
