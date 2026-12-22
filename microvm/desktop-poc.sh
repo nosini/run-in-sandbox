@@ -45,8 +45,10 @@ while [ $# -gt 0 ]; do
         -f|--fullscreen) FULLSCREEN=1; shift ;;
         --force-grab-cursor) FORCE_GRAB_CURSOR=1; shift ;;
         --xwayland|--glamor) EXTRA_SUP+=( "$1" ); shift ;;
-        --game-dir|--capture-dir|--home-dir|--proton-dir|--prefix-dir|--prefix-lower|--workdir|--env|--share-ro|--share-rw|--log-level)
+        --game-dir|--capture-dir|--home-dir|--proton-dir|--prefix-dir|--prefix-lower|--workdir|--env|--log-level)
             EXTRA_SUP+=( "$1" "$2" ); shift 2 ;;
+        --share-ro|--share-rw)
+            EXTRA_SUP+=( "$1" "$2" "$3" "$4" ); shift 4 ;;
         --)            shift; break ;;
         -h|--help)
             sed -n '2,12p' "$0"

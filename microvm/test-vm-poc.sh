@@ -159,6 +159,35 @@ test "$(cat "$LOWER/orig.txt")" = "lower-orig" || fail "lower dir was mutated!"
 test "$(cat "$LOWER/sub/old_a.txt")" = "lower-old-a" || fail "lower dir sub/old_a.txt was mutated!"
 pass "4d: round-tripped back to microVM cleanly with lower dir untouched"
 
+# 4e. ':' in host and guest paths: the game folder shared twice, as KiriKiri's
+# is, a writable folder, and files outside and inside a writable share.
+CGAME="$TMP/Title: Sub"
+CRW="$TMP/rw: dir"
+mkdir -p "$CGAME" "$CRW"
+printf 'colon-game\n' > "$CGAME/a: b.txt"
+printf 'colon-file\n' > "$TMP/f: 1.ini"
+"$SUP" "${GPU_ARGS[@]}" --game-dir "$CGAME" --capture-dir "$TMP/cap: 2" \
+    --share-ro ro1 "$CGAME" /kirikiri-install \
+    --share-ro ro2 "$CGAME" "/game/ro: nested" \
+    --share-rw rw1 "$CRW" "/opt/rw: dir" \
+    --bind-file-ro "$TMP/f: 1.ini" "/opt/f: 1.ini" \
+    --bind-file-ro "$TMP/f: 1.ini" "/game/f: 1.ini" \
+    -- /bin/sh -c '
+    set -eu
+    for f in "/game/a: b.txt" "/kirikiri-install/a: b.txt" "/game/ro: nested/a: b.txt"; do
+        test "$(cat "$f")" = "colon-game"
+    done
+    test "$(cat "/opt/f: 1.ini")" = "colon-file"
+    test "$(cat "/game/f: 1.ini")" = "colon-file"
+    for f in "/kirikiri-install/x" "/game/ro: nested/x" "/game/f: 1.ini"; do
+        if (echo x > "$f") 2>/dev/null; then echo "writable: $f" >&2; exit 1; fi
+    done
+    echo from-vm > "/opt/rw: dir/out: 1.txt"
+'
+test "$(cat "$CRW/out: 1.txt")" = "from-vm" || fail "write through a share with ':' in its path was lost"
+test "$(ls "$CGAME")" = "a: b.txt" || fail "game folder with ':' in its path was changed"
+pass "4e: ':' in host and guest paths of shares and single files"
+
 if [ -n "$SOMMELIER" ] && command -v weston >/dev/null; then
     echo "=== 5. Sommelier Wayland + Xwayland forwarding over CROSS_DOMAIN ==="
     WTMP="$TMP/weston"

@@ -526,7 +526,7 @@ class SupervisorHelperTests(unittest.TestCase):
             self.assertIsNotNone(pasta_proc.wait(timeout=3.0))
             self.assertFalse(net.pasta_pidfile.exists())
 
-    def test_stage_bind_ro_files_nested_under_rw_and_colon_rejection(self):
+    def test_stage_bind_ro_files_nested_under_rw_and_colon_paths(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             helpers = base / "helpers"
@@ -539,7 +539,8 @@ class SupervisorHelperTests(unittest.TestCase):
             f_tmp.write_text("t=1\n")
 
             stage_ro, tmp_links, nested = SUPERVISOR.stage_bind_ro_files(
-                [f"{f_game}:/game/sub/mod.ini", f"{f_etc}:/etc/extra.conf", f"{f_tmp}:/tmp/t.conf"],
+                [[str(f_game), "/game/sub/mod.ini"], [str(f_etc), "/etc/extra.conf"],
+                 [str(f_tmp), "/tmp/t.conf"]],
                 ["/game", "/home/alice"],
                 helpers,
             )
@@ -550,9 +551,23 @@ class SupervisorHelperTests(unittest.TestCase):
             self.assertEqual(len(tmp_links), 1)
             self.assertEqual(tmp_links[0][1], "/tmp/t.conf")
 
-            # Colon in host path must fail closed instead of misparsing.
+            # A colon belongs to the path, on either side. In the manifest it
+            # may only follow the first one, where the guest's init splits.
+            f_colon = base / "Title: Sub.ini"
+            f_colon.write_text("c=1\n")
+            stage_ro, tmp_links, nested = SUPERVISOR.stage_bind_ro_files(
+                [[str(f_colon), "/game/a: b.ini"], [str(f_colon), "/etc/a: b.ini"],
+                 [str(f_colon), "/tmp/a: b.ini"]],
+                ["/game"], helpers,
+            )
+            self.assertEqual(nested, ["bind_ro=/.ro-mounts/f00_Title__Sub.ini:/game/a: b.ini"])
+            self.assertEqual(stage_ro, [
+                (str(f_colon.resolve()), "/.ro-mounts/f00_Title__Sub.ini"),
+                (str(f_colon.resolve()), "/etc/a: b.ini"),
+            ])
+            self.assertEqual(tmp_links, [("/helpers/rofile-2-Title: Sub.ini", "/tmp/a: b.ini")])
             with self.assertRaises(SystemExit):
-                SUPERVISOR.stage_bind_ro_files(["/tmp/a:b:/etc/x"], ["/game"], helpers)
+                SUPERVISOR.stage_bind_ro_files([[str(f_colon), "relative"]], ["/game"], helpers)
 
             # Executable /tmp binds must be copied rather than symlinked in guest-run.sh
             # so $ORIGIN and /proc/self/exe stay in the target directory (e.g. NW.js /tmp/nwrun).
@@ -1149,16 +1164,18 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             env_vals = [argv4[i + 1] for i in range(len(argv4) - 1) if argv4[i] == "--env"]
             self.assertIn("DXVK_HDR=1", env_vals)
 
-            # --ro single file with ':' in host path is rejected cleanly.
-            bad_file = base / "a:b.ini"
-            bad_file.write_text("x=1\n")
-            r_colon = subprocess.run(
-                [str(sg), "--microvm", "--headless", "--name", "colontest",
-                 "--ro", str(bad_file), "/etc/ab.ini", str(gdir), "/bin/true"],
-                env=env, capture_output=True, text=True, timeout=15,
-            )
-            self.assertNotEqual(r_colon.returncode, 0)
-            self.assertIn("path with ':' cannot be bound read-only", r_colon.stderr)
+            # Paths with ':' arrive whole, a file's and a folder's, on both sides.
+            colon_file = base / "a: b.ini"
+            colon_file.write_text("x=1\n")
+            colon_dir = base / "Title: Sub"
+            colon_dir.mkdir()
+            argv5 = run_case(["--ro", str(colon_file), "/etc/a: b.ini",
+                              "--ro", str(colon_dir), "/opt/Title: Sub"])
+            at = argv5.index("--bind-file-ro")
+            self.assertEqual(argv5[at + 1:at + 3], [str(colon_file), "/etc/a: b.ini"])
+            at = argv5.index(str(colon_dir))
+            self.assertEqual(argv5[at - 2], "--share-ro")
+            self.assertEqual(argv5[at + 1], "/opt/Title: Sub")
 
     def test_microvm_taskbar_matching_for_gamescope_and_wayland(self):
         with tempfile.TemporaryDirectory() as td:

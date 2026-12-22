@@ -5412,27 +5412,18 @@ if [ "$MICROVM" = 1 ]; then
                     [ -e "$src" ] || continue
                     case "$dst" in /game|/proton|/compat|"$HOME") continue ;; esac
                     if [ -d "$src" ]; then
-                        [[ "$src" != *:* && "$dst" != *:* ]] || {
-                            echo "--microvm: path with ':' cannot be shared via virtiofs: $src -> $dst" >&2
-                            exit 1; }
                         MVM_TAG_IDX=$((MVM_TAG_IDX + 1))
-                        MVM_CMD+=( --share-ro "ro$MVM_TAG_IDX:$src:$dst" )
+                        MVM_CMD+=( --share-ro "ro$MVM_TAG_IDX" "$src" "$dst" )
                     elif [ -f "$src" ]; then
-                        [[ "$src" != *:* && "$dst" != *:* ]] || {
-                            echo "--microvm: path with ':' cannot be bound read-only: $src -> $dst" >&2
-                            exit 1; }
-                        MVM_CMD+=( --bind-file-ro "$src:$dst" )
+                        MVM_CMD+=( --bind-file-ro "$src" "$dst" )
                     fi ;;
                 --bind|--bind-try)
                     src="${a[i+1]}"; dst="${a[i+2]}"; i=$((i + 3))
                     [ -e "$src" ] || continue
                     case "$dst" in /game|/proton|/compat|"$HOME") continue ;; esac
                     if [ -d "$src" ]; then
-                        [[ "$src" != *:* && "$dst" != *:* ]] || {
-                            echo "--microvm: path with ':' cannot be shared via virtiofs: $src -> $dst" >&2
-                            exit 1; }
                         MVM_TAG_IDX=$((MVM_TAG_IDX + 1))
-                        MVM_CMD+=( --share-rw "rw$MVM_TAG_IDX:$src:$dst" )
+                        MVM_CMD+=( --share-rw "rw$MVM_TAG_IDX" "$src" "$dst" )
                     elif [ -f "$src" ]; then
                         echo "sandbox-game: warning: --microvm does not support single-file writable bind: $src -> $dst" >&2
                     fi ;;
