@@ -64,7 +64,7 @@ Gamescope is started when an X11 program connects and none is running: the
 first time, and again after its window was closed, which ends only the X11
 programs that were in it. Xlib ends those with status 1; if the game's
 command ends that way after a window closed, as a launcher run alone does,
-this exits 0 instead. A display of our own because Wine keeps the
+and none was opened since, this exits 0 instead. A display of our own because Wine keeps the
 DISPLAY a program started with, and a gamescope started afresh picks its
 display number itself. When the game ends, gamescope is stopped.
 

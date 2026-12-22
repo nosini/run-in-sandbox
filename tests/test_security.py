@@ -2929,7 +2929,8 @@ main().catch((error) => { console.error(error); process.exit(1); });
         bindir.mkdir(parents=True)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
+        for name in ("sandbox-game-lib", "sandbox-godot-pack"):
+            (helpers / name).symlink_to(repo_path(name))
         recorded = self.base / "launched"
         notes = self.base / "notes"
         stub = bindir / "sandbox-game"
@@ -3171,7 +3172,8 @@ main().catch((error) => { console.error(error); process.exit(1); });
         bindir.mkdir(parents=True)
         helpers = self.home / ".local" / "lib" / "sandbox-game"
         helpers.mkdir(parents=True)
-        (helpers / "sandbox-game-lib").symlink_to(repo_path("sandbox-game-lib"))
+        for name in ("sandbox-game-lib", "sandbox-godot-pack"):
+            (helpers / name).symlink_to(repo_path(name))
         recorded = self.base / "launched"
         notes = self.base / "notes"
         stub = bindir / "sandbox-game"
@@ -4238,8 +4240,8 @@ main().catch((error) => { console.error(error); process.exit(1); });
         # pasta's SELinux domain is reported only where SELinux is on.
         selinux = ["pasta-domain"] if os.access("/sys/fs/selinux/context", os.W_OK) else []
         self.assertEqual(list(marks), ["flock", "sandbox", "seccomp", "landlock", "limits", "sound",
-                                       "pipewire", "gpu", "venus", "gamescope", "wayland", "satellite",
-                                       "network", *selinux, "ntsync", "32-bit"], result.stdout)
+                                       "pipewire", "gpu", "venus", "microvm", "gamescope", "wayland",
+                                       "satellite", "network", *selinux, "ntsync", "32-bit"], result.stdout)
         self.assertTrue(set(marks.values()) <= {"ok", "--", "!!"}, result.stdout)
         # Exit status 1 exactly when something a sandbox should have is missing:
         # here at least the playback-only server, the test runtime dir having none.
@@ -4746,7 +4748,22 @@ while True:
     client.sendall(data + b" " + (os.read(fds[0], 64) if fds else b""))
 ''')
         gamescope.chmod(0o755)
-        self.env["PATH"] = str(self.game) + ":/usr/bin:/bin"
+        # Gamescope starts from the system's PATH, whatever --env says: have
+        # bwrap start this one by its path instead.
+        bindir = self.base / "bin"
+        bindir.mkdir()
+        (bindir / "gamescope").symlink_to(gamescope)
+        bwrap = bindir / "bwrap"
+        bwrap.write_text('''#!/bin/bash
+args=()
+for arg; do
+    [ "$arg" != gamescope ] || arg=/game/gamescope
+    args+=( "$arg" )
+done
+exec /usr/bin/bwrap "${args[@]}"
+''')
+        bwrap.chmod(0o755)
+        self.env["PATH"] = str(bindir) + ":/usr/bin:/bin"
         proton = self.base / "proton"
         proton.mkdir()
         (proton / "proton").write_text('#!/bin/sh\nshift\nexec "$@"\n')
@@ -4772,28 +4789,33 @@ os.write(w, b"descriptor")
 launcher = x11(b"launcher", r)
 print(launcher.recv(64).decode())
 print(x11(sys.argv[1].encode()).recv(64) == launcher.recv(64) == b"")
-print(x11(b"again").recv(64).decode().strip())
+if sys.argv[3] == "reopen":
+    print(x11(b"again").recv(64).decode().strip())
 sys.exit(int(sys.argv[2]))
 '''
-        def split(name, end, code):
+        def split(name, end, code, reopen=True):
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
             result = self.cli("--wayland-x11", "--proton=" + str(proton), "--name", name,
-                              "--env=PATH=/game:/usr/bin:/bin", self.game, "/usr/bin/python3", "-c", probe,
-                              end, code, check=False)
-            self.assertEqual(result.stdout.splitlines(), ["wayland", "launcher descriptor", "True", "again"],
-                             result.stderr)
+                              self.game, "/usr/bin/python3", "-c", probe,
+                              end, code, "reopen" if reopen else "", check=False)
+            self.assertEqual(result.stdout.splitlines(),
+                             ["wayland", "launcher descriptor", "True"] + ["again"] * reopen, result.stderr)
             thread.join(timeout=1)
             self.assertFalse(thread.is_alive())
             log = (self.home / "game-sandboxes" / name / "home" / "gamescope.log").read_text()
-            self.assertEqual(log.splitlines(), ["started False /run/host-wayland/wayland-0"] * 2 + ["terminated"])
+            started = "started False /run/host-wayland/wayland-0"
+            self.assertEqual(log.splitlines(), [started] + [started, "terminated"] * reopen)
             return result
         result = split("split", "close", "3")
         self.assertEqual(result.returncode, 3, result.stderr)
         # A launcher that Xlib ends with status 1 as its window closes has not
-        # failed; one that ends so as gamescope crashes still has.
-        result = split("split-closed", "close", "1")
+        # failed; one that ends so as gamescope crashes, or with a window open
+        # again, still has.
+        result = split("split-closed", "close", "1", reopen=False)
         self.assertEqual(result.returncode, 0, result.stderr)
+        result = split("split-reopened", "close", "1")
+        self.assertEqual(result.returncode, 1, result.stderr)
         result = split("split-crashed", "crash", "1")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("gamescope ended with status 2", result.stderr)
@@ -8135,6 +8157,8 @@ time.sleep(600)
         xwayland.write_text("#!/bin/sh\nexit 0\n")
         xwayland.chmod(0o755)
         self.env["PATH"] = str(bindir) + ":/usr/bin:/bin"
+        root = ROOT if self.sandbox_game == repo_path("sandbox-game") else self.sandbox_game.parent
+        self.no_glamor = root / "virtual-gpu/xwayland-no-glamor"
         return bindir
 
     def test_virtualized_gpu_serves_the_game_through_a_socket(self):
@@ -8159,7 +8183,7 @@ time.sleep(600)
         self.assertEqual(host_sock.parent.name, "sock")
         self.assertEqual(host_sock.parent.parent.parent, self.runtime / "sandbox-venus",
                          "the socket must live outside sandbox-game/ in sandbox-venus/")
-        self.assertIn(("--ro-bind", str(self.sandbox_game.parent / "virtual-gpu/xwayland-no-glamor"),
+        self.assertIn(("--ro-bind", str(self.no_glamor),
                        "/usr/bin/Xwayland"), triples)
         self.assertIn(("--ro-bind", str(bindir / "Xwayland"), "/run/xwayland-real"), triples)
 
@@ -8537,7 +8561,7 @@ time.sleep(600)
         self.assertGreaterEqual(len(xw_binds), 2)
         self.assertEqual(
             triples[xw_binds[-1]][1],
-            str(self.sandbox_game.parent / "virtual-gpu/xwayland-no-glamor"))
+            str(self.no_glamor))
 
     def test_xwayland_no_glamor_strips_glamor_and_passes_shm(self):
         # virtual-gpu/xwayland-no-glamor must strip any -glamor <arg> and
@@ -8676,6 +8700,12 @@ time.sleep(600)
         # Restore ICD, remove virgl_test_server: only virglrenderer-test-server named.
         Path(self.virtio_icd).write_text("{}\n")
         (bindir / "virgl_test_server").unlink()
+        system = self.base / "system-bin"                     # /usr/bin without it
+        system.mkdir()
+        for program in Path("/usr/bin").iterdir():
+            if program.name != "virgl_test_server":
+                (system / program.name).symlink_to(program)
+        self.env["PATH"] = f"{bindir}:{system}"
         no_srv = venus_line()
         self.assertIn("virglrenderer-test-server", no_srv)
         self.assertNotIn("libvulkan_virtio", no_srv)
@@ -9817,13 +9847,14 @@ exec {sys.executable} "$@"
         script = self.base / "cleanup-pasta.sh"
         script.write_text(
             "set -u\n"
-            f"source <(sed -n '/^cleanup() {{/,/^}}/p' {repo_path('sandbox-game')})\n"
+            f"source <(sed -n -e '/^cleanup() {{/,/^}}/p' -e '/^VENUS_BASE=\"\"/,/^HOST_X11_ACL=\"\"/p' "
+            f"{repo_path('sandbox-game')})\n"
             f"CAP={str(capture)!r}; SEPARATE_UID=0; UIDHELPER=''; CLEANED=0\n"
-            "CLEANUP=(); PROTON_LAYER=''; BW=''; FIFOS=''; HOSTS_TMP=''\n"
-            "RUNTIME_SOCKETS=''; WL_CONTEXT_HELPER=''; WL_CONTEXT_FD=''; PLAY_START=''\n"
+            "CLEANUP=(); PROTON_LAYER=''\n"
             f"PASTA_BIN={str(pasta)!r}; PASTA_PID={str(pidfile)!r}\n"
             "unwork() { :; }; rm_proton_layer() { :; }\n"
             "remove_runtime_sockets() { :; }; end_security_context() { :; }\n"
+            "end_discord_helper() { :; }; remove_discord_sockets() { :; }\n"
             "cleanup\n")
         # Its PID now belongs to something else: leave it alone.
         victim = subprocess.Popen(["/bin/sleep", "30"])
