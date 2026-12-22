@@ -239,8 +239,11 @@ It can group other copies of the game under the same icon, including
 unsandboxed copies. Avoid shared classes such as `gamescope`. Clear the
 field to restore automatic matching. When this field is filled in, the
 manager skips app-ID and `WM_CLASS` rewriting, the SDL hints and the
-NW.js class while keeping host X11
-`WM_CLIENT_MACHINE` stripping active so GNOME still matches the window.
+NW.js class while keeping host X11 `WM_CLIENT_MACHINE` stripping active
+so GNOME still matches the window. A game in gamescope does not need the
+field: the desktop sees only gamescope's window, which is named
+`sandbox-game-NAME` whatever the field says, as long as the helper
+described above is installed.
 
 Visible shortcuts can be edited by hand. The manager updates the name,
 `Exec`, `TryExec`, and the icon unless another icon was chosen. It updates
