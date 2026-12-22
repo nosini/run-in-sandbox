@@ -82,7 +82,8 @@ The optional KVM microVM backend lives under `microvm/`:
   and the `libkrun` VMM runner (`sandbox-vm`, requires `libkrun-devel`).
 - `./microvm/build-sommelier.sh` builds a pinned ChromiumOS `sommelier` binary
   into `~/.local/lib/sandbox-game/sommelier` with strict `xdg-shell` initial
-  configure and fullscreen fallback handling.
+  configure and fullscreen fallback handling, and with `wl_output.release`,
+  which native Wayland games need under gamescope.
 - `python3 -m unittest tests.test_microvm -v` runs container-safe unit tests for
   cached initramfs builds, the `ControlSeqpacketBridge`, `sandbox-vm-guest-agent`
   framed attach sessions, host launch records, and scoped `isolation=`

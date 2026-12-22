@@ -192,15 +192,50 @@ assert len(hdr) == 8 and hdr[0] == 1, f\"X11 setup failed: {hdr!r}\"
 s.close()
 print(\"X11_SETUP_OK\")
 "
+            # wl_output.release must not cost the client its connection: libdecor
+            # sends it when a compositor (gamescope) lacks wl_subcompositor.
+            python3 -c "
+import os, socket, struct
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(10)
+s.connect(os.path.join(os.environ[\"XDG_RUNTIME_DIR\"], os.environ[\"WAYLAND_DISPLAY\"]))
+buf = b\"\"
+def request(obj, op, body):
+    s.sendall(struct.pack(\"=II\", obj, (8 + len(body)) << 16 | op) + body)
+def sync(callback):
+    global buf
+    request(1, 0, struct.pack(\"=I\", callback))
+    events = []
+    while True:
+        while len(buf) >= 8 and len(buf) >= struct.unpack_from(\"=I\", buf, 4)[0] >> 16:
+            obj, head = struct.unpack_from(\"=II\", buf)
+            body, buf = buf[8:head >> 16], buf[head >> 16:]
+            assert (obj, head & 0xffff) != (1, 0), f\"protocol error: {body!r}\"
+            if obj == callback:
+                return events
+            events.append((obj, head & 0xffff, body))
+        data = s.recv(65536)
+        assert data, \"disconnected\"
+        buf += data
+request(1, 1, struct.pack(\"=I\", 2))
+name = next(struct.unpack_from(\"=I\", body)[0] for obj, op, body in sync(3)
+            if (obj, op) == (2, 0) and body[8:18] == b\"wl_output\\0\")
+request(2, 0, struct.pack(\"=II12sII\", name, 10, b\"wl_output\", 3, 4))
+sync(5)
+request(4, 0, b\"\")
+sync(6)
+print(\"OUTPUT_RELEASE_OK\")
+"
             echo "WAYLAND_AND_XWAYLAND_OK nofile=$nof"
             exit 7
         ')" && rc=0 || rc=$?
     printf '%s\n' "$out"
     [ "$rc" -eq 7 ] || fail "expected exit code 7 from Sommelier session, got $rc"
     [[ "$out" == *"X11_SETUP_OK"* ]] || fail "X11 setup did not succeed"
+    [[ "$out" == *"OUTPUT_RELEASE_OK"* ]] || fail "wl_output.release disconnected the client"
     [[ "$out" == *"WAYLAND_AND_XWAYLAND_OK"* ]] || fail "Wayland+Xwayland check failed"
     kill "$WPID" 2>/dev/null || true
-    pass "Sommelier Wayland + Xwayland forwarding + RLIMIT_NOFILE + exit code propagation"
+    pass "Sommelier Wayland + Xwayland forwarding + wl_output.release + RLIMIT_NOFILE + exit code propagation"
 fi
 
 echo "ALL MICROVM POC TESTS PASSED!"

@@ -57,6 +57,12 @@ git -C "$WORK/src" checkout -q FETCH_HEAD
 #    not stack at (0, 0), reset stale per-window fractional scale on new
 #    compositor configures, and place fullscreen windows at output origin even
 #    when P_POSITION/US_POSITION was set in windowed mode.
+# 5. Handle wl_output.release (since version 3). Upstream creates wl_output
+#    without an implementation, so libwayland disconnects a client that sends
+#    it. libdecor's plugins do when a global is missing, as wl_subcompositor
+#    is under gamescope, which took native Wayland games down with them.
+#    Outputs can now go before the client does: forget the released one, and
+#    ignore enter/leave events already on their way for it (NULL output).
 python3 - "$WORK/src/vm_tools/sommelier" <<'PY'
 import sys
 from pathlib import Path
@@ -286,6 +292,50 @@ patch_once(
     "  }\n",
     "  sl_output_bind_xdg_output(host);\n",
 )
+
+patch_once(
+    "sommelier-output.cc",
+    "  host->ctx->host_outputs.erase(pointer);\n"
+    "  free(host->make);\n",
+    "  host->ctx->host_outputs.erase(pointer);\n"
+    "  struct sl_output* output;\n"
+    "  wl_list_for_each(output, &host->ctx->outputs, link) {\n"
+    "    if (output->host_output == host) {\n"
+    "      output->host_output = nullptr;\n"
+    "    }\n"
+    "  }\n"
+    "  free(host->make);\n",
+)
+
+patch_once(
+    "sommelier-output.cc",
+    "static void sl_bind_host_output(struct wl_client* client,\n",
+    "static void sl_output_release(struct wl_client* client,\n"
+    "                              struct wl_resource* resource) {\n"
+    "  wl_resource_destroy(resource);\n"
+    "}\n\n"
+    "static const struct wl_output_interface sl_output_implementation = {\n"
+    "    sl_output_release};\n\n"
+    "static void sl_bind_host_output(struct wl_client* client,\n",
+)
+
+patch_once(
+    "sommelier-output.cc",
+    "  wl_resource_set_implementation(host->resource, nullptr, host,\n"
+    "                                 sl_destroy_host_output);\n",
+    "  wl_resource_set_implementation(host->resource, &sl_output_implementation,\n"
+    "                                 host, sl_destroy_host_output);\n",
+)
+
+for event in ("enter", "leave"):
+    patch_once(
+        "compositor/sommelier-compositor.cc",
+        f"  TRACE_EVENT(\"surface\", \"sl_surface_{event}\");\n",
+        f"  TRACE_EVENT(\"surface\", \"sl_surface_{event}\");\n"
+        "  if (!output) {\n"
+        "    return;  // Released by the client while the event was on its way.\n"
+        "  }\n",
+    )
 
 patch_once(
     "sommelier-transform.cc",
