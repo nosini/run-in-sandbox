@@ -450,6 +450,26 @@ class KiriKiriPrepTests(unittest.TestCase):
 
     # ---- writing inside a sandbox the game has written to ----------------------
 
+    def test_a_game_folder_replaced_by_a_link_is_not_prepared(self):
+        # Of a game one folder down, the folder itself is in the overlay.
+        install = self.base / "install"
+        install.mkdir()
+        write_xp3(install / "data.xp3", {"startup.tjs": STARTUP}, xor=True)
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / prep.STAMP).write_text("{}")
+        self.game.rmdir()
+        self.game.symlink_to(outside)
+        for args in (("--install", install), ("--reset",)):
+            with self.subTest(args=args):
+                result = run_prep(*args, self.game)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("link", result.stderr)
+                self.assertEqual(os.listdir(outside), [prep.STAMP])
+        # The host's own folder may be reached through one.
+        shutil.copy2(install / "data.xp3", outside)
+        self.assertEqual(run_prep("--check", self.game).returncode, 0)
+
     def test_unpacking_follows_no_link_the_game_left(self):
         outside = self.base / "outside"
         outside.mkdir()

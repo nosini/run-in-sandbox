@@ -3604,6 +3604,13 @@ if [ -n "$KIRI_SPEC" ]; then
             echo "game folder or in what the game wrote ($CAP/overlay/rw); not starting it" >&2
             exit 1; }
     done
+    # A game one folder down is prepared and run in that folder, which it can
+    # replace, unlike /game itself.
+    if [ -n "$KIRI_SUB" ] && ! bind_target_safe "${KIRI_SUB#/}" "$CAP/overlay/rw" "$GAMEDIR"; then
+        echo "--kiri: /game$KIRI_SUB is a symbolic link in what the game wrote" >&2
+        echo "($CAP/overlay/rw), or its name holds control characters; not starting it" >&2
+        exit 1
+    fi
     # The install as it is on disk, read-only and outside the overlay: the
     # prep reads the archives there, so an update to them is seen even once
     # the overlay hides the old ones it unpacked.

@@ -3190,6 +3190,16 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertEqual(ask('find_exes "$1"'), str(other))
         self.assertEqual(ask(engine), "proton")
         other.unlink()
+        # A link the game left in the folder's place is not followed.
+        name = self.cli("--print-name", self.game).stdout.strip()
+        rw = self.home / "game-sandboxes" / name / "overlay" / "rw"
+        shutil.rmtree(rw / "game", ignore_errors=True)
+        rw.mkdir(parents=True, exist_ok=True)
+        (rw / "game").symlink_to("/tmp")
+        result = self.cli("--kiri", "--headless", self.game, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symbolic link", result.stderr)
+        (rw / "game").unlink()
         # Two such folders: no telling which.
         (self.game / "other").mkdir()
         self.kirikiri_game(folder=self.game / "other")

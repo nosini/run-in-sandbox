@@ -532,8 +532,14 @@ def loose_startup(game):
 
 
 class Folder:
-    def __init__(self, path):
-        self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    """PATH, opened. Not through a link when it is to be written in: a game one
+    folder down could have replaced its own folder with one."""
+    def __init__(self, path, follow=True):
+        try:
+            self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC if follow
+                              else DIR_FLAGS)
+        except NotADirectoryError:
+            raise Failure(f"{path} is not a folder (a link?)")
 
     def __enter__(self):
         return self.fd
@@ -782,7 +788,7 @@ def share_saves(game_fd):
 def prepare(game, source=None):
     """Prepare GAME; what the engine runs on: GAME, GAME/data or an archive
     in GAME."""
-    with Folder(game) as game_fd:
+    with Folder(game, follow=False) as game_fd:
         run = prepare_files(game, game_fd, source)
         share_saves(game_fd)
     return game if run == "." else os.path.join(game, run)
@@ -926,14 +932,14 @@ def main(argv):
     if install is not None and not (os.path.isdir(install)
                                     and os.access(install, os.R_OK | os.X_OK)):
         install = None            # not there to read: the overlay's view will do
-    if reset:
-        with Folder(game) as game_fd:
-            try:
-                os.unlink(STAMP, dir_fd=game_fd)
-            except FileNotFoundError:
-                pass
-        return 0
     try:
+        if reset:
+            with Folder(game, follow=False) as game_fd:
+                try:
+                    os.unlink(STAMP, dir_fd=game_fd)
+                except FileNotFoundError:
+                    pass
+            return 0
         if check:
             print(classify(game)[0])
             return 0
