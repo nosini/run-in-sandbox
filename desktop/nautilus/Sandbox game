@@ -127,6 +127,8 @@ RO=(); CMD=(); GAMEDIR=""; PROTON=0; MKXP=0; PGMMV=0; RENPY=0; GODOT=0; KIRI=0; 
 RENPY_MISSING=""; GODOT_MISSING=""; KIRI_MISSING=0
 
 # ---- figure out what was selected -----------------------------------------
+# Locale Emulator is no use under Proton: its folder's game is what is meant.
+if [ -f "$SEL" ] && is_locale_emulator "$SEL"; then SEL="$(dirname -- "$SEL")"; fi
 # Shared with the preferences dialog, so both agree on which game this is.
 resolve_selection "$SEL"
 APPDIR="$R_APPDIR"

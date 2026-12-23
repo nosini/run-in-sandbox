@@ -358,10 +358,13 @@ rank_launchers() {                             # $1 = dir, $2 = junk, $3 = stric
 # installers and helpers, but only while something else is left to run.
 EXE_JUNK='unins|install|setup|vcredist|dxsetup|dxwebsetup|directx|oalinst|dotnet|redist|crashhandler|crashreport|crashsender|touchup|nwjc|notification_helper|python'
 # Locale Emulator, shipped with some Japanese games to start them under a
-# Japanese Windows locale: never the game, and no use under Proton. Matched
-# against the whole file name, unlike the above: BattleLauncher.exe is a game's.
+# Japanese Windows locale: never the game, and no use under Proton. The whole
+# file name, unlike the above: BattleLELauncher.exe would be a game's.
 LOCALE_EMULATOR='LELauncher|LEProc|LEGUI|LEUpdater|LEInstaller'
-EXE_JUNK+="|/(${LOCALE_EMULATOR})[.]exe"
+is_locale_emulator() {                         # $1 = path or file name
+    local name="${1##*/}" names="${LOCALE_EMULATOR,,}"
+    [[ "${name,,}" =~ ^(${names})[.]exe$ ]]
+}
 # And Linux ones: .NET's crash dumper, Chromium/CEF helpers, Unity's crash
 # handler and debug symbol files. Never offered on their own.
 NATIVE_JUNK='createdump|crashpad|chrome-sandbox|chrome_sandbox|crashhandler|crashreport|\.debug$|uninstall'
@@ -380,15 +383,17 @@ find_root() {                           # $1 = starting point -> stdout
 }
 
 find_exes() {                                  # $1 = dir -> best guess first
-    local dir="$1" d list="" keep=""
+    local dir="$1" d list="" game="" keep=""
     # Top level first, then deeper -- but only stopping at a level with a
     # candidate that is not junk: an uninstaller alone at the top, with the
     # game in bin/, would otherwise be the one picked, and run.
     for d in 1 5; do
         list="$(find "$(find_root "$dir")" -maxdepth "$d" -type f -iname '*.exe' -printf '%s\t%p\n' 2>/dev/null || true)"
-        keep="$(grep -Eiv "/[^/]*(${EXE_JUNK})[^/]*$" <<<"$list" || true)"
+        game="$(grep -Eiv "/(${LOCALE_EMULATOR})[.]exe$" <<<"$list" || true)"
+        keep="$(grep -Eiv "/[^/]*(${EXE_JUNK})[^/]*$" <<<"$game" || true)"
         [ -n "$keep" ] && break
     done
+    [ -z "$game" ] || list="$game"
     rank_launchers "$dir" "$EXE_JUNK" <<<"$list"
 }
 
@@ -437,6 +442,8 @@ native_binaries() {                            # $1 = dir
 # shellcheck disable=SC2034  # both are outputs, read by whoever sourced this
 resolve_selection() {                          # $1 = selected path
     local sel="$1"
+    # Locale Emulator starts the game it is with, so it stands for its folder.
+    if [ -f "$sel" ] && is_locale_emulator "$sel"; then sel="$(dirname -- "$sel")"; fi
     R_APPDIR=""; R_GAMEDIR=""
     if [ -d "$sel" ]; then
         if   is_nwapp "$sel";            then R_APPDIR="${sel%/}"
@@ -723,14 +730,15 @@ kirikiri_files() {                             # $1 = dir
 # game of its own, or a folder of downloads. Never through a link.
 # Sets R_KIRIKIRI_DIR to the folder holding the files, $1 or the one below it.
 is_kirikiri() {                                # $1 = dir
-    local sub found=""
+    local sub exe found=""
     R_KIRIKIRI_DIR=""
     if kirikiri_files "$1"; then
         R_KIRIKIRI_DIR="${1%/}"
         return 0
     fi
-    [ -z "$(find "$(find_root "$1")" -maxdepth 1 -type f -iname '*.exe' -printf '%f\n' 2>/dev/null \
-            | grep -Eivx "(${LOCALE_EMULATOR})[.]exe" || true)" ] || return 1
+    while IFS= read -r -d '' exe; do
+        is_locale_emulator "$exe" || return 1
+    done < <(find "$(find_root "$1")" -maxdepth 1 -type f -iname '*.exe' -printf '%f\0' 2>/dev/null || true)
     while IFS= read -r -d '' sub; do
         kirikiri_files "${1%/}/$sub" || continue
         [ -z "$found" ] || return 1
@@ -790,6 +798,8 @@ kiri_native() {                                # $1 = game dir
 # and R_PACKED to the packed NW.js game's file name for nwjs when there is one.
 # shellcheck disable=SC2034  # outputs, read by whoever sourced this
 game_engine() {                                # $1 = selection, $2 = optional launch_with override
+    # As resolve_selection takes it.
+    if [ -f "$1" ] && is_locale_emulator "$1"; then set -- "$(dirname -- "$1")" "${2:-}"; fi
     R_ENGINE="" R_PACKED=""
     if [ "${2:-$(cfg_get launch_with auto)}" = proton ]; then
         R_ENGINE=proton

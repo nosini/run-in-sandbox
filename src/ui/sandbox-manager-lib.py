@@ -757,7 +757,9 @@ class Library:
             except ValueError:
                 pass
         elif entry.get("selection") and Path(entry["selection"]).is_file():
-            candidates.append(Path(entry["selection"]))
+            # Locale Emulator starts the game beside it: not its own icon.
+            if not self.LOCALE_EMULATOR.fullmatch(Path(entry["selection"]).name):
+                candidates.append(Path(entry["selection"]))
         directory = entry.get("directory", "")
         folders = []
         for executable in candidates[:]:
@@ -766,13 +768,17 @@ class Library:
                 candidates.append(executable.with_suffix(suffix))
         if directory:
             folders.append(Path(directory))
+            kirikiri = self.kirikiri_dir(directory)
+            if kirikiri is not None:
+                folders.append(kirikiri)      # may be one folder down
         for folder in dict.fromkeys(folders):
             for relative in ("icon.png", "icon.ico", "game.png", "game.ico",
                              "window_icon.png", "game/gui/window_icon.png"):
                 candidates.append(folder / relative)
             # An imported folder may not have a selected launcher yet.
             try:
-                candidates.extend(sorted(folder.glob("*.exe"))[:12])
+                candidates.extend(sorted(path for path in folder.glob("*.exe")
+                                         if not self.LOCALE_EMULATOR.fullmatch(path.name))[:12])
                 candidates.extend(sorted(folder.glob("*.ico"))[:8])
             except OSError:
                 pass
@@ -1634,22 +1640,28 @@ done
 
     @classmethod
     def is_kirikiri(cls, directory):
-        """A KiriKiri game, as sandbox-game-lib's is_kirikiri finds one: its
-        files at the top, or in the only folder below that has them, with no
-        .exe but Locale Emulator's beside it. Whether krkrsdl3 runs it or
-        Proton depends on what is installed."""
+        """A KiriKiri game. Whether krkrsdl3 runs it or Proton depends on what
+        is installed."""
+        return cls.kirikiri_dir(directory) is not None
+
+    @classmethod
+    def kirikiri_dir(cls, directory):
+        """The folder with a KiriKiri game's files, as sandbox-game-lib's
+        is_kirikiri finds it: DIRECTORY, or the only folder below that has
+        them, with no .exe but Locale Emulator's beside it. Else None."""
         if cls.kirikiri_files(directory):
-            return True
+            return Path(directory)
         try:
             with os.scandir(directory) as entries:
                 entries = list(entries)
             if any(entry.name.lower().endswith(".exe") and entry.is_file(follow_symlinks=False)
                    and not cls.LOCALE_EMULATOR.fullmatch(entry.name) for entry in entries):
-                return False
-            return sum(cls.kirikiri_files(entry.path) for entry in entries
-                       if entry.is_dir(follow_symlinks=False)) == 1
+                return None
+            found = [Path(entry.path) for entry in entries
+                     if entry.is_dir(follow_symlinks=False) and cls.kirikiri_files(entry.path)]
+            return found[0] if len(found) == 1 else None
         except (OSError, ValueError):
-            return False
+            return None
 
     # sandbox-game-lib's NATIVE_JUNK: helpers that never make a game native.
     NATIVE_JUNK = re.compile(r"createdump|crashpad|chrome-sandbox|chrome_sandbox|crashhandler"

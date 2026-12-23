@@ -3185,11 +3185,21 @@ main().catch((error) => { console.error(error); process.exit(1); });
         # Under Proton, the game's .exe and not Locale Emulator's.
         self.assertEqual(ask('find_exes "$1"'), str(inner / "Game.exe"))
         # Another program at the top is the game, though its name ends the same.
-        other = self.game / "BattleLELauncher.exe"
+        for name in ("BattleLELauncher.exe", "LELauncher.exe.exe"):
+            with self.subTest(name=name):
+                other = self.game / name
+                other.write_bytes(b"MZ")
+                self.assertEqual(ask('find_exes "$1"'), str(other))
+                self.assertEqual(ask(engine), "proton")
+                other.unlink()
+        other = self.game / "LELauncher.exe\nLEProc.exe"
         other.write_bytes(b"MZ")
-        self.assertEqual(ask('find_exes "$1"'), str(other))
         self.assertEqual(ask(engine), "proton")
         other.unlink()
+        # However the folder is named.
+        self.assertEqual(ask('cd "$1"; find_exes .'), "./game/Game.exe")
+        self.assertEqual(ask('cd "$1/.."; find_exes "${1##*/}"'),
+                         f"{self.game.name}/game/Game.exe")
         # A link the game left in the folder's place is not followed.
         name = self.cli("--print-name", self.game).stdout.strip()
         rw = self.home / "game-sandboxes" / name / "overlay" / "rw"
@@ -3275,6 +3285,21 @@ main().catch((error) => { console.error(error); process.exit(1); });
                 self.assertNotIn("--kiri", args)
                 self.assertNotIn("kirikiri", note)
                 self.assertEqual(engine(selection), "proton")
+        # Locale Emulator selected: the game beside it, or below it.
+        (self.game / "LELauncher.exe").write_bytes(b"MZ")
+        def runs(program):
+            self.assertIn(program, launch(self.game / "LELauncher.exe")[0])
+            settings = self.home / ".config" / "sandbox-game" / "defaults"
+            settings.write_text("launch_with=proton\n")
+            self.assertIn(program, launch(self.game / "LELauncher.exe")[0])
+            settings.unlink()
+        runs("/game/Game.exe")
+        (self.game / "inner").mkdir()
+        (self.game / "Game.exe").rename(self.game / "inner" / "Game.exe")
+        runs("/game/inner/Game.exe")
+        (self.game / "inner" / "Game.exe").rename(self.game / "Game.exe")
+        (self.game / "inner").rmdir()
+        (self.game / "LELauncher.exe").unlink()
         # An .xp3 a folder down is no KiriKiri game at the top.
         (self.game / "data.xp3").rename(self.game / "Extras.xp3.d")
         (self.game / "Extras").mkdir()

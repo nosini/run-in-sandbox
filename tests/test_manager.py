@@ -247,7 +247,15 @@ class LibraryTests(unittest.TestCase):
         (top / "game").mkdir(parents=True)
         (top / "game" / "data.xp3").write_bytes(b"XP3")
         (top / "LELauncher.exe").write_bytes(b"MZ")
+        (top / "game" / "Visual.exe").write_bytes(b"MZ")
         self.assertTrue(self.library.is_kirikiri(top))
+        # Its icon is the game's, not Locale Emulator's.
+        self.library.capture("nested").mkdir(parents=True)
+        for selection in (top, top / "LELauncher.exe"):
+            entry = dict(name="nested", title="Nested", kind="existing", directory=str(top),
+                         selection=str(selection), program="", arguments="", engine="kiri")
+            self.library.save_entry(entry)
+            self.assertEqual(self.library.icon_sources(entry), [top / "game" / "Visual.exe"])
         (top / "Other.exe").write_bytes(b"MZ")
         self.assertFalse(self.library.is_kirikiri(top))
         (top / "Other.exe").unlink()
@@ -582,6 +590,8 @@ while True:
         text = (repo_path("sandbox-game-lib")).read_text()
         junk = re.search(r"^NATIVE_JUNK='([^']*)'", text, re.M).group(1)
         self.assertEqual(core.Library.NATIVE_JUNK.pattern, junk)
+        names = re.search(r"^LOCALE_EMULATOR='([^']*)'", text, re.M).group(1)
+        self.assertEqual(core.Library.LOCALE_EMULATOR.pattern, f"({names})[.]exe")
 
     def test_runtime_detects_and_keeps_the_engine_of_older_captures(self):
         game = self.native_game(self.home / "Games/Old")
