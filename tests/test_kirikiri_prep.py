@@ -151,6 +151,8 @@ class KiriKiriPrepTests(unittest.TestCase):
         # The engine's System.exeName, with .cf for its extension.
         (self.game / "Game.cf").write_bytes(b"cf")
         write_xp3(self.game / "data.xp3", {"startup.tjs": STARTUP})
+        # What a run on the folder left: a copy, maybe of an older Game.cf.
+        (self.game / ".cf").write_bytes(b"stale")
         self.prepare()
         self.assertEqual((self.game / "data.cf").read_bytes(), b"cf")
         write_xp3(self.game / "data.xp3", {"startup.tjs": STARTUP}, xor=True)

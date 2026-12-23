@@ -875,7 +875,8 @@ def finish(game_fd, data, cf_name):
             os.close(system)
 
     # The .cf check resolves against what the engine runs on.
-    cf = next((name for name in sorted(os.listdir(game_fd))
+    # A bare .cf is most likely our own copy, from a run on the folder.
+    cf = next((name for name in sorted(os.listdir(game_fd), key=lambda name: (name == ".cf", name))
                if name.lower().endswith(".cf") and is_regular(game_fd, name)), None)
     if cf and not is_regular(data, cf_name):
         copy_into(data, cf_name, cf, game_fd)
