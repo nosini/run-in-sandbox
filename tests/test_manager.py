@@ -242,6 +242,19 @@ class LibraryTests(unittest.TestCase):
             self.assertEqual(self.library.runtime(self.library.entry("visual")),
                              "Windows program · Proton")
 
+    def test_kirikiri_game_one_folder_down_is_one(self):
+        top = self.home / "Games/Nested"
+        (top / "game").mkdir(parents=True)
+        (top / "game" / "data.xp3").write_bytes(b"XP3")
+        (top / "LELauncher.exe").write_bytes(b"MZ")
+        self.assertTrue(self.library.is_kirikiri(top))
+        (top / "Other.exe").write_bytes(b"MZ")
+        self.assertFalse(self.library.is_kirikiri(top))
+        (top / "Other.exe").unlink()
+        (top / "second").mkdir()
+        (top / "second" / "startup.tjs").write_text("// start\r\n")
+        self.assertFalse(self.library.is_kirikiri(top))
+
     def test_kirikiri_game_without_an_exe_loses_its_label_with_krkrsdl3(self):
         game = self.home / "Games/Loose"
         game.mkdir(parents=True)

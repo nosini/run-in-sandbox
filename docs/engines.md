@@ -397,7 +397,10 @@ it out on each system, and that folder is bound the same way.
 
 KiriKiri (KAG3) visual novels are recognised by `data.xp3`, any other `.xp3`
 archive at the top of the game folder, or a loose `startup.tjs` at the top or
-in `data/`. One engine runs all of them natively: krkrsdl3, an SDL3 port of
+in `data/`. A release that keeps all of this in one subfolder, such as `game/`
+with Locale Emulator beside it, is recognised from the folder above as well, as
+long as the only `.exe` files next to the subfolder are Locale Emulator's.
+Locale Emulator itself is never started. One engine runs all of them natively: krkrsdl3, an SDL3 port of
 KiriKiriZ, built from source with a menu bar for the game's own menus by the
 [kirikiri-native](https://github.com/nosini/kirikiri-native) project's GitHub
 workflow and published as its releases.

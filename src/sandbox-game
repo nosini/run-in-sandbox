@@ -2241,13 +2241,15 @@ fi
 # krkrsdl3 is one binary for every KiriKiri game, so there is no version to
 # match: only where the runtime is and which directory under /game holds the
 # data. Packed games keep startup.tjs inside data.xp3, which the engine reads
-# in place; loose trees keep it at the top or in data/.
-KIRI_FILE=""; KIRI_PREP=""
+# in place; loose trees keep it at the top or in data/. KIRI_SUB is /NAME for
+# a release with all of that one folder down, in NAME, else empty.
+KIRI_FILE=""; KIRI_PREP=""; KIRI_SUB=""
 if [ -n "$KIRI_SPEC" ]; then
     is_kirikiri "$GAMEDIR" || {
         echo "--kiri is for a KiriKiri game: data.xp3, any .xp3, or a loose" >&2
-        echo "startup.tjs at the top or in data/: $GAMEDIR" >&2
+        echo "startup.tjs at the top or in data/, or one folder with those: $GAMEDIR" >&2
         exit 1; }
+    KIRI_SUB="${R_KIRIKIRI_DIR#"${GAMEDIR%/}"}"
     KIRI_PREP="$(helper sandbox-kirikiri-prep)"
     [ -n "$KIRI_PREP" ] || {
         echo "sandbox-kirikiri-prep not found; run install.sh" >&2; exit 1; }
@@ -3614,7 +3616,7 @@ if [ -n "$KIRI_SPEC" ]; then
     # for a packed game (the engine does not look for one in a folder), else
     # the folder startup.tjs is in.
     set -- /bin/sh -c '
-        prep=/game/.sandbox-kirikiri-prep game=/game install=/kirikiri-install
+        prep=/game/.sandbox-kirikiri-prep game="/game$1" install="/kirikiri-install$1"; shift
         run="$(python3 -I "$prep" --install "$install" -- "$game")" || exit $?
         case "$run" in
             "$game"|"$game"/data|"$game"/*.[xX][pP]3) ;;
@@ -3622,7 +3624,7 @@ if [ -n "$KIRI_SPEC" ]; then
         esac
         cd "$game" || exit 1
         exec /game/krkrsdl3 "$run" "$@"
-    ' sh "$@"
+    ' sh "$KIRI_SUB" "$@"
 fi
 
 # What PATH the game gets; .NET and the pkexec stand-in add to it below.

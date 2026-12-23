@@ -357,6 +357,11 @@ rank_launchers() {                             # $1 = dir, $2 = junk, $3 = stric
 # Windows games ship a heap of .exe beside the real one; drop the usual
 # installers and helpers, but only while something else is left to run.
 EXE_JUNK='unins|install|setup|vcredist|dxsetup|dxwebsetup|directx|oalinst|dotnet|redist|crashhandler|crashreport|crashsender|touchup|nwjc|notification_helper|python'
+# Locale Emulator, shipped with some Japanese games to start them under a
+# Japanese Windows locale: never the game, and no use under Proton. Matched
+# against the whole file name, unlike the above: BattleLauncher.exe is a game's.
+LOCALE_EMULATOR='LELauncher|LEProc|LEGUI|LEUpdater|LEInstaller'
+EXE_JUNK+="|/(${LOCALE_EMULATOR})[.]exe"
 # And Linux ones: .NET's crash dumper, Chromium/CEF helpers, Unity's crash
 # handler and debug symbol files. Never offered on their own.
 NATIVE_JUNK='createdump|crashpad|chrome-sandbox|chrome_sandbox|crashhandler|crashreport|\.debug$|uninstall'
@@ -705,11 +710,34 @@ is_rgss() {
 # sandbox-kirikiri-prep looks, so a game recognised here is one it prepares.
 # Nothing here is specific to one title: every KiriKiri game uses the same
 # storage layout.
-is_kirikiri() {                                # $1 = dir
+kirikiri_files() {                             # $1 = dir
     local dir
     dir="$(find_root "$1")" || return 1
     [ -f "$dir/startup.tjs" ] || [ -f "$dir/data/startup.tjs" ] && return 0
     [ -n "$(find "$dir" -maxdepth 1 -type f -iname '*.xp3' -print -quit 2>/dev/null || true)" ]
+}
+
+# Some releases keep the whole game one folder down (game/), with nothing but
+# Locale Emulator beside it. That folder counts when it is the only one with
+# KiriKiri files, and no other .exe is at the top: with one, the top is a
+# game of its own, or a folder of downloads. Never through a link.
+# Sets R_KIRIKIRI_DIR to the folder holding the files, $1 or the one below it.
+is_kirikiri() {                                # $1 = dir
+    local sub found=""
+    R_KIRIKIRI_DIR=""
+    if kirikiri_files "$1"; then
+        R_KIRIKIRI_DIR="${1%/}"
+        return 0
+    fi
+    [ -z "$(find "$(find_root "$1")" -maxdepth 1 -type f -iname '*.exe' -printf '%f\n' 2>/dev/null \
+            | grep -Eivx "(${LOCALE_EMULATOR})[.]exe" || true)" ] || return 1
+    while IFS= read -r -d '' sub; do
+        kirikiri_files "${1%/}/$sub" || continue
+        [ -z "$found" ] || return 1
+        found="$sub"
+    done < <(find "$(find_root "$1")" -mindepth 1 -maxdepth 1 -type d -printf '%f\0' 2>/dev/null || true)
+    [ -n "$found" ] || return 1
+    R_KIRIKIRI_DIR="${1%/}/$found"
 }
 
 # Beside this library (or under src/engines/ in a checkout), as
@@ -728,8 +756,8 @@ fi
 # an archive, is a script as it is or XORed. A commercial release encrypts
 # its archives in a way only its own .exe reads; that one stays with Proton.
 kirikiri_readable() {                          # $1 = dir
-    [ -f "$SANDBOX_KIRIKIRI_PREP" ] || return 1
-    python3 -I "$SANDBOX_KIRIKIRI_PREP" --check -- "$1" >/dev/null 2>&1
+    [ -f "$SANDBOX_KIRIKIRI_PREP" ] && is_kirikiri "$1" || return 1
+    python3 -I "$SANDBOX_KIRIKIRI_PREP" --check -- "$R_KIRIKIRI_DIR" >/dev/null 2>&1
 }
 
 # The one native runtime every KiriKiri game uses, wherever it is installed:

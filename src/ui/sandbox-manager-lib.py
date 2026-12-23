@@ -1615,11 +1615,13 @@ done
         except (OSError, ValueError):
             return False
 
+    # sandbox-game-lib's LOCALE_EMULATOR: beside a game, never the game.
+    LOCALE_EMULATOR = re.compile(r"(LELauncher|LEProc|LEGUI|LEUpdater|LEInstaller)[.]exe", re.I)
+
     @staticmethod
-    def is_kirikiri(directory):
-        """A KiriKiri game, as sandbox-game-lib's is_kirikiri finds one: an
-        .xp3 archive at the top, or a loose startup.tjs at the top or in data/.
-        Whether krkrsdl3 runs it or Proton depends on what is installed."""
+    def kirikiri_files(directory):
+        """An .xp3 archive at the top of DIRECTORY, or a loose startup.tjs at
+        the top or in data/."""
         try:
             folder = Path(directory)
             if (folder / "startup.tjs").is_file() or (folder / "data" / "startup.tjs").is_file():
@@ -1627,6 +1629,25 @@ done
             with os.scandir(folder) as entries:
                 return any(entry.name.lower().endswith(".xp3") and entry.is_file(follow_symlinks=False)
                            for entry in entries)
+        except (OSError, ValueError):
+            return False
+
+    @classmethod
+    def is_kirikiri(cls, directory):
+        """A KiriKiri game, as sandbox-game-lib's is_kirikiri finds one: its
+        files at the top, or in the only folder below that has them, with no
+        .exe but Locale Emulator's beside it. Whether krkrsdl3 runs it or
+        Proton depends on what is installed."""
+        if cls.kirikiri_files(directory):
+            return True
+        try:
+            with os.scandir(directory) as entries:
+                entries = list(entries)
+            if any(entry.name.lower().endswith(".exe") and entry.is_file(follow_symlinks=False)
+                   and not cls.LOCALE_EMULATOR.fullmatch(entry.name) for entry in entries):
+                return False
+            return sum(cls.kirikiri_files(entry.path) for entry in entries
+                       if entry.is_dir(follow_symlinks=False)) == 1
         except (OSError, ValueError):
             return False
 

@@ -3159,7 +3159,41 @@ main().catch((error) => { console.error(error); process.exit(1); });
         (self.game / "start.sh").write_text("echo\n")
         args = json.loads(self.cli("--kiri", "--headless", self.game, "/game/start.sh").stdout)
         tail = args[len(args) - 1 - args[::-1].index(script):]
-        self.assertEqual(tail, [script, "sh", "/game/start.sh"])
+        self.assertEqual(tail, [script, "sh", "", "/game/start.sh"])
+
+    def test_kirikiri_game_one_folder_down_runs_from_there(self):
+        inner = self.game / "game"
+        inner.mkdir()
+        self.kirikiri_game(folder=inner)
+        for name in ("LELauncher.exe", "LoaderDll.dll", "LocaleEmulator.dll", "le.config"):
+            (self.game / name).write_bytes(b"MZ")
+        self.kirikiri_runtime()
+        args = self.recorded_args("--kiri", "--headless")
+        triples = [args[i:i + 3] for i in range(len(args))]
+        self.assertIn(["--ro-bind", str(self.game), "/kirikiri-install"], triples)
+        script = next(a for a in args if "sandbox-kirikiri-prep" in a and "exec" in a)
+        self.assertEqual(args[args.index(script):][:3], [script, "sh", "/game"])
+        self.env["SANDBOX_KIRIKIRI_PREP"] = str(repo_path("sandbox-kirikiri-prep"))
+        def ask(what):
+            return subprocess.run(
+                ["bash", "-c", '. "$1"; shift; ' + what, "bash", str(repo_path("sandbox-game-lib")),
+                 str(self.game)], env=self.env, capture_output=True, text=True, timeout=15).stdout.strip()
+        engine = 'resolve_selection "$1"; game_engine "$1" auto; echo "$R_ENGINE"'
+        self.assertEqual(ask(engine), "kiri")
+        self.assertEqual(ask('resolve_selection "$1/LELauncher.exe"; '
+                             'game_engine "$1/LELauncher.exe" auto; echo "$R_ENGINE"'), "kiri")
+        # Under Proton, the game's .exe and not Locale Emulator's.
+        self.assertEqual(ask('find_exes "$1"'), str(inner / "Game.exe"))
+        # Another program at the top is the game, though its name ends the same.
+        other = self.game / "BattleLELauncher.exe"
+        other.write_bytes(b"MZ")
+        self.assertEqual(ask('find_exes "$1"'), str(other))
+        self.assertEqual(ask(engine), "proton")
+        other.unlink()
+        # Two such folders: no telling which.
+        (self.game / "other").mkdir()
+        self.kirikiri_game(folder=self.game / "other")
+        self.assertEqual(ask(engine), "proton")
 
     def test_kirikiri_runtime_named_on_the_command_line_is_reported_by_name(self):
         self.kirikiri_game()
