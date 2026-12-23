@@ -10,6 +10,8 @@ the game folder on disk stays exactly as it came.
     sandbox-kirikiri-prep --check [--] GAMEDIR
 
 - Archives that are plain are left alone; the engine reads them where they are.
+  It runs on the one holding startup.tjs: given their folder, it would only
+  look for a loose startup.tjs there.
 - XORed archives are unpacked into GAMEDIR/data, the archives are removed from
   the overlay's view (whiteouts, the originals are untouched), and the engine
   then runs on GAMEDIR/data. So are plain ones that an earlier run hid that
@@ -21,7 +23,8 @@ the game folder on disk stays exactly as it came.
   where the game's .exe keeps saves under Proton: on every run, not only the
   first, so either way of running it finds the other's saves.
 
-Prints the folder the engine is to run on; everything else goes to stderr.
+Prints the folder or archive the engine is to run on; everything else goes to
+stderr.
 
 --install names the game folder as installed, outside the overlay: the
 archives are read from there, so an update to them is seen even after the
@@ -541,9 +544,9 @@ class Folder:
 
 def classify(game, source=None):
     """How the engine can run GAME: ("loose" | "plain" | "xored", {archive:
-    "plain" | "xored"}). Raises SystemExit(NOT_KIRIKIRI) or
-    SystemExit(UNREADABLE) with a message when it cannot. Archives are read
-    from SOURCE, the install, when given."""
+    "plain" | "xored"}, the archive holding startup.tjs or None). Raises
+    SystemExit(NOT_KIRIKIRI) or SystemExit(UNREADABLE) with a message when it
+    cannot. Archives are read from SOURCE, the install, when given."""
     source = source or game
     archives = top_archives(source)
     loose = loose_startup(game)
@@ -551,7 +554,7 @@ def classify(game, source=None):
         say(f"no startup.tjs or .xp3 archive at the top of {game}")
         raise SystemExit(NOT_KIRIKIRI)
     kinds = {}
-    startup = False
+    startup = None
     for name, _, _ in archives:
         try:
             with open_regular(os.path.join(source, name)) as f:
@@ -564,14 +567,17 @@ def classify(game, source=None):
                 "the game's own .exe can, under Proton")
             raise SystemExit(UNREADABLE)
         kinds[name] = kind
-        startup = startup or has_startup
+        # data.xp3 is the one KiriKiri starts from; else the first, which is
+        # no patch when another has it.
+        if has_startup and (startup is None or name.lower() == "data.xp3"):
+            startup = name
     if not startup and not loose:
         say(f"no archive at the top of {game} holds startup.tjs")
         raise SystemExit(UNREADABLE)
     if "xored" in kinds.values():
-        return "xored", kinds
-    # startup.tjs in an archive: the engine runs where the archives are.
-    return ("plain" if startup else "loose"), kinds
+        return "xored", kinds, startup
+    # startup.tjs in an archive: the engine runs on that archive.
+    return ("plain" if startup else "loose"), kinds, startup
 
 
 # ---- writing into the overlay, never through a link -------------------------------
@@ -774,7 +780,8 @@ def share_saves(game_fd):
 # ---- preparing ------------------------------------------------------------------
 
 def prepare(game, source=None):
-    """Prepare GAME; the folder the engine runs on, GAME or GAME/data."""
+    """Prepare GAME; what the engine runs on: GAME, GAME/data or an archive
+    in GAME."""
     with Folder(game) as game_fd:
         run = prepare_files(game, game_fd, source)
         share_saves(game_fd)
@@ -797,11 +804,15 @@ def prepare_files(game, game_fd, source=None):
     archives = top_archives(source)
     identity = [list(item) for item in archives]
     saved = read_stamp(game_fd)
+    # A stamp that runs a plain game on "." is from before the engine was
+    # given the archive: prepared again.
+    names = [name for name, _, _ in archives]
     if isinstance(saved, dict) and saved.get("version") == STAMP_VERSION \
-            and saved.get("archives") == identity and saved.get("data") in (".", "data"):
+            and saved.get("archives") == identity \
+            and saved.get("data") in ["data", *(names if saved.get("kind") == "plain" else ["."])]:
         return saved["data"]
 
-    kind, kinds = classify(game, source)
+    kind, kinds, startup = classify(game, source)
     # An archive an earlier run hid cannot be shown again from in here: once
     # one is, they all go to data/, plain or not.
     hidden = any(not is_regular(game_fd, name) for name, _, _ in archives)
@@ -828,12 +839,14 @@ def prepare_files(game, game_fd, source=None):
     elif kind == "loose":
         run = loose_startup(game) or "."
     else:
-        run = "."         # plain archives, read in place
-    data = game_fd if run == "." else open_dir(game_fd, ["data"])
+        run = startup     # plain archives, read in place
+    data = open_dir(game_fd, ["data"]) if run == "data" else game_fd
     if data is None:
         raise Failure("data/ is not a folder (a link?)")
     try:
-        finish(game_fd, data)
+        # The engine's System.exeName is what it runs on, and games look for
+        # their .cf by that name: .cf in a folder, data.cf beside data.xp3.
+        finish(game_fd, data, (os.path.splitext(run)[0] if kind == "plain" and run != "data" else "") + ".cf")
     finally:
         if data != game_fd:
             os.close(data)
@@ -842,8 +855,9 @@ def prepare_files(game, game_fd, source=None):
     return run
 
 
-def finish(game_fd, data):
-    """The fixes the engine needs in DATA, the folder it runs on."""
+def finish(game_fd, data, cf_name):
+    """The fixes the engine needs in DATA, the folder it runs on or the one
+    its archive is in."""
     # Some releases ship system/AfterInit.tjs as a two-byte marker instead of
     # a script. KiriKiri2 ignores it; the TJS parser here stops on its 0x01
     # byte. An empty script keeps the hook doing nothing. A real script, in
@@ -860,11 +874,11 @@ def finish(game_fd, data):
         finally:
             os.close(system)
 
-    # The .cf check resolves against the directory the engine runs on.
+    # The .cf check resolves against what the engine runs on.
     cf = next((name for name in sorted(os.listdir(game_fd))
                if name.lower().endswith(".cf") and is_regular(game_fd, name)), None)
-    if cf and not is_regular(data, ".cf"):
-        copy_into(data, ".cf", cf, game_fd)
+    if cf and not is_regular(data, cf_name):
+        copy_into(data, cf_name, cf, game_fd)
 
     # TVPInitFontNames runs before the storage media is registered; a font in
     # the project directory takes the branch that does not throw.

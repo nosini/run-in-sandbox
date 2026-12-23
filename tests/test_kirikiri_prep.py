@@ -127,10 +127,36 @@ class KiriKiriPrepTests(unittest.TestCase):
         write_xp3(self.game / "data.xp3", {"startup.tjs": STARTUP, "bg.png": PNG}, compress=True)
         result = run_prep("--check", self.game)
         self.assertEqual((result.returncode, result.stdout), (0, "plain\n"), result.stderr)
-        self.assertEqual(self.prepare(), str(self.game))
+        # The archive itself: krkrsdl3 finds no startup.tjs in its folder.
+        self.assertEqual(self.prepare(), str(self.game / "data.xp3"))
         self.assertTrue((self.game / "data.xp3").exists())
         self.assertFalse((self.game / "data").exists())
-        self.assertEqual(json.loads((self.game / prep.STAMP).read_text())["kind"], "plain")
+        stamp = json.loads((self.game / prep.STAMP).read_text())
+        self.assertEqual((stamp["kind"], stamp["data"]), ("plain", "data.xp3"))
+        self.assertEqual(self.prepare(), str(self.game / "data.xp3"))
+        # A stamp from when the folder was named instead is not believed.
+        (self.game / prep.STAMP).write_text(json.dumps(dict(stamp, data=".")))
+        self.assertEqual(self.prepare(), str(self.game / "data.xp3"))
+
+    def test_the_archive_run_is_the_one_kirikiri_starts_from(self):
+        write_xp3(self.game / "bgm.xp3", {"a.ogg": b"OggS"})
+        write_xp3(self.game / "patch.xp3", {"startup.tjs": STARTUP})
+        self.assertEqual(self.prepare(), str(self.game / "patch.xp3"))
+        write_xp3(self.game / "main.xp3", {"startup.tjs": STARTUP})
+        self.assertEqual(self.prepare(), str(self.game / "main.xp3"))
+        write_xp3(self.game / "Data.XP3", {"startup.tjs": STARTUP})
+        self.assertEqual(self.prepare(), str(self.game / "Data.XP3"))
+
+    def test_cf_is_put_where_the_engine_looks(self):
+        # The engine's System.exeName, with .cf for its extension.
+        (self.game / "Game.cf").write_bytes(b"cf")
+        write_xp3(self.game / "data.xp3", {"startup.tjs": STARTUP})
+        self.prepare()
+        self.assertEqual((self.game / "data.cf").read_bytes(), b"cf")
+        write_xp3(self.game / "data.xp3", {"startup.tjs": STARTUP}, xor=True)
+        os.utime(self.game / "data.xp3", ns=(1, 1))
+        self.prepare()
+        self.assertEqual((self.game / "data" / ".cf").read_bytes(), b"cf")
 
     def test_xored_repack_decodes_every_kind_of_file(self):
         files = {"startup.tjs": STARTUP, "image/bg.png": PNG, "movie/op.mpg": MPG,
@@ -402,18 +428,23 @@ class KiriKiriPrepTests(unittest.TestCase):
         os.utime(install / "data.xp3", ns=(1, 1))
         self.assertEqual(self.prepare(install), str(self.game / "data"))
         self.assertEqual((self.game / "data" / "a.ks").read_bytes(), b"new\r\n")
+        # Once, not on every launch.
+        (self.game / "data" / "a.ks").write_bytes(b"left alone")
+        self.assertEqual(self.prepare(install), str(self.game / "data"))
+        self.assertEqual((self.game / "data" / "a.ks").read_bytes(), b"left alone")
 
     def test_a_stray_loose_startup_beside_a_plain_archive_runs_the_archive(self):
         write_xp3(self.game / "data.xp3", {"startup.tjs": STARTUP})
         (self.game / "data").mkdir()
         (self.game / "data" / "startup.tjs").write_bytes(b"// stray\r\n")
-        self.assertEqual(self.prepare(), str(self.game))
+        self.assertEqual(self.prepare(), str(self.game / "data.xp3"))
         # And the stamp says the same on the next run.
-        self.assertEqual(self.prepare(), str(self.game))
+        self.assertEqual(self.prepare(), str(self.game / "data.xp3"))
 
-    def test_launcher_runs_the_folder_the_prep_names(self):
+    def test_launcher_runs_what_the_prep_names(self):
         game = read_text(repo_path("sandbox-game"))
-        self.assertIn('dir="$(python3 -I "$prep" --install /kirikiri-install -- /game)"', game)
+        self.assertIn('run="$(python3 -I "$prep" --install "$install" -- "$game")"', game)
+        self.assertIn('exec /game/krkrsdl3 "$run" "$@"', game)
 
     # ---- writing inside a sandbox the game has written to ----------------------
 

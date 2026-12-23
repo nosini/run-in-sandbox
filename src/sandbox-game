@@ -3609,13 +3609,19 @@ if [ -n "$KIRI_SPEC" ]; then
     # Prepare inside the sandbox first: unpacking, the adler-XOR repacks and
     # the .cf/default.ttf workarounds all land in the capture's overlay, never
     # in the game folder. The marker it writes makes later runs do nothing
-    # until the archives change. It names the folder the engine runs on, as
-    # it decided: /game/data for an unpacked repack, else where startup.tjs is.
+    # until the archives change. It names what the engine runs on, as it
+    # decided: data/ for an unpacked repack, the archive holding startup.tjs
+    # for a packed game (the engine does not look for one in a folder), else
+    # the folder startup.tjs is in.
     set -- /bin/sh -c '
-        prep=/game/.sandbox-kirikiri-prep
-        dir="$(python3 -I "$prep" --install /kirikiri-install -- /game)" || exit $?
-        case "$dir" in /game|/game/data) ;; *) echo "sandbox-kirikiri-prep: no folder to run" >&2; exit 1 ;; esac
-        exec /game/krkrsdl3 "$dir" "$@"
+        prep=/game/.sandbox-kirikiri-prep game=/game install=/kirikiri-install
+        run="$(python3 -I "$prep" --install "$install" -- "$game")" || exit $?
+        case "$run" in
+            "$game"|"$game"/data|"$game"/*.[xX][pP]3) ;;
+            *) echo "sandbox-kirikiri-prep: nothing to run" >&2; exit 1 ;;
+        esac
+        cd "$game" || exit 1
+        exec /game/krkrsdl3 "$run" "$@"
     ' sh "$@"
 fi
 
