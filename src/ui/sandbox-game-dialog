@@ -49,6 +49,7 @@ INHERITED = {
     "text_hook": ("text_hook",),
     "kawariki": ("kawariki",),
     "with_proton": ("with_proton",),
+    "primary_monitor": ("primary_monitor",),
     "resolution": ("gamescope_args",),
     "discord": ("discord",),
 }
@@ -60,6 +61,7 @@ PLAIN = {
     "net": None,
     "mangohud": "mangohud_controls",
     "hdr": "hdr_controls",
+    "gpu_dri3": "gpu_dri3_controls",
     "vm_memory": "microvm_controls",
     "vm_cpus": "microvm_controls",
     "mod_loaders": "proton_controls",
@@ -343,6 +345,8 @@ def folders_error(text):
 def plain_settings(values):
     """One settings file's plain values, with the built-in value for absent keys.
     Folders are kept one per line, as they are edited."""
+    # Unset, sandbox-game goes by the variable; the switch shows what it does.
+    values = {"gpu_dri3": os.environ.get("SANDBOX_GPU_DRI3", ""), **values}
     return {key: ("1" if values.get(key) == "1" else "0") if key in PLAIN_BOOLEAN
             else folders_lines(values.get(key, "")) if key == "ro_folders"
             else values.get(key, "") for key in PLAIN}
@@ -394,7 +398,7 @@ class Preferences:
         self.defaults_only = bool(request.get("defaults"))
         self.values = dict(request.get("values", {}))
         for key in ("x11_backend", "isolation", "proton", "nwjs", "casefold", "webgl", "save_slots", "text_hook",
-                    "kawariki", "with_proton", "discord"):
+                    "kawariki", "with_proton", "primary_monitor", "discord"):
             self.values[key] = file_choice(key, self.values)
         self.values.update(plain_settings(self.values))
         self.values["require"] = requirements_value(self.values.get("require", ""))
@@ -537,7 +541,7 @@ class Preferences:
     def offers_default(self, key, scope=None):
         scope = self.security_scope if scope is None else scope
         # For the defaults, None and No override already are the built-in values.
-        return scope in self.files and not (scope == "all" and key in ("with_proton", "resolution"))
+        return scope in self.files and not (scope == "all" and key in ("with_proton", "primary_monitor", "resolution"))
 
     def scope_choices(self, scope):
         """One scope's inherited dropdown values and Default choices."""
@@ -778,6 +782,16 @@ class Preferences:
         return self.display == "wayland-x11" and self.proton_controls
 
     @property
+    def gpu_dri3_controls(self):
+        """Only split display's X11 windows, under the virtualized GPU."""
+        return self.split_controls and self.values.get("isolation") == "vtest"
+
+    @property
+    def primary_monitor_controls(self):
+        """Wine's Wayland driver, drawing on the desktop itself."""
+        return self.proton_controls and self.display in ("wayland", "wayland-x11")
+
+    @property
     def hdr_controls(self):
         """X11 has no HDR; every other display can pass it on."""
         return self.display != "host-x11"
@@ -830,6 +844,8 @@ class Preferences:
             if self.split_controls:
                 result["x11_backend"] = self.values["x11_backend"]
             result["proton"] = self.values.get("proton", "auto")
+        if self.primary_monitor_controls:
+            result["primary_monitor"] = self.values["primary_monitor"]
         if self.nwjs_controls:
             result["nwjs"] = self.values.get("nwjs", "auto")
             result["casefold"] = self.values.get("casefold", "1")
@@ -867,6 +883,21 @@ class Preferences:
         if inherit:
             result["inherit"] = ",".join(inherit)
         return result
+
+
+def connected_monitors():
+    """The desktop's monitors as (connector, label), such as DP-1: the name
+    Wine's Wayland driver knows them by."""
+    from gi.repository import Gdk
+    display = Gdk.Display.get_default()
+    monitors = display.get_monitors() if display is not None else []
+    found = []
+    for monitor in monitors:
+        connector = monitor.get_connector() or ""
+        if re.fullmatch(r"[A-Za-z0-9._-]+", connector):
+            model = " ".join(filter(None, (monitor.get_manufacturer(), monitor.get_model())))
+            found.append((connector, f"{connector} — {model}" if model else connector))
+    return sorted(found)
 
 
 def preference_group(Gtk, title, description=None):
@@ -1124,7 +1155,12 @@ class Dialog:
         self.switch("hdr", "HDR, for games that offer it (turn it on in the desktop's display settings too)",
                     self.state.values["hdr"] == "1",
                     lambda widget, *_: self.set_value("hdr", "1" if widget.get_active() else "0"))
+        self.choice("primary_monitor", "Main monitor for the game (needs a Proton that supports it, such as GE-Proton)",
+                    [("", "Automatic"), *connected_monitors()])
         self.choice("isolation", "Isolation", ISOLATION_CHOICES)
+        self.switch("gpu_dri3", "X11 windows can use the GPU too (faster, but gives the game more to attack)",
+                    self.state.values["gpu_dri3"] == "1",
+                    lambda widget, *_: self.set_value("gpu_dri3", "1" if widget.get_active() else "0"))
         self.entry("vm_memory", "MicroVM memory (optional)", self.state.values.get("vm_memory", ""),
                    "Default: half of host RAM (e.g. 16G or 8192M)")
         self.entry("vm_cpus", "MicroVM vCPUs (optional)", self.state.values.get("vm_cpus", ""),
@@ -1347,6 +1383,8 @@ class Dialog:
         self.rows["x11_exe"].set_visible(self.state.split_controls)
         self.split_note.set_visible(self.state.split_controls)
         self.rows["hdr"].set_visible(self.state.hdr_controls)
+        self.rows["primary_monitor"].set_visible(self.state.primary_monitor_controls)
+        self.rows["gpu_dri3"].set_visible(self.state.gpu_dri3_controls)
         self.rows["vm_memory"].set_visible(self.state.microvm_controls)
         self.rows["vm_cpus"].set_visible(self.state.microvm_controls)
         self.rows["proton"].set_visible(self.state.proton_controls)

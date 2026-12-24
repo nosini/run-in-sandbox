@@ -262,8 +262,9 @@ runner](https://github.com/nosini/dwproton-nikke-split) does from revision 10. W
 another runner, `--env MESA_VK_WSI_DEBUG=sw` brings the launcher back, at the
 cost of that copy for the game too.
 
-`SANDBOX_GPU_DRI3=1`, set on the host, lets those X11 windows use GPU buffers
-instead, with any runner:
+**X11 windows can use the GPU too** in the preferences (`gpu_dri3=1`) lets those
+X11 windows use GPU buffers instead, with any runner. On the command line, for a
+game with no saved choice, `SANDBOX_GPU_DRI3=1` on the host does the same:
 
 ```bash
 SANDBOX_GPU_DRI3=1 sandbox-game --virtual-gpu --wayland-x11 --proton ~/Games/SomeGame /game/launcher.exe

@@ -37,13 +37,17 @@ hosts entries; see [Network](isolation.md#network). **Folders** lists folders
 the game can read, one per line, with **Add folder…** to pick one; see [Folders
 a game can read](isolation.md#folders-a-game-can-read). Choosing gamescope shows
 resolution and fullscreen controls inline. Split display also offers **Private
-X11 backend**: gamescope or satellite.
+X11 backend**: gamescope or satellite. **Main monitor for the game**, for Windows
+games in native Wayland or split display, lists the connected monitors; see
+[Choosing the monitor](proton.md#choosing-the-monitor).
 
 **Isolation** chooses what stands between the game and the graphics driver:
 **Bubblewrap**, with the GPU used directly (the default); **Bubblewrap with
 virtual GPU**; or **MicroVM with virtual GPU**, which adds **MicroVM memory**
 and **MicroVM vCPUs**. See [Virtualized GPU and
-MicroVM](advanced-isolation.md#virtualized-gpu-and-microvm).
+MicroVM](advanced-isolation.md#virtualized-gpu-and-microvm). With split display,
+the virtual GPU also offers **X11 windows can use the GPU too**; see [Split
+display](advanced-isolation.md#split-display).
 
 **Discord activity** is off, detects the game, or also lets the game set its own
 presence; **Discord application ID** is for games Discord does not know. See
@@ -113,6 +117,7 @@ isolation=bwrap|vtest|microvm
 vm_memory=
 vm_cpus=
 virtual_gpu=0|1   # legacy alias for isolation=bwrap|vtest
+gpu_dri3=0|1
 net=0|1
 mod_loaders=0|1
 steam=0|1
@@ -128,7 +133,8 @@ kawariki=0|1
 gamescope=0|1
 host_x11=0|1
 gamescope_args=-f -W 2560 -H 1440
-env=WAYLANDDRV_PRIMARY_MONITOR=HDMI-1 SOME_OTHER=value
+env=SOME_VARIABLE=value SOME_OTHER=value
+primary_monitor=|DP-1
 proton=auto|<install name>
 dotnet=0|1
 with_proton=|auto|<install name>
@@ -177,12 +183,18 @@ fragments may contain spaces.
 `env` explicitly adds variables to the clean sandbox environment, including
 when launching from the file manager.
 
+`primary_monitor` is a connector name, or empty for the runner's own choice, and
+applies only to Windows games with `wayland=1`. It sets
+`WAYLANDDRV_PRIMARY_MONITOR` and wins over the same variable in `env`.
+
 `hdr` does nothing with `host_x11=1`. `isolation=vtest` (or legacy
 `virtual_gpu=1`) and `isolation=microvm` do not start with `host_x11=1`;
 `isolation=microvm` also refuses `wayland_x11=1`, `hosts_writable=1` and
 `separate_uid=1|systemd`. `vm_memory` (e.g. `16G`, `8192M`) and `vm_cpus`
 (`1..255`) apply only when `isolation=microvm`; empty values use the defaults
-(half of host RAM, logical CPUs minus 2). See [Virtualized
+(half of host RAM, logical CPUs minus 2). `gpu_dri3` applies only with
+`isolation=vtest` and split display, and overrides `SANDBOX_GPU_DRI3` the way
+the protection settings below override theirs. See [Virtualized
 GPU](advanced-isolation.md#virtualized-gpu) and
 [MicroVM](advanced-isolation.md#microvm). `dotnet` applies only to a native
 program recognised as needing a .NET runtime. `with_proton` applies only when

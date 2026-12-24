@@ -1686,7 +1686,7 @@ SANDBOX_SECCOMP=log, SANDBOX_SECCOMP_POLICY=allowlist, SANDBOX_GPU_CARD=1,
 SANDBOX_GPU_DRI3=1, SANDBOX_SEPARATE_UID=1, SANDBOX_X11_TIMEOUT=SECONDS,
 SANDBOX_DISPLAY_RELAY=0|1|keep-class, MANGOHUD=1. Sound is playback only
 once `install.sh --restrict-audio` has set that up.
-Saved separate_uid, seccomp_policy and seccomp preferences override their
+Saved separate_uid, seccomp_policy, seccomp and gpu_dri3 preferences override their
 environment variables (per-game settings, then defaults).
 More at https://github.com/nosini/run-in-sandbox, in the README and docs/.
 EOF
@@ -2391,8 +2391,9 @@ if [ "$VENUS" = 1 ]; then
     # Without it the game could connect to Xwayland's own socket, around the
     # filter, through a descriptor opened while that socket had a name.
     [ "$GPU_DRI3" = 0 ] || python3 -I "$(helper sandbox-landlock)" --has-unix-connect 2>/dev/null || {
-        echo "SANDBOX_GPU_DRI3=1 needs Landlock Unix-socket filtering, which this kernel lacks:" >&2
-        echo "without it the game could go around the filter on DRI3" >&2
+        echo "GPU buffers for X11 windows (gpu_dri3=1 or SANDBOX_GPU_DRI3=1) need Landlock" >&2
+        echo "Unix-socket filtering, which this kernel lacks: without it the game could go" >&2
+        echo "around the filter on DRI3" >&2
         exit 1; }
 fi
 if [ "$MICROVM" = 1 ]; then

@@ -317,12 +317,12 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertEqual(state.inherited("display"), "wayland")
         self.assertEqual(state.inherited("proton"), "GE-Test")
         saved = state.result()
-        self.assertEqual(saved["inherit"], "display,isolation,proton,discord")
+        self.assertEqual(saved["inherit"], "display,isolation,proton,primary_monitor,discord")
         self.assertTrue({"wayland", "wayland_x11", "gamescope", "host_x11", "isolation", "proton", "discord"}.isdisjoint(saved))
         # An explicit choice is saved, even one equal to the defaults.
         state.choose("proton", "GE-Test")
         self.assertEqual(state.result()["proton"], "GE-Test")
-        self.assertEqual(state.result()["inherit"], "display,isolation,discord")
+        self.assertEqual(state.result()["inherit"], "display,isolation,primary_monitor,discord")
         state.choose("display", "x11")
         # Shown now, the resolution is Default too, and still sent for fullscreen.
         self.assertEqual(state.result()["inherit"], "isolation,resolution,discord")
@@ -721,6 +721,40 @@ class PreferencePolicyTests(unittest.TestCase):
         editor.values["separate_uid"] = "systemd"
         self.assertIn("systemd", editor.error())
 
+    def test_gpu_dri3_only_for_split_display_under_the_virtual_gpu(self):
+        values = {"wayland": "1", "wayland_x11": "1", "isolation": "vtest"}
+        with patch.dict(os.environ):
+            os.environ.pop("SANDBOX_GPU_DRI3", None)
+            state = Preferences({"engine": "proton", "values": dict(values)})
+            self.assertEqual(state.result()["gpu_dri3"], "0")
+            state.values["gpu_dri3"] = "1"
+            self.assertEqual(state.result()["gpu_dri3"], "1")
+            state.choose("isolation", "bwrap")
+            self.assertNotIn("gpu_dri3", state.result())
+            state.choose("isolation", "vtest")
+            state.display = "wayland"
+            self.assertNotIn("gpu_dri3", state.result())
+            # With no saved choice the variable decides, and the switch says so.
+            os.environ["SANDBOX_GPU_DRI3"] = "1"
+            self.assertEqual(Preferences({"engine": "proton", "values": dict(values)}).values["gpu_dri3"], "1")
+            self.assertEqual(Preferences({"engine": "proton", "values": {**values, "gpu_dri3": "0"}})
+                             .values["gpu_dri3"], "0")
+
+    def test_primary_monitor_follows_the_defaults_until_chosen(self):
+        defaults = {"wayland": "1", "primary_monitor": "DP-1"}
+        state = Preferences({"engine": "proton", "values": dict(defaults), "security": {"game": {}, "all": defaults}})
+        self.assertTrue(state.inherits("primary_monitor"))
+        self.assertIn("primary_monitor", state.result()["inherit"].split(","))
+        state.choose("primary_monitor", "")
+        self.assertEqual(state.result()["primary_monitor"], "")
+        state.choose("primary_monitor", "HDMI-1")
+        self.assertEqual(state.result()["primary_monitor"], "HDMI-1")
+        # Under gamescope or the host's X server Wine's Wayland driver is not used.
+        for display in ("x11", "host-x11"):
+            state.display = display
+            self.assertNotIn("primary_monitor", state.result())
+        self.assertNotIn("primary_monitor", Preferences({"engine": "native", "values": {"wayland": "1"}}).result())
+
     def test_switching_runtime_preserves_edits_and_omits_hidden_settings(self):
         state = Preferences({"engine": "nwjs", "can_proton": True, "values": {
             "mangohud": "1", "proton": "GE-Test", "casefold": "0", "webgl": "vulkan", "steam": "1",
@@ -1091,19 +1125,52 @@ class GtkDialogTests(unittest.TestCase):
         self.assertEqual(self.responses[0][1]["vm_memory"], "12G")
         self.assertEqual(self.responses[0][1]["vm_cpus"], "6")
 
+    def test_gpu_dri3_switch_and_monitor_list(self):
+        module = MODULE["Dialog"].build_preferences.__globals__
+        with patch.dict(module, connected_monitors=lambda: [("DP-1", "DP-1 — Big"), ("DP-2", "DP-2")]):
+            dialog = self.create("preferences", {"engine": "proton", "values": {
+                "wayland": "1", "primary_monitor": "HDMI-1", "gpu_dri3": "0"}})
+        # A monitor that is saved but not connected stays offered and chosen.
+        self.assertEqual([value for value, _ in dialog.choices["primary_monitor"]], ["", "DP-1", "DP-2", "HDMI-1"])
+        self.assertEqual(dialog.selected("primary_monitor"), "HDMI-1")
+        self.assertTrue(dialog.rows["primary_monitor"].get_visible())
+        self.assertFalse(dialog.rows["gpu_dri3"].get_visible())
+        def pick(key, value):
+            dialog.widgets[key].set_selected([v for v, _ in dialog.choices[key]].index(value))
+        pick("display", "wayland-x11")
+        self.assertFalse(dialog.rows["gpu_dri3"].get_visible())
+        pick("isolation", "vtest")
+        self.assertTrue(dialog.rows["gpu_dri3"].get_visible())
+        dialog.widgets["gpu_dri3"].set_active(True)
+        pick("primary_monitor", "DP-1")
+        saved = dialog.state.result()
+        self.assertEqual((saved["gpu_dri3"], saved["primary_monitor"]), ("1", "DP-1"))
+        pick("display", "x11")
+        self.assertFalse(dialog.rows["primary_monitor"].get_visible())
+        self.assertFalse(dialog.rows["gpu_dri3"].get_visible())
+
     def test_a_saved_choice_that_is_gone_can_be_replaced(self):
-        # That Proton is not installed any more, in either scope. Taken off
-        # the list while it was being chosen from, it crashed GTK.
-        own, defaults = {"proton": "Gone-1"}, {"proton": "Gone-2"}
+        # Neither the monitor nor the Proton is there any more, in either
+        # scope. Taken off the list while it was being chosen from, they
+        # crashed GTK.
+        own = {"wayland": "1", "primary_monitor": "HDMI-1", "proton": "Gone-1"}
+        defaults = {"wayland": "1", "primary_monitor": "HDMI-2", "proton": "Gone-2"}
         dialog = self.create("preferences", {"engine": "proton", "protons": ["Here"], "values": dict(own),
                                               "security": {"game": own, "all": defaults}})
         def pick(key, value):
             dialog.widgets[key].set_selected([v for v, _ in dialog.choices[key]].index(value))
-        for scope, proton in (("all", "Gone-2"), ("game", "Gone-1")):
+        for scope, monitor, proton in (("all", "HDMI-2", "Gone-2"), ("game", "HDMI-1", "Gone-1")):
             pick("scope", scope)
-            self.assertEqual(dialog.selected("proton"), proton)
+            self.assertEqual((dialog.selected("primary_monitor"), dialog.selected("proton")), (monitor, proton))
+            pick("primary_monitor", "")
             pick("proton", "Here")
-            self.assertEqual(dialog.state.result()["proton"], "Here")
+            saved = dialog.state.result()
+            self.assertEqual((saved["primary_monitor"], saved["proton"]), ("", "Here"))
+
+    def test_connected_monitors_are_named_by_connector(self):
+        for connector, label in MODULE["connected_monitors"]():
+            self.assertRegex(connector, r"^[A-Za-z0-9._-]+$")
+            self.assertTrue(label.startswith(connector))
 
     def test_launcher_changes_controls_inside_the_same_window(self):
         dialog = self.create("preferences", {"engine": "nwjs", "can_proton": True,

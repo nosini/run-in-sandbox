@@ -124,6 +124,21 @@ stricter than Wine intended. Wine's own TLS is left as Wine sets it up: given
 any other policy file, Wine would drop the TLS versions programs ask for, and
 installers such as Microsoft's WebView2 setup then fail to connect.
 
+## Choosing the monitor
+
+In native Wayland, Wine takes the monitor at the desktop's top left corner for
+the main one, and some games always go fullscreen there. **Main monitor for the
+game** in the preferences picks another. It sets `WAYLANDDRV_PRIMARY_MONITOR` to
+the monitor's connector name, such as `DP-1`, which only some runners read,
+GE-Proton among them. The name belongs to the port: after plugging the monitor in
+elsewhere, choose it again.
+
+On the command line:
+
+```bash
+sandbox-game --proton --wayland --env WAYLANDDRV_PRIMARY_MONITOR=DP-1 ~/Games/SomeGame /game/game.exe
+```
+
 ## Native Wayland with X11 launcher windows
 
 Some Proton builds can select the graphics driver per process: the game uses

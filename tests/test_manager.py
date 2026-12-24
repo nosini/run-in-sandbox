@@ -1905,6 +1905,53 @@ has_windows_exe() {
         self.library.update_settings(entry["name"], {"host_x11": "0", "virtual_gpu": "0"})
         self.assertNotIn("--virtual-gpu", self.pref_flags(entry, 1))
 
+    def test_gpu_dri3_preference_is_saved_and_overrides_the_environment(self):
+        name = self.library.create("game")["name"]
+        def effective():
+            result = self.library.shared(name, 'security_prefs || exit\nprintf %s "${SANDBOX_GPU_DRI3-unset}"\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+        with patch.dict(os.environ, {"SANDBOX_GPU_DRI3": "1"}):
+            self.assertEqual(effective(), "1")
+            self.library.save_preferences(name, {"scope": "game", "gpu_dri3": "0"})
+            self.assertEqual(effective(), "0")
+        self.library.save_preferences(name, {"scope": "all", "gpu_dri3": "1"})
+        self.assertEqual(effective(), "0")
+        # A save that does not show the switch keeps it.
+        self.library.save_preferences(name, {"scope": "game", "net": "1"})
+        self.assertEqual(self.library.scope_settings(name)["gpu_dri3"], "0")
+        with self.assertRaises(ValueError):
+            self.library.save_preferences(name, {"scope": "game", "gpu_dri3": "yes"})
+
+    def test_primary_monitor_reaches_only_wines_wayland_driver(self):
+        entry = self.library.create("game")
+        name, variable = entry["name"], "--env=WAYLANDDRV_PRIMARY_MONITOR="
+        def monitors(proton=1):
+            return [flag[len(variable):] for flag in self.pref_flags(entry, proton) if flag.startswith(variable)]
+        self.library.save_preferences(name, {"scope": "all", "primary_monitor": "DP-1"})
+        self.library.update_settings(name, {"wayland": "1"})
+        self.assertEqual(monitors(), ["DP-1"])
+        self.assertEqual(monitors(proton=0), [])
+        # The last one counts: the window's choice, over a variable by hand.
+        self.library.update_settings(name, {"env": "WAYLANDDRV_PRIMARY_MONITOR=HDMI-1"})
+        self.assertEqual(monitors(), ["HDMI-1", "DP-1"])
+        # Automatic in the game's own file turns the defaults' choice off.
+        self.library.save_preferences(name, {"scope": "game", "primary_monitor": ""})
+        self.assertEqual(self.library.scope_settings(name)["primary_monitor"], "")
+        self.assertEqual(monitors(), ["HDMI-1"])
+        self.library.save_preferences(name, {"scope": "game", "inherit": "primary_monitor"})
+        self.assertNotIn("primary_monitor", self.library.scope_settings(name))
+        self.assertEqual(monitors(), ["HDMI-1", "DP-1"])
+        self.library.save_preferences(name, {"scope": "game", "wayland": "1", "wayland_x11": "1"})
+        self.assertEqual(monitors(), ["HDMI-1", "DP-1"])
+        self.library.save_preferences(name, {"scope": "game", "wayland": "0"})
+        self.assertEqual(monitors(), ["HDMI-1"])
+        with self.assertRaises(ValueError):
+            self.library.save_preferences(name, {"scope": "game", "primary_monitor": "DP-1 --net"})
+        # By hand, a name that is none passes nothing on.
+        self.library.update_settings(name, {"wayland": "1", "primary_monitor": "DP-1 --net"})
+        self.assertEqual(monitors(), ["HDMI-1"])
+
     def test_isolation_microvm_overrides_legacy_default_virtual_gpu(self):
         entry = self.library.create("game")
         self.library.update_settings(entry["name"], {"virtual_gpu": "1"}, defaults=True)

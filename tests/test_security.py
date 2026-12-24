@@ -8670,6 +8670,14 @@ time.sleep(600)
                 for node in nodes:
                     self.assertIn(node, outer)
                     self.assertNotIn(node, inner)
+        # The saved choice wins over the variable, both ways.
+        self.save_prefs("dri3-prefs", "gpu_dri3=0\n")
+        self.assertNotIn(str(dri3), self.recorded_args(*split, "--name=dri3-prefs"))
+        del self.env["SANDBOX_GPU_DRI3"]
+        self.assertNotIn(str(dri3), self.recorded_args(*split))
+        self.save_prefs("dri3-prefs", "gpu_dri3=1\n")
+        self.assertIn(str(dri3), self.recorded_args(*split, "--name=dri3-prefs"))
+        self.env["SANDBOX_GPU_DRI3"] = "1"
         # Everywhere else it changes nothing.
         args = self.recorded_args("--virtual-gpu")
         self.assertIn(str(self.no_glamor), args)
@@ -8684,7 +8692,7 @@ time.sleep(600)
         # On a kernel without it, the game could connect to Xwayland's own
         # socket: the launch is refused, and only where the filter is used.
         self.venus_stub()
-        scripts = self.base / "old-kernel"
+        scripts = self.base / "old-kernel/src"      # by this name it finds its helpers
         shutil.copytree(self.sandbox_game.parent, scripts)
         landlock = scripts / repo_path("sandbox-landlock").relative_to(
             repo_path("sandbox-game").parent)
@@ -8704,7 +8712,7 @@ time.sleep(600)
         result = self.cli("--virtual-gpu", "--wayland-x11", "--proton=" + str(proton),
                           self.game, "/bin/true", check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("SANDBOX_GPU_DRI3=1 needs Landlock Unix-socket filtering", result.stderr)
+        self.assertIn("SANDBOX_GPU_DRI3=1) need Landlock", result.stderr)
         self.assertNotIn("DRI3", self.cli("--virtual-gpu", self.game, "/bin/true",
                                           check=False).stderr)
 

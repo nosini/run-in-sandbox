@@ -83,7 +83,7 @@ cfg_get() {                                    # $1 = key, $2 = fallback
 # Host-side protection choices apply even to direct CLI launches: per-game
 # settings, then defaults, then the environment. An empty value uses the latter.
 # A subshell caller (such as --check) can apply another game's choices safely.
-SECURITY_PREF_KEYS="separate_uid seccomp_policy seccomp"
+SECURITY_PREF_KEYS="separate_uid seccomp_policy seccomp gpu_dri3"
 security_prefs() {
     local key value var
     for key in $SECURITY_PREF_KEYS; do
@@ -93,6 +93,7 @@ security_prefs() {
             separate_uid:0|separate_uid:1|separate_uid:systemd) var=SANDBOX_SEPARATE_UID ;;
             seccomp_policy:denylist|seccomp_policy:allowlist) var=SANDBOX_SECCOMP_POLICY ;;
             seccomp:enforce|seccomp:log) var=SANDBOX_SECCOMP ;;
+            gpu_dri3:0|gpu_dri3:1) var=SANDBOX_GPU_DRI3 ;;
             *) echo "sandbox-game: invalid $key=$value preference for ${NAME:-defaults}" >&2; return 1 ;;
         esac
         export "$var=$value"
@@ -1416,7 +1417,7 @@ godot_release() {
 # shellcheck disable=SC2034  # outputs, read by whoever sourced this
 pref_flags() {
     local host_x11 split=0 gs=0 x11_exe x11_backend lan_allow e wp ga pv nv discord discord_app_id
-    local isolation vm_memory vm_cpus
+    local isolation vm_memory vm_cpus monitor
     local -a host_entries cfg_env folders
     FLAG=( --name "$NAME" )
     host_x11="$(cfg_get host_x11 0)"
@@ -1523,6 +1524,12 @@ pref_flags() {
         # An exported PROTON_VER still wins, matching NWJS_DIR/MKXP_DIR/PROTON_DIR.
         pv="${PROTON_VER:-$(cfg_get proton auto)}"
         if [ "$pv" = auto ]; then FLAG+=( --proton ); else FLAG+=( "--proton=$pv" ); fi
+        # After env, which may name one too: the monitor chosen in the window
+        # wins. A connector's name, or nothing: it is part of no other option.
+        monitor="$(cfg_get primary_monitor '')"
+        if [ "$WL" = 1 ] && [[ "$monitor" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            FLAG+=( "--env=WAYLANDDRV_PRIMARY_MONITOR=$monitor" )
+        fi
         [ "$(cfg_get mod_loaders 0)" = 1 ] && FLAG+=( --mod-loaders )
         [ "$(cfg_get steam 0)" = 1 ] && FLAG+=( --steam )
         [ "$(cfg_get hide_tray 0)" = 1 ] && FLAG+=( --hide-tray )
@@ -1554,16 +1561,18 @@ keys = {"scope", "launch_with", "wayland", "host_x11", "gamescope", "mangohud", 
         "save_slots", "text_hook", "kawariki", "gamescope_resolution", "gamescope_fullscreen", "dotnet", "with_proton",
         "lan", "lan_allow", "mac_vendor", "private_hosts", "hosts", "hosts_writable", "env", "require",
         "discord", "discord_app_id",
-        "ro_folders", "separate_uid", "seccomp_policy", "seccomp", "inherit"}
+        "ro_folders", "separate_uid", "seccomp_policy", "seccomp", "gpu_dri3", "primary_monitor", "inherit"}
 assert isinstance(values, dict) and values.get("scope") in {"game", "all", "clear"}
 assert all(k in keys and isinstance(v, str) and not any(c in v for c in "\n\r\t\0")
            for k, v in values.items())
 assert values.get("x11_backend", "gamescope") in {"gamescope", "satellite"}
 # Dropdowns left on Default: their keys are removed from the file.
 assert all(word in {"launch_with", "display", "x11_backend", "isolation", "proton", "nwjs", "casefold", "webgl",
-                    "save_slots", "text_hook", "kawariki", "with_proton", "resolution", "discord"}
+                    "save_slots", "text_hook", "kawariki", "with_proton", "resolution", "discord",
+                    "primary_monitor"}
            for word in values.get("inherit", "").split(",") if word)
 assert re.fullmatch(r"(?:[0-9]{17,20})?", values.get("discord_app_id", ""))
+assert re.fullmatch(r"[A-Za-z0-9._-]*", values.get("primary_monitor", ""))
 assert re.fullmatch(r"(?:[1-9][0-9]*[MGmg]?)?", values.get("vm_memory", ""))
 if values.get("vm_memory"):
     _m = re.fullmatch(r"([1-9][0-9]*)([MGmg])?", values["vm_memory"])
@@ -1576,7 +1585,8 @@ for key, choices in (("isolation", {"", "bwrap", "vtest", "microvm"}),
                      ("discord", {"", "off", "detect", "full"}),
                      ("separate_uid", {"", "0", "1", "systemd"}),
                      ("seccomp_policy", {"", "denylist", "allowlist"}),
-                     ("seccomp", {"", "enforce", "log"})):
+                     ("seccomp", {"", "enforce", "log"}),
+                     ("gpu_dri3", {"", "0", "1"})):
     assert values.get(key, "") in choices
 if "gamescope_resolution" in values or "gamescope_fullscreen" in values:
     assert "gamescope_resolution" in values and "gamescope_fullscreen" in values
@@ -1684,7 +1694,8 @@ PY
 
     bools="wayland wayland_x11 host_x11 mangohud hdr isolation virtual_gpu gamescope net launch_with mod_loaders steam hide_tray gamescope_frames nwjs casefold webgl save_slots text_hook kawariki proton
            dotnet lan mac_vendor private_hosts hosts_writable"
-    optional="with_proton lan_allow hosts x11_exe x11_backend require discord discord_app_id vm_memory vm_cpus"
+    optional="with_proton lan_allow hosts x11_exe x11_backend require discord discord_app_id vm_memory vm_cpus
+              primary_monitor"
     security="$SECURITY_PREF_KEYS"
     mkdir -p "$(dirname "$TARGET")" || { echo "Cannot create $(dirname "$TARGET")" >&2; exit 1; }
     tmp="$(mktemp "$(dirname "$TARGET")/.$(basename "$TARGET").tmp.XXXXXX")" \
