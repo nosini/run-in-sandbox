@@ -226,7 +226,8 @@ It needs Mesa's Venus driver and virglrenderer's server (openSUSE:
 - **Vulkan only.** DXVK and vkd3d-proton games are Vulkan underneath, and can
   run this way; see the known problems below. OpenGL has no way to the GPU
   without a render node, so OpenGL programs — many launchers, NW.js, mkxp-z, the
-  PGMMV player — draw on the CPU instead.
+  PGMMV player — draw on the CPU instead. The exception is X11 programs in
+  split display with `SANDBOX_GPU_DRI3=1`; see [Split display](#split-display).
 - **64-bit only.** There is no 32-bit Venus driver, so 32-bit programs draw on
   the CPU. Under Proton, 32-bit DXVK in a WoW64 prefix goes through the 64-bit
   driver and is not affected.
@@ -260,6 +261,28 @@ its own processes, as the [split-display
 runner](https://github.com/nosini/dwproton-nikke-split) does from revision 10. With
 another runner, `--env MESA_VK_WSI_DEBUG=sw` brings the launcher back, at the
 cost of that copy for the game too.
+
+`SANDBOX_GPU_DRI3=1`, set on the host, lets those X11 windows use GPU buffers
+instead, with any runner:
+
+```bash
+SANDBOX_GPU_DRI3=1 sandbox-game --virtual-gpu --wayland-x11 --proton ~/Games/SomeGame /game/launcher.exe
+```
+
+Xwayland then keeps glamor and DRI3, behind a filter that every X11 program's
+connection goes through. The filter refuses the one request that hands out a
+render node, `DRI3Open`, and disconnects a program that would be sent any
+device's descriptor. The game's own connection to the GPU stays the render
+server's socket. 64-bit X11 OpenGL programs can use the GPU through it as well:
+with DRI3 there, Mesa runs OpenGL on top of Vulkan (Zink) instead of drawing on
+the CPU.
+
+It is off unless set, because it gives a game more to attack. X11 programs'
+drawing then runs through the GPU driver inside Xwayland, which is outside the
+game's Landlock domain. Under gamescope, the render nodes were already within
+reach there; under satellite, they are added to that domain. Where Xwayland
+cannot use the GPU, it goes on without DRI3, as when the setting is off. The
+setting does nothing outside split display with the virtualized GPU.
 
 #### Known problems
 

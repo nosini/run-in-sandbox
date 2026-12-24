@@ -7,9 +7,10 @@
 #   sandbox-get-runtime into ~/.local/bin, their helpers
 #   (sandbox-seccomp, sandbox-landlock, sandbox-game-lib, nwjs-casefold.js,
 #   nwjs-save-slots.js, nwjs-text-hook.js, sandbox-evb-unpack,
-#   sandbox-kirikiri-prep, sandbox-godot-pack, sandbox-discord-bridge and
-#   virtual-gpu/xwayland-no-glamor) into ~/.local/lib/sandbox-game, and the
-#   Nautilus scripts, for the current user.
+#   sandbox-kirikiri-prep, sandbox-godot-pack, sandbox-discord-bridge,
+#   virtual-gpu/xwayland-no-glamor and virtual-gpu/xwayland-dri3-filter)
+#   into ~/.local/lib/sandbox-game, and the Nautilus scripts, for the current
+#   user.
 #   No root needed; nothing outside ~/.local is touched.
 #   The separate --systemd-backend mode installs administrator services and
 #   GPU grants for the given host UIDs; it does not install per-user files.
@@ -76,6 +77,10 @@ each() {
     "$@" 644 keys/kirikiri-release-mldsa87.pub           "$HELPERS"           kirikiri-release-mldsa87.pub
     "$@" 644 keys/kirikiri-release-ed448.pub             "$HELPERS"           kirikiri-release-ed448.pub
     "$@" 755 virtual-gpu/xwayland-no-glamor              "$HELPERS"           virtual-gpu/xwayland-no-glamor
+    # Older source archives predate the DRI3 filter.
+    if [ "$UNINSTALL" = 1 ] || [ -f "$SRC/virtual-gpu/xwayland-dri3-filter" ]; then
+        "$@" 755 virtual-gpu/xwayland-dri3-filter        "$HELPERS"           virtual-gpu/xwayland-dri3-filter
+    fi
     "$@" 755 microvm/sandbox-vm-supervisor               "$HELPERS"           microvm/sandbox-vm-supervisor
     "$@" 755 microvm/sandbox-vm-initramfs                "$HELPERS"           microvm/sandbox-vm-initramfs
     "$@" 755 microvm/sandbox-vm-guest-agent              "$HELPERS"           microvm/sandbox-vm-guest-agent

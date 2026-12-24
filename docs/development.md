@@ -68,7 +68,8 @@ Mesa's Venus driver is absent so they run in containers and VMs without
 `libvulkan_virtio`. Whether games actually reach the GPU through Venus
 is for `virtual-gpu/desktop-venus-check.sh`, run in a Wayland desktop
 session: it starts a render server of its own and runs vkcube directly and
-through Venus, on the desktop and in gamescope with and without glamor,
+through Venus, on the desktop and in gamescope with glamor, without it and
+behind the DRI3 filter (`--only venus/gamescope-dri3` runs that one alone),
 under the project's seccomp filter and Landlock domains, and writes each
 run's result and the extensions Venus lacks to `summary.txt`. `virtual-gpu/dri3_open_probe.py` checks whether an X server
 hands out a render node through DRI3.
@@ -226,6 +227,27 @@ a launch and the backend's phases, timed, to standard error (the manager's
   Landlock and a missing `/dev/dri` don't stop it. The mode therefore runs
   gamescope's and satellite's Xwayland through `virtual-gpu/xwayland-no-glamor`
   (`-shm`, no glamor or DRI3), and refuses the host's X server.
+- Mesa's X11 Vulkan WSI does without `DRI3Open`: when it fails, it takes the
+  device to be the server's and presents with `PixmapFromBuffers` as usual.
+  `virtual-gpu/xwayland-dri3-filter` (`SANDBOX_GPU_DRI3=1`, split display)
+  therefore refuses that request alone, by changing its minor opcode to one
+  DRI3 does not have, so the server makes the error and sequence numbers stay
+  right. A filter in front of the display socket would not do, since the game
+  can connect to gamescope's own: the filter takes over the listening sockets,
+  and Xwayland listens on one whose name is unlinked before `listen()`,
+  reachable only through the filter's `O_PATH` descriptor.
+- Checked on an RX 9070 XT, under gamescope and satellite: `DRI3Open` is
+  refused, vkcube presents over X11 through Venus without gamescope's Vulkan
+  layer or `sw`, and `glxinfo` names Zink on Venus as its renderer with no
+  Zink variables set. `LIBGL_ALWAYS_SOFTWARE=1` breaks that. Without DRI3 the
+  same `glxinfo` gets llvmpipe.
+- Gamescope starts Xwayland with `-terminate` and no `-wm`, and connects by
+  display name. A helper that connects first and leaves ends the server, so
+  the filter's own connection stays until a client has been answered.
+- Glamor refuses llvmpipe. To test DRI3 without a GPU, a copy of Xwayland with
+  the string `llvmpipe` changed accepts it, on any render node; `DRI3Open`
+  then hands that node out. Importing dma-bufs still fails there, as does
+  presenting from Venus on lavapipe.
 - Without DRI3, Mesa's X11 Vulkan WSI reports no presentation support for
   Venus, and a program that creates a swapchain anyway leaves its window
   unpainted: a browser-based launcher in split display came up white and

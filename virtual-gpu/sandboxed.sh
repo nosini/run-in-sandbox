@@ -10,6 +10,8 @@
 # DISPLAY gamescope: gamescope runs in the outer domain, nested on the
 # desktop, as under sandbox-game, and CMD runs inside it, in the inner one.
 # DISPLAY gamescope-noglamor: the same, its Xwayland started without glamor.
+# DISPLAY gamescope-dri3: the same, its Xwayland behind xwayland-dri3-filter,
+# and CMD without gamescope's Vulkan layer, so that it presents through DRI3.
 # Needs VENUS_SOCKET in venus mode.
 set -euo pipefail
 mode=$1 display=$2; shift 2
@@ -18,8 +20,8 @@ case "$mode" in
     *) echo "sandboxed.sh: invalid mode '$mode' (use direct or venus)" >&2; exit 1 ;;
 esac
 case "$display" in
-    desktop|gamescope|gamescope-noglamor) ;;
-    *) echo "sandboxed.sh: invalid display '$display' (use desktop, gamescope or gamescope-noglamor)" >&2; exit 1 ;;
+    desktop|gamescope|gamescope-noglamor|gamescope-dri3) ;;
+    *) echo "sandboxed.sh: invalid display '$display' (use desktop, gamescope, gamescope-noglamor or gamescope-dri3)" >&2; exit 1 ;;
 esac
 here="$(cd "$(dirname "$(realpath "$0")")" && pwd)"
 checkout="$(dirname "$here")"
@@ -60,9 +62,17 @@ else
     for n in "${nodes[@]}"; do inner+=( --rw "$n" ); done
 fi
 
-if [ "$display" = gamescope-noglamor ]; then
+case "$display" in
+    gamescope-noglamor) wrapper=xwayland-no-glamor ;;
+    gamescope-dri3)     wrapper=xwayland-dri3-filter
+                        bw+=( --perms 0700 --dir /run/sandbox-x11 )
+                        outer+=( --rw /run/sandbox-x11 )
+                        game+=( DISABLE_GAMESCOPE_WSI=1 ) ;;
+    *)                  wrapper="" ;;
+esac
+if [ -n "$wrapper" ]; then
     bw+=( --ro-bind "$(command -v Xwayland)" /run/xwayland-real
-          --ro-bind "$here/xwayland-no-glamor" /usr/bin/Xwayland )
+          --ro-bind "$here/$wrapper" /usr/bin/Xwayland )
     outer+=( --ro /run/xwayland-real )
 fi
 if [ "$display" != desktop ]; then

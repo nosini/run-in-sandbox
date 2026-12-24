@@ -2,8 +2,9 @@
 
 DRI3Open makes the X server open its render node and pass the descriptor
 over the connection. A sandbox that denies /dev/dri by path does not see
-that: the descriptor was opened outside it. Prints what came back and
-whether a DRM ioctl works on it.
+that: the descriptor was opened outside it. Under xwayland-no-glamor there is
+no DRI3; under xwayland-dri3-filter Open alone is refused. Prints what came
+back and whether a DRM ioctl works on it.
 """
 import fcntl
 import os

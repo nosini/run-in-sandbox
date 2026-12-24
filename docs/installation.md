@@ -44,7 +44,7 @@ confines the `pasta` behind `--net`; see [Network](isolation.md#network).
 | Desktop helpers: `sandbox-display`, `sandbox-discord-bridge`, and `gamescope-app-id.so` when a C compiler is there to build it | `~/.local/lib/sandbox-game/` |
 | Engine helpers: `nwjs-casefold.js`, `nwjs-save-slots.js`, `nwjs-text-hook.js`, `sandbox-evb-unpack`, `sandbox-godot-pack`, `sandbox-kirikiri-prep` | `~/.local/lib/sandbox-game/` |
 | Release keys for runtime downloads: `renpy-release-key.asc`, `kirikiri-release-mldsa87.pub`, `kirikiri-release-ed448.pub` | `~/.local/lib/sandbox-game/` |
-| `xwayland-no-glamor`, for the virtualized GPU | `~/.local/lib/sandbox-game/virtual-gpu/` |
+| `xwayland-no-glamor` and `xwayland-dri3-filter`, for the virtualized GPU | `~/.local/lib/sandbox-game/virtual-gpu/` |
 | MicroVM helpers: `sandbox-vm-supervisor`, `sandbox-vm-initramfs`, `sandbox-vm-guest-agent`, `build-sommelier.sh`, and `sandbox-vm`, `sandbox-vm-init` and `sandbox-vm-gpu-probe` when they are built | `~/.local/lib/sandbox-game/microvm/` |
 | `eu.nosini.SandboxManager.desktop` | `~/.local/share/applications/` |
 | `Sandbox game`, `Sandbox game preferences`, `Stop sandboxed game` | `~/.local/share/nautilus/scripts/` |

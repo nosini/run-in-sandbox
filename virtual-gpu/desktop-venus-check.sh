@@ -5,10 +5,12 @@
 # Run it from this checkout in your Wayland desktop session, as yourself.
 # Needs virglrenderer-test-server and libvulkan_virtio; nothing is
 # installed or changed. It starts a Venus render server of its own, then
-# runs the same probes five times: games as they run now (direct) and
+# runs the same probes six times: games as they run now (direct) and
 # through Venus (venus), each in a window on the desktop and inside a
-# nested gamescope, and once more through Venus in a gamescope whose
-# Xwayland runs without glamor, so without DRI3. Each run sits under the project's seccomp allowlist and
+# nested gamescope, and twice more through Venus in a gamescope whose
+# Xwayland runs without glamor, so without DRI3, or behind the filter that
+# refuses only DRI3Open, where vkcube presents through DRI3 instead of
+# gamescope's layer. Each run sits under the project's seccomp allowlist and
 # its Landlock domains, the render node allowed to gamescope's domain only.
 # vkcube windows open for a few seconds each.
 #
@@ -29,12 +31,12 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 [ "${#runs[@]}" -gt 0 ] || runs=( direct/desktop direct/gamescope venus/desktop venus/gamescope
-                                   venus/gamescope-noglamor )
+                                   venus/gamescope-noglamor venus/gamescope-dri3 )
 for run in "${runs[@]}"; do
     case "$run" in
-        direct/desktop|direct/gamescope|direct/gamescope-noglamor|\
-        venus/desktop|venus/gamescope|venus/gamescope-noglamor) ;;
-        *) echo "desktop-venus-check: unknown run '$run' (use direct|venus with desktop|gamescope|gamescope-noglamor)" >&2
+        direct/desktop|direct/gamescope|direct/gamescope-noglamor|direct/gamescope-dri3|\
+        venus/desktop|venus/gamescope|venus/gamescope-noglamor|venus/gamescope-dri3) ;;
+        *) echo "desktop-venus-check: unknown run '$run' (use direct|venus with desktop|gamescope|gamescope-noglamor|gamescope-dri3)" >&2
            exit 1 ;;
     esac
 done

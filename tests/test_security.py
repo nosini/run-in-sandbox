@@ -8632,6 +8632,51 @@ time.sleep(600)
             triples[xw_binds[-1]][1],
             str(self.no_glamor))
 
+    def test_virtualized_gpu_dri3_filter_in_split_display(self):
+        # SANDBOX_GPU_DRI3=1 keeps glamor in split display's Xwayland, behind
+        # the filter: the render nodes stay in the outer domain alone, also
+        # under satellite, and so does the folder of the filter's socket.
+        bindir = self.venus_stub()
+        name = "virtual-gpu/xwayland-dri3-filter"
+        dri3 = self.no_glamor.parent / "xwayland-dri3-filter"
+        if not dri3.exists():
+            shutil.copy2(ROOT / name, dri3)
+        sat = bindir / "xwayland-satellite"
+        sat.write_text("#!/bin/sh\nexit 99\n")
+        sat.chmod(0o755)
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        split = ("--virtual-gpu", "--wayland-x11", "--proton=" + str(proton))
+        self.env["SANDBOX_GPU_DRI3"] = "1"
+        self.addCleanup(self.env.pop, "SANDBOX_GPU_DRI3", None)
+        nodes = [str(n) for n in Path("/dev").glob("dri/renderD*")]
+        for backend, target in (("gamescope", "/usr/bin/Xwayland"),
+                                ("satellite", "/run/sandbox-x11-bin/Xwayland")):
+            with self.subTest(backend=backend):
+                args = self.recorded_args(*split, "--x11-backend=" + backend)
+                binds = [b for a, b, c in zip(args, args[1:], args[2:])
+                         if a == "--ro-bind" and c == target]
+                self.assertEqual(binds[-1], str(dri3))
+                self.assertIn(("--dir", "/run/sandbox-x11"), list(zip(args, args[1:])))
+                outer, inner = [args[i + 1:args.index("--", i)] for i, a in enumerate(args)
+                                if a == "/run/sandbox-landlock" and args[i + 1:i + 2] == ["--ls"]]
+                self.assertIn("/run/sandbox-x11", outer)
+                self.assertNotIn("/run/sandbox-x11", inner)
+                for node in nodes:
+                    self.assertIn(node, outer)
+                    self.assertNotIn(node, inner)
+        # Everywhere else it changes nothing.
+        args = self.recorded_args("--virtual-gpu")
+        self.assertIn(str(self.no_glamor), args)
+        self.assertNotIn(str(dri3), args)
+        self.assertNotIn(str(dri3), self.recorded_args(*split[1:]))
+        self.env["SANDBOX_GPU_DRI3"] = "yes"
+        result = self.cli("--virtual-gpu", self.game, "/bin/true", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid SANDBOX_GPU_DRI3", result.stderr)
+
     def test_xwayland_no_glamor_strips_glamor_and_passes_shm(self):
         # virtual-gpu/xwayland-no-glamor must strip any -glamor <arg> and
         # -eglstream flags and append -shm (portable across Xwayland 1.16..25+).
@@ -11877,6 +11922,7 @@ for value in (b'gamescope', b'other', b'gamescope'):
         if os.geteuid() == 0:
             self.skipTest("the per-user install refuses root")
         installed = self.home / ".local/lib/sandbox-game/virtual-gpu/xwayland-no-glamor"
+        dri3 = installed.with_name("xwayland-dri3-filter")
         relay = self.home / ".local/lib/sandbox-game/sandbox-display"
         res = subprocess.run(["bash", str(ROOT / "install.sh")],
                              text=True, env=self.env, cwd=self.base,
@@ -11884,6 +11930,7 @@ for value in (b'gamescope', b'other', b'gamescope'):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(installed.is_file())
         self.assertEqual(installed.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(dri3.stat().st_mode & 0o777, 0o755)
         self.assertEqual(relay.read_bytes(), (ROOT / "src/sandbox-display").read_bytes())
         un = subprocess.run(["bash", str(ROOT / "install.sh"), "--uninstall"],
                             text=True, env=self.env, cwd=self.base,

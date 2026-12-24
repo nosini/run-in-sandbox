@@ -1683,8 +1683,8 @@ Examples
 
 Read on the host: PROTON_DIR, MKXP_DIR, KAWARIKI_DIR, PGMMV_DIR, NWJS_DIR, DOTNET_ROOT, RENPY_SDK_DIR, GODOT_RUNTIME, KRKRSDL3, SANDBOX_TOOLS_DIR,
 SANDBOX_SECCOMP=log, SANDBOX_SECCOMP_POLICY=allowlist, SANDBOX_GPU_CARD=1,
-SANDBOX_SEPARATE_UID=1, SANDBOX_X11_TIMEOUT=SECONDS, SANDBOX_DISPLAY_RELAY=0|1|keep-class,
-MANGOHUD=1. Sound is playback only
+SANDBOX_GPU_DRI3=1, SANDBOX_SEPARATE_UID=1, SANDBOX_X11_TIMEOUT=SECONDS,
+SANDBOX_DISPLAY_RELAY=0|1|keep-class, MANGOHUD=1. Sound is playback only
 once `install.sh --restrict-audio` has set that up.
 Saved separate_uid, seccomp_policy and seccomp preferences override their
 environment variables (per-game settings, then defaults).
@@ -2359,6 +2359,13 @@ case "${SANDBOX_SEPARATE_UID:-}" in
     *) echo "sandbox-game: invalid SANDBOX_SEPARATE_UID='${SANDBOX_SEPARATE_UID}' (use 0, 1 or systemd)" >&2
        exit 1 ;;
 esac
+case "${SANDBOX_GPU_DRI3:-0}" in
+    0|1) GPU_DRI3="${SANDBOX_GPU_DRI3:-0}" ;;
+    *) echo "sandbox-game: invalid SANDBOX_GPU_DRI3='${SANDBOX_GPU_DRI3}' (use 0 or 1)" >&2; exit 1 ;;
+esac
+# It may be set for every game, in a shell profile, so it changes only the
+# launches it is about: split display under the virtualized GPU.
+{ [ "$VENUS" = 1 ] && [ "$WAYLAND_X11" = 1 ]; } || GPU_DRI3=0
 # The virtualized GPU mode's own refusals, before a capture is switched to
 # the systemd backend or anything is mounted: the host X server would answer
 # DRI3 with a render node outside the game's domain, the systemd backend's
@@ -4607,6 +4614,10 @@ fi
 # virtual-gpu/xwayland-no-glamor: without glamor it offers no DRI3, whose Open
 # answer would hand X11 clients a render node descriptor opened outside the
 # game's domain, past Landlock's path rules (virtual-gpu/dri3_open_probe.py).
+# In split display, SANDBOX_GPU_DRI3=1 puts virtual-gpu/xwayland-dri3-filter
+# there instead: glamor and DRI3 stay, for X11 Vulkan programs to present GPU
+# buffers with, and only Open is refused. Xwayland then needs the render nodes
+# in the outer domain, under satellite too.
 VENUS_BWRAP=(); VENUS_ENV=(); VENUS_LAUNCH=()
 if [ "$VENUS" = 1 ]; then
     [ -e "$VIRTIO_ICD" ] || {
@@ -4655,20 +4666,23 @@ if [ "$VENUS" = 1 ]; then
         # the GPU itself, would read them as its own -- so they are set for
         # the game's domain, at "landlock". Here only its Landlock rules
         # change, and the DRI3 hole in its Xwayland is closed.
-        _vg="$(helper virtual-gpu/xwayland-no-glamor)"
+        _vg_name=virtual-gpu/xwayland-no-glamor
+        [ "$GPU_DRI3" = 0 ] || _vg_name=virtual-gpu/xwayland-dri3-filter
+        _vg="$(helper "$_vg_name")"
         if [ "$X11_BACKEND" = satellite ]; then
             _xw="$XWAYLAND_BIN"
         else
             _xw="$(command -v Xwayland 2>/dev/null || true)"
         fi
         [ -n "$_xw" ] && [ -n "$_vg" ] && [ -x "$_vg" ] || {
-            echo "--virtual-gpu needs Xwayland and virtual-gpu/xwayland-no-glamor," >&2
+            echo "--virtual-gpu needs Xwayland and $_vg_name," >&2
             echo "installed with this script (./install.sh): without it the private X" >&2
             echo "server answers DRI3 with a render node opened outside the game's domain" >&2
             exit 1; }
         # The wrapper execs the real Xwayland, which this makes reachable at
-        # the fixed path the wrapper names, with -shm (no glamor/DRI3). After
-        # SATELLITE_ARGS above, so it wins over satellite's own bind too.
+        # the fixed path the wrapper names, with -shm (no glamor/DRI3) or
+        # behind the filter. After SATELLITE_ARGS above, so it wins over
+        # satellite's own bind too.
         if [ "$X11_BACKEND" = satellite ]; then
             VENUS_BWRAP+=( --ro-bind "$(realpath "$_xw")" /run/xwayland-real
                            --ro-bind "$_vg" /run/sandbox-x11-bin/Xwayland )
@@ -4692,7 +4706,7 @@ if [ "$VENUS" = 1 ]; then
             VIDEO_ENV+=( --setenv "${_v%%=*}" "${_v#*=}" )
         done
     fi
-    if [ "$GS" = 0 ]; then
+    if [ "$GS" = 0 ] && [ "$GPU_DRI3" = 0 ]; then
         # Neither single-domain Wayland/headless nor xwayland-satellite with
         # Xwayland -shm uses GPU device nodes, so keep them out of the mount
         # namespace altogether.
@@ -6290,7 +6304,11 @@ done
 # sandbox's root, which no rule lets the game change, so it can neither
 # remove those sockets nor put one of its own in their place.
 BWRAP+=( --ro-bind "$LANDLOCK" /run/sandbox-landlock --perms 0700 --dir /run/sandbox-attach )
-[ "$X11_BACKEND" != satellite ] || BWRAP+=( --perms 0700 --dir /run/sandbox-x11 )
+# Satellite's Wayland socket, and the DRI3 filter's socket for Xwayland while
+# it still has a name: writable to the outer domain alone.
+if [ "$X11_BACKEND" = satellite ] || [ "$GPU_DRI3" = 1 ]; then
+    BWRAP+=( --perms 0700 --dir /run/sandbox-x11 )
+fi
 if [ "$OUTER_DISPLAY" = 1 ]; then
     # The private display server in the outer domain, the game inside it:
     # Landlock then keeps the game from connecting to the desktop's socket,
@@ -6313,6 +6331,7 @@ if [ "$OUTER_DISPLAY" = 1 ]; then
             # program connects and none is running, again after that window
             # was closed.
             GS_START=( --gamescope-on-demand -- "${GS_CMD[@]}" -- )
+            [ "$GPU_DRI3" = 0 ] || GS_START=( --rw /run/sandbox-x11 "${GS_START[@]}" )
         fi
         # This explicit mode grants the same desktop compositor access as
         # --wayland. Only X11 windows go through the private server. The sandbox's
@@ -6336,9 +6355,9 @@ if [ "$OUTER_DISPLAY" = 1 ]; then
     # draws on the GPU itself (see the Venus section above).
     if [ "$VENUS" = 1 ]; then
         INNER_DISPLAY_RULES+=( --unix-connect /run/sandbox-venus/venus.sock )
-        # The private X server has no glamor, and so no DRI3 (see the Venus
-        # section): an X11 Vulkan client there cannot present dma-bufs. Mesa's
-        # software WSI (MESA_VK_WSI_DEBUG=sw) can, but set here it would take
+        # Without SANDBOX_GPU_DRI3=1 the private X server has no glamor, and so
+        # no DRI3 (see the Venus section): an X11 Vulkan client there cannot
+        # present dma-bufs. Mesa's software WSI (MESA_VK_WSI_DEBUG=sw) can, but set here it would take
         # the Wayland game in split display off dma-bufs as well; the
         # runner's X11 driver chooses it for its own processes instead.
         if [ "${#INNER_DISPLAY_ENV[@]}" -gt 0 ]; then
