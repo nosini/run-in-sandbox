@@ -1091,6 +1091,20 @@ class GtkDialogTests(unittest.TestCase):
         self.assertEqual(self.responses[0][1]["vm_memory"], "12G")
         self.assertEqual(self.responses[0][1]["vm_cpus"], "6")
 
+    def test_a_saved_choice_that_is_gone_can_be_replaced(self):
+        # That Proton is not installed any more, in either scope. Taken off
+        # the list while it was being chosen from, it crashed GTK.
+        own, defaults = {"proton": "Gone-1"}, {"proton": "Gone-2"}
+        dialog = self.create("preferences", {"engine": "proton", "protons": ["Here"], "values": dict(own),
+                                              "security": {"game": own, "all": defaults}})
+        def pick(key, value):
+            dialog.widgets[key].set_selected([v for v, _ in dialog.choices[key]].index(value))
+        for scope, proton in (("all", "Gone-2"), ("game", "Gone-1")):
+            pick("scope", scope)
+            self.assertEqual(dialog.selected("proton"), proton)
+            pick("proton", "Here")
+            self.assertEqual(dialog.state.result()["proton"], "Here")
+
     def test_launcher_changes_controls_inside_the_same_window(self):
         dialog = self.create("preferences", {"engine": "nwjs", "can_proton": True,
                                               "values": {"mangohud": "1", "proton": "GE-Test"}})

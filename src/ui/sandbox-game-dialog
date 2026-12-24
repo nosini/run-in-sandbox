@@ -1021,10 +1021,12 @@ class Dialog:
                       lambda *_: self.choice_changed(key))
 
     def choice_options(self, key):
-        options = list(self.base_options[key])
         current = self.state.current(key)
-        if not self.state.inherits(key) and current not in [value for value, _ in options]:
-            options.append((current, self.choice_label(key, current)))
+        if not self.state.inherits(key) and current not in [value for value, _ in self.base_options[key]]:
+            # Offered from now on, also once another is chosen: GTK crashes
+            # when a list changes while it handles a choice made in it.
+            self.base_options[key] = [*self.base_options[key], (current, self.choice_label(key, current))]
+        options = list(self.base_options[key])
         if not self.state.offers_default(key):
             return options
         value = self.state.inherited(key)
