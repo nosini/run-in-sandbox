@@ -255,6 +255,14 @@ a launch and the backend's phases, timed, to standard error (the manager's
   the string `llvmpipe` changed accepts it, on any render node; `DRI3Open`
   then hands that node out. Importing dma-bufs still fails there, as does
   presenting from Venus on lavapipe.
+- A pixmap's buffer can go the other way too, from Xwayland to a program that
+  uses a window as a texture. `virtual-gpu/dri3_open_probe.py --pixmap` has a
+  painted pixmap's buffer sent, gives it back and compares the two. Xwayland
+  only makes such buffers with `-rootless`, as gamescope and satellite run it.
+  Without a GPU, the changed Xwayland above also needs the card node, since a
+  render node refuses to make the buffers; a preload that swaps the two in
+  `open()` does. Both requests pass through the filter that way, and on an
+  RX 9070 XT under gamescope and satellite.
 - Without DRI3, Mesa's X11 Vulkan WSI reports no presentation support for
   Venus, and a program that creates a swapchain anyway leaves its window
   unpainted: a browser-based launcher in split display came up white and

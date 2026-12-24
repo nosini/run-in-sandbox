@@ -67,6 +67,8 @@ else
     if [ -n "${DISPLAY:-}" ]; then
         x="${DISPLAY#*:}"; x="/tmp/.X11-unix/X${x%%.*}"
         r "X11 DRI3Open: $(python3 -I /run/check/dri3_open_probe.py "$x" 2>&1 | tail -1)"
+        while IFS= read -r line; do r "X11 $line"; done \
+            < <(python3 -I /run/check/dri3_open_probe.py --pixmap "$x" 2>&1 | tail -2)
     else
         r "X11 DRI3Open: DISPLAY unset"
     fi
