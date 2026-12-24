@@ -9,9 +9,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from paths import repo_path
+from paths import repo_path, takes_turns
 
 
+# One copy of the app runs per session bus: a second only wakes the first.
+@takes_turns("the desktop app")
 @unittest.skipUnless(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"), "needs a display")
 class ManagerGuiTests(unittest.TestCase):
     def test_defaults_window_without_selection_reads_saves_and_cancels(self):
@@ -1002,6 +1004,8 @@ sys.exit(result)
 
 
 
+# One copy of the app runs per session bus: a second only wakes the first.
+@takes_turns("the desktop app")
 @unittest.skipUnless(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"), "needs a display")
 class EngineRuntimeGuiTests(unittest.TestCase):
     def test_download_from_a_game_then_remove_from_engines(self):

@@ -12,10 +12,28 @@ network tests, and GTK 4 with libadwaita for the desktop app's tests. From
 the checkout:
 
 ```sh
+python3 tests/run_parallel.py                     # everything, several at once
+python3 tests/run_parallel.py -k discord          # tests with this in their name
 python3 tests/test_security.py -v                 # sandbox and launcher checks
-GDK_BACKEND=x11 GSK_RENDERER=gl xvfb-run -a -s "-screen 0 1200x900x24" \
-  dbus-run-session -- python3 -m unittest discover -s tests   # everything
 ```
+
+`run_parallel.py` runs as many tests at a time as there are processors (`-j`
+sets another number), and shows what a test printed only if it failed. `-v`
+names each test, and `--slowest 20` lists the slowest. The same tests run one
+by one, much slower, with `python3 -m unittest discover -s tests`. Without a
+desktop, or to keep the desktop app's tests off it, run either on a display of
+its own:
+
+```sh
+GDK_BACKEND=x11 GSK_RENDERER=gl xvfb-run -a -s "-screen 0 1200x900x24" \
+  dbus-run-session -- python3 tests/run_parallel.py
+```
+
+Settings in the environment, such as `SANDBOX_SEPARATE_UID` or
+`XDG_DATA_HOME`, do not reach the tests: `tests/paths.py` removes them, so
+every test file imports it. Tests that share something of the machine's, such
+as the range of subordinate uids, are marked with its `takes_turns` and never
+run at the same time.
 
 The security tests exercise real filesystem and network isolation, the
 seccomp filter and the user-namespace block, environment filtering, the

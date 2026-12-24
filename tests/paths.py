@@ -60,6 +60,15 @@ def drop_settings(environ):
 drop_settings(os.environ)
 
 
+def takes_turns(group):
+    """Marks a test or class that shares something of the machine's with the
+    others of GROUP: run_parallel.py never runs two of those at once."""
+    def mark(item):
+        item.takes_turns = group
+        return item
+    return mark
+
+
 def repo_path(name):
     """Resolve a repository file by logical name or repo-relative path."""
     return FILES.get(name, ROOT / name)

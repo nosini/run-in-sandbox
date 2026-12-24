@@ -30,7 +30,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from paths import drop_settings, repo_path
+from paths import drop_settings, repo_path, takes_turns
 VIRTIO_ICD = f"/usr/share/vulkan/icd.d/virtio_icd.{os.uname().machine}.json"
 # Stands in for bwrap: prints the game's arguments for the test to read. The
 # virtualized GPU's render server has a bwrap of its own, which no container
@@ -11005,6 +11005,7 @@ def separate_uid_missing():
     return None
 
 
+@takes_turns("subordinate uids")
 @unittest.skipIf(separate_uid_missing(), separate_uid_missing())
 class SeparateUidTests(unittest.TestCase):
     """SANDBOX_SEPARATE_UID=1: the game runs as a subordinate uid of its own."""
@@ -11403,6 +11404,7 @@ def systemd_backend():
     return result.stderr.strip() or None if result.returncode else None
 
 
+@takes_turns("systemd-nsresourced")
 @unittest.skipIf(systemd_backend(), systemd_backend())
 class SystemdBackendTests(unittest.TestCase):
     """SANDBOX_SEPARATE_UID=systemd: a transient uid of systemd-nsresourced's,
