@@ -7004,6 +7004,23 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.assertNotIn("seccomp_policy=", path.read_text())
         self.assertNotIn("seccomp=", path.read_text())
 
+    def test_nautilus_keeps_gpu_dri3_and_the_monitor_on_unrelated_saves(self):
+        (self.game / "play.exe").touch()
+        split = "wayland=1\nwayland_x11=1\nisolation=vtest\n"
+        form = ["", "", "", "", "On", "This game only"]
+        self.addCleanup(self.env.pop, "SANDBOX_GPU_DRI3", None)
+        for variable in ("0", "1"):
+            self.env["SANDBOX_GPU_DRI3"] = variable
+            for own, defaults in ((None, None), ("0", None), ("1", None), (None, "1"), ("0", "1")):
+                with self.subTest(variable=variable, own=own, defaults=defaults):
+                    self.save_prefs(None, f"gpu_dri3={defaults}\n" if defaults else "")
+                    self.save_prefs("game", split + "primary_monitor=DP-1\n" + (f"gpu_dri3={own}\n" if own else ""))
+                    _, saved = self.preferences(form)
+                    self.assertEqual((saved["net"], saved.get("gpu_dri3"), saved["primary_monitor"]),
+                                     ("1", own, "DP-1"))
+        request = json.loads(Path(self.env["DIALOG_RECORD"]).read_text())
+        self.assertEqual(request["values"]["primary_monitor"], "DP-1")
+
     def test_nautilus_keeps_requirements_with_their_own_scopes(self):
         (self.game / "start.sh").write_text("#!/bin/sh\n")
         self.save_prefs(None, "require=\nseccomp=log\nenv=DEFAULT=value=with=equals\n")

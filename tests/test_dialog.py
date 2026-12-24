@@ -155,7 +155,7 @@ class PreferencePolicyTests(unittest.TestCase):
         state = Preferences({"values": {"separate_uid": "systemd", "seccomp": "log"},
                              "security": {"game": {}, "all": {"separate_uid": "systemd", "seccomp": "log"}}})
         for key in MODULE["SECURITY_CHOICES"]:
-            self.assertEqual(state.result()[key], "")
+            self.assertEqual(state.result().get(key, ""), "")
         state.set_scope("all")
         self.assertEqual(state.result()["separate_uid"], "systemd")
         self.assertEqual(state.result()["seccomp"], "log")
@@ -281,7 +281,8 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertEqual(labels({"security": {"game": {}, "all": {}}}),
                          {"separate_uid": "Default — None (built-in)",
                           "seccomp_policy": "Default — Denylist (built-in)",
-                          "seccomp": "Default — Enforce (built-in)"})
+                          "seccomp": "Default — Enforce (built-in)",
+                          "gpu_dri3": "Default — Off (built-in)"})
         game = {"security": {"game": {}, "all": {"seccomp_policy": "allowlist"}}, "uid_backend": "systemd"}
         shown = labels(game, {"SANDBOX_SECCOMP_POLICY": "denylist", "SANDBOX_SECCOMP": "log"})
         self.assertEqual(shown["separate_uid"], "Default — Systemd (this sandbox's current backend)")
@@ -722,23 +723,57 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertIn("systemd", editor.error())
 
     def test_gpu_dri3_only_for_split_display_under_the_virtual_gpu(self):
-        values = {"wayland": "1", "wayland_x11": "1", "isolation": "vtest"}
-        with patch.dict(os.environ):
-            os.environ.pop("SANDBOX_GPU_DRI3", None)
-            state = Preferences({"engine": "proton", "values": dict(values)})
-            self.assertEqual(state.result()["gpu_dri3"], "0")
-            state.values["gpu_dri3"] = "1"
-            self.assertEqual(state.result()["gpu_dri3"], "1")
-            state.choose("isolation", "bwrap")
-            self.assertNotIn("gpu_dri3", state.result())
-            state.choose("isolation", "vtest")
-            state.display = "wayland"
-            self.assertNotIn("gpu_dri3", state.result())
-            # With no saved choice the variable decides, and the switch says so.
-            os.environ["SANDBOX_GPU_DRI3"] = "1"
-            self.assertEqual(Preferences({"engine": "proton", "values": dict(values)}).values["gpu_dri3"], "1")
-            self.assertEqual(Preferences({"engine": "proton", "values": {**values, "gpu_dri3": "0"}})
-                             .values["gpu_dri3"], "0")
+        own = {"wayland": "1", "wayland_x11": "1", "isolation": "vtest"}
+        def state_of(game=own, **defaults):
+            return Preferences({"engine": "proton", "values": {**defaults, **game},
+                                "security": {"game": dict(game), "all": defaults}})
+        with patch.dict(os.environ, {"SANDBOX_GPU_DRI3": "1"}):
+            # Unset stays unset, whatever the variable or the defaults say.
+            state = state_of()
+            self.assertEqual(state.result()["gpu_dri3"], "")
+            self.assertEqual(state.security_choices("gpu_dri3")[0], ("", "Default — On (from SANDBOX_GPU_DRI3)"))
+            state = state_of(gpu_dri3="0")
+            self.assertEqual(state.result()["gpu_dri3"], "")
+            self.assertEqual(state.security_choices("gpu_dri3")[0][1], "Default — Off (from the defaults)")
+            self.assertEqual(state_of({**own, "gpu_dri3": "0"}).result()["gpu_dri3"], "0")
+            # An empty line by hand is as good as none.
+            self.assertEqual(state_of({**own, "gpu_dri3": ""}).security_choices("gpu_dri3")[0][1],
+                             "Default — On (from SANDBOX_GPU_DRI3)")
+        state = state_of()
+        state.values["gpu_dri3"] = "1"
+        self.assertEqual(state.result()["gpu_dri3"], "1")
+        state.choose("isolation", "bwrap")
+        self.assertNotIn("gpu_dri3", state.result())
+        state.choose("isolation", "vtest")
+        state.display = "wayland"
+        self.assertNotIn("gpu_dri3", state.result())
+        # A value no game starts with is shown wherever it is, to be replaced.
+        state = state_of({"gpu_dri3": "yes"})
+        self.assertTrue(state.gpu_dri3_controls)
+        self.assertIn("gpu_dri3", state.error())
+        state.values["gpu_dri3"] = ""
+        self.assertIsNone(state.error())
+
+    def test_primary_monitor_that_is_no_name_does_not_block_saving(self):
+        own = {"wayland": "1", "primary_monitor": "DP-1 --net"}
+        state = Preferences({"engine": "proton", "values": dict(own), "security": {"game": own, "all": {}}})
+        self.assertEqual(state.result()["primary_monitor"], "")
+
+    def test_an_empty_choice_that_is_not_written_follows_the_defaults(self):
+        def saved_empty(**defaults):
+            values = {"wayland": "1", **defaults}
+            state = Preferences({"engine": "proton", "values": values, "security": {"game": {}, "all": values}})
+            state.choose("primary_monitor", "")
+            state.mark_saved(state.result())
+            state.refresh_defaults({"wayland": "1", "primary_monitor": "DP-1"})
+            return state
+        state = saved_empty()
+        self.assertTrue(state.inherits("primary_monitor"))
+        self.assertEqual(state.current("primary_monitor"), "DP-1")
+        # Written, where the defaults had one to turn off.
+        state = saved_empty(primary_monitor="DP-2")
+        self.assertFalse(state.inherits("primary_monitor"))
+        self.assertEqual(state.current("primary_monitor"), "")
 
     def test_primary_monitor_follows_the_defaults_until_chosen(self):
         defaults = {"wayland": "1", "primary_monitor": "DP-1"}
@@ -1125,13 +1160,14 @@ class GtkDialogTests(unittest.TestCase):
         self.assertEqual(self.responses[0][1]["vm_memory"], "12G")
         self.assertEqual(self.responses[0][1]["vm_cpus"], "6")
 
-    def test_gpu_dri3_switch_and_monitor_list(self):
+    def test_gpu_dri3_choice_and_monitor_list(self):
         module = MODULE["Dialog"].build_preferences.__globals__
         with patch.dict(module, connected_monitors=lambda: [("DP-1", "DP-1 — Big"), ("DP-2", "DP-2")]):
-            dialog = self.create("preferences", {"engine": "proton", "values": {
-                "wayland": "1", "primary_monitor": "HDMI-1", "gpu_dri3": "0"}})
+            own = {"wayland": "1", "primary_monitor": "HDMI-1"}
+            dialog = self.create("preferences", {"engine": "proton", "values": dict(own),
+                                                  "security": {"game": own, "all": {}}})
         # A monitor that is saved but not connected stays offered and chosen.
-        self.assertEqual([value for value, _ in dialog.choices["primary_monitor"]], ["", "DP-1", "DP-2", "HDMI-1"])
+        self.assertEqual([value for value, _ in dialog.choices["primary_monitor"]], [None, "", "DP-1", "DP-2", "HDMI-1"])
         self.assertEqual(dialog.selected("primary_monitor"), "HDMI-1")
         self.assertTrue(dialog.rows["primary_monitor"].get_visible())
         self.assertFalse(dialog.rows["gpu_dri3"].get_visible())
@@ -1141,7 +1177,8 @@ class GtkDialogTests(unittest.TestCase):
         self.assertFalse(dialog.rows["gpu_dri3"].get_visible())
         pick("isolation", "vtest")
         self.assertTrue(dialog.rows["gpu_dri3"].get_visible())
-        dialog.widgets["gpu_dri3"].set_active(True)
+        self.assertEqual(dialog.selected("gpu_dri3"), "")
+        pick("gpu_dri3", "1")
         pick("primary_monitor", "DP-1")
         saved = dialog.state.result()
         self.assertEqual((saved["gpu_dri3"], saved["primary_monitor"]), ("1", "DP-1"))

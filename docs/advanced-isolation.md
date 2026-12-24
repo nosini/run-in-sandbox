@@ -227,7 +227,8 @@ It needs Mesa's Venus driver and virglrenderer's server (openSUSE:
   run this way; see the known problems below. OpenGL has no way to the GPU
   without a render node, so OpenGL programs — many launchers, NW.js, mkxp-z, the
   PGMMV player — draw on the CPU instead. The exception is X11 programs in
-  split display with `SANDBOX_GPU_DRI3=1`; see [Split display](#split-display).
+  split display with **X11 windows can use the GPU too** (`gpu_dri3=1` or
+  `SANDBOX_GPU_DRI3=1`); see [Split display](#split-display).
 - **64-bit only.** There is no 32-bit Venus driver, so 32-bit programs draw on
   the CPU. Under Proton, 32-bit DXVK in a WoW64 prefix goes through the 64-bit
   driver and is not affected.

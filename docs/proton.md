@@ -134,7 +134,7 @@ which only some runners read, GE-Proton among them. The name belongs to the port
 after plugging the monitor in elsewhere, choose it again.
 
 It does not move X11 windows. In split display that means the game follows the
-choice, while the desktop places a launcher on X11: GNOME, for example, opened
+choice, while the desktop places a launcher on X11: GNOME, for example, may open
 one on the main monitor from its own display settings.
 
 On the command line:

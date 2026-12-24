@@ -69,8 +69,10 @@ Default stays on Default for its own scope, while the defaults show any value
 their file already holds. The resolution and fullscreen switch share
 `gamescope_args`: with a Default resolution and a fullscreen choice different
 from the defaults', the game's file keeps the defaults' resolution too. With the
-defaults, **None** and **No override** already are the built-in values, so those
-two dropdowns offer no Default.
+defaults, **None**, **No override** and the monitor's **Automatic** already are
+the built-in values, so those three dropdowns offer no Default. For a game,
+**None** and **Automatic** are saved only when the defaults have something else
+to turn off, and go back to Default otherwise.
 
 **Sandbox protections** offers **Separate uid backend** (none, a persistent
 subordinate uid through `newuidmap`, or a transient systemd uid), **Seccomp
@@ -195,7 +197,8 @@ in `env`.
 (`1..255`) apply only when `isolation=microvm`; empty values use the defaults
 (half of host RAM, logical CPUs minus 2). `gpu_dri3` applies only with
 `isolation=vtest` and split display, and overrides `SANDBOX_GPU_DRI3` the way
-the protection settings below override theirs. See [Virtualized
+the protection settings below override theirs; unset, the window's **Default**
+names the value that applies. See [Virtualized
 GPU](advanced-isolation.md#virtualized-gpu) and
 [MicroVM](advanced-isolation.md#microvm). `dotnet` applies only to a native
 program recognised as needing a .NET runtime. `with_proton` applies only when

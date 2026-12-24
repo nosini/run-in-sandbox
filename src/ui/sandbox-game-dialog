@@ -25,6 +25,7 @@ SECURITY_CHOICES = {
                        ("allowlist", "Allowlist — also block calls outside the allowed list")],
     "seccomp": [("enforce", "Enforce — refuse blocked calls"),
                 ("log", "Log only — allow calls and request audit logging")],
+    "gpu_dri3": [("0", "Off"), ("1", "On — faster, but gives the game more to attack")],
 }
 
 
@@ -61,7 +62,6 @@ PLAIN = {
     "net": None,
     "mangohud": "mangohud_controls",
     "hdr": "hdr_controls",
-    "gpu_dri3": "gpu_dri3_controls",
     "vm_memory": "microvm_controls",
     "vm_cpus": "microvm_controls",
     "mod_loaders": "proton_controls",
@@ -127,12 +127,14 @@ def file_choice(key, values):
         return value or "auto"
     if key == "discord":
         return value if value in ("off", "detect", "full") else "off"
+    if key == "primary_monitor":
+        return value if re.fullmatch(r"[A-Za-z0-9._-]+", value) else ""
     return value
 
 
 # The variable each protection choice overrides; unset everywhere, it decides.
 SECURITY_VARIABLES = {"separate_uid": "SANDBOX_SEPARATE_UID", "seccomp_policy": "SANDBOX_SECCOMP_POLICY",
-                      "seccomp": "SANDBOX_SECCOMP"}
+                      "seccomp": "SANDBOX_SECCOMP", "gpu_dri3": "SANDBOX_GPU_DRI3"}
 
 
 def environment_choice(key, value):
@@ -141,6 +143,8 @@ def environment_choice(key, value):
         return value if value in ("1", "systemd") else "0"
     if key == "seccomp":
         return "log" if value == "log" else "enforce"
+    if key == "gpu_dri3":
+        return value if value in ("0", "1") else None
     return value if value in ("denylist", "allowlist") else None
 
 
@@ -345,8 +349,6 @@ def folders_error(text):
 def plain_settings(values):
     """One settings file's plain values, with the built-in value for absent keys.
     Folders are kept one per line, as they are edited."""
-    # Unset, sandbox-game goes by the variable; the switch shows what it does.
-    values = {"gpu_dri3": os.environ.get("SANDBOX_GPU_DRI3", ""), **values}
     return {key: ("1" if values.get(key) == "1" else "0") if key in PLAIN_BOOLEAN
             else folders_lines(values.get(key, "")) if key == "ro_folders"
             else values.get(key, "") for key in PLAIN}
@@ -631,7 +633,8 @@ class Preferences:
             return environment_choice(key, os.environ[variable]), "from " + variable
         if key == "separate_uid" and self.security_scope == "game" and self.uid_backend in ("1", "systemd"):
             return self.uid_backend, "this sandbox's current backend"
-        return {"separate_uid": "0", "seccomp_policy": "denylist", "seccomp": "enforce"}[key], "built-in"
+        return {"separate_uid": "0", "seccomp_policy": "denylist", "seccomp": "enforce",
+                "gpu_dri3": "0"}[key], "built-in"
 
     def security_choices(self, key):
         value, source = self.security_default(key)
@@ -666,6 +669,12 @@ class Preferences:
                 own.pop(name, None)
         own.update({key: value for key, value in result.items()
                     if any(key in names for names in INHERITED.values())})
+        # An empty choice the defaults have nothing for is not written: the
+        # game goes on following them, and the window says so.
+        for key in ("with_proton", "primary_monitor"):
+            if own.get(key) == "" and not (self.scope == "game" and self.files.get("all", {}).get(key)):
+                own.pop(key)
+                self.inherit[key] = self.offers_default(key)
         # The other keys as prefs_save wrote them, so a later clear or a
         # defaults refresh reads back what the file now holds: a hidden key
         # keeps its file's value, an empty protection choice goes back to
@@ -783,8 +792,11 @@ class Preferences:
 
     @property
     def gpu_dri3_controls(self):
-        """Only split display's X11 windows, under the virtualized GPU."""
-        return self.split_controls and self.values.get("isolation") == "vtest"
+        """Only split display's X11 windows, under the virtualized GPU; and a
+        saved value that is none, which no game starts with, to replace it."""
+        return self.security_controls and (
+            self.split_controls and self.values.get("isolation") == "vtest"
+            or self.values["gpu_dri3"] not in ("", *(value for value, _ in SECURITY_CHOICES["gpu_dri3"])))
 
     @property
     def primary_monitor_controls(self):
@@ -867,7 +879,8 @@ class Preferences:
         if self.require_controls:
             result["require"] = self.values["require"]
         if self.security_controls:
-            result.update({key: self.values[key] for key in SECURITY_CHOICES})
+            result.update({key: self.values[key] for key in SECURITY_CHOICES
+                           if key != "gpu_dri3" or self.gpu_dri3_controls})
         if self.uses_gamescope:
             # Only these controls are editable here. The persistence layer
             # preserves the destination scope's remaining arguments.
@@ -1159,9 +1172,8 @@ class Dialog:
         self.choice("primary_monitor", "Main monitor for Wayland windows (needs a Proton that supports it, such as GE-Proton)",
                     [("", "Automatic"), *connected_monitors()])
         self.choice("isolation", "Isolation", ISOLATION_CHOICES)
-        self.switch("gpu_dri3", "X11 windows can use the GPU too (faster, but gives the game more to attack)",
-                    self.state.values["gpu_dri3"] == "1",
-                    lambda widget, *_: self.set_value("gpu_dri3", "1" if widget.get_active() else "0"))
+        self.dropdown("gpu_dri3", "X11 windows can use the GPU too", self.state.security_choices("gpu_dri3"),
+                      self.state.values["gpu_dri3"], lambda *_: self.set_value("gpu_dri3", self.selected("gpu_dri3")))
         self.entry("vm_memory", "MicroVM memory (optional)", self.state.values.get("vm_memory", ""),
                    "Default: half of host RAM (e.g. 16G or 8192M)")
         self.entry("vm_cpus", "MicroVM vCPUs (optional)", self.state.values.get("vm_cpus", ""),
