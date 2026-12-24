@@ -788,7 +788,8 @@ class Preferences:
 
     @property
     def primary_monitor_controls(self):
-        """Wine's Wayland driver, drawing on the desktop itself."""
+        """Wine's Wayland driver, drawing on the desktop itself. Split
+        display's X11 windows go where the desktop puts them."""
         return self.proton_controls and self.display in ("wayland", "wayland-x11")
 
     @property
@@ -1155,7 +1156,7 @@ class Dialog:
         self.switch("hdr", "HDR, for games that offer it (turn it on in the desktop's display settings too)",
                     self.state.values["hdr"] == "1",
                     lambda widget, *_: self.set_value("hdr", "1" if widget.get_active() else "0"))
-        self.choice("primary_monitor", "Main monitor for the game (needs a Proton that supports it, such as GE-Proton)",
+        self.choice("primary_monitor", "Main monitor for Wayland windows (needs a Proton that supports it, such as GE-Proton)",
                     [("", "Automatic"), *connected_monitors()])
         self.choice("isolation", "Isolation", ISOLATION_CHOICES)
         self.switch("gpu_dri3", "X11 windows can use the GPU too (faster, but gives the game more to attack)",

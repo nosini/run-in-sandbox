@@ -127,11 +127,15 @@ installers such as Microsoft's WebView2 setup then fail to connect.
 ## Choosing the monitor
 
 In native Wayland, Wine takes the monitor at the desktop's top left corner for
-the main one, and some games always go fullscreen there. **Main monitor for the
-game** in the preferences picks another. It sets `WAYLANDDRV_PRIMARY_MONITOR` to
-the monitor's connector name, such as `DP-1`, which only some runners read,
-GE-Proton among them. The name belongs to the port: after plugging the monitor in
-elsewhere, choose it again.
+the main one, and some games always go fullscreen there. **Main monitor for
+Wayland windows** in the preferences picks another. It sets
+`WAYLANDDRV_PRIMARY_MONITOR` to the monitor's connector name, such as `DP-1`,
+which only some runners read, GE-Proton among them. The name belongs to the port:
+after plugging the monitor in elsewhere, choose it again.
+
+It does not move X11 windows. In split display that means the game follows the
+choice, while the desktop places a launcher on X11: GNOME, for example, opened
+one on the main monitor from its own display settings.
 
 On the command line:
 

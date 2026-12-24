@@ -37,9 +37,9 @@ hosts entries; see [Network](isolation.md#network). **Folders** lists folders
 the game can read, one per line, with **Add folder…** to pick one; see [Folders
 a game can read](isolation.md#folders-a-game-can-read). Choosing gamescope shows
 resolution and fullscreen controls inline. Split display also offers **Private
-X11 backend**: gamescope or satellite. **Main monitor for the game**, for Windows
-games in native Wayland or split display, lists the connected monitors; see
-[Choosing the monitor](proton.md#choosing-the-monitor).
+X11 backend**: gamescope or satellite. **Main monitor for Wayland windows**, for
+Windows games in native Wayland or split display, lists the connected monitors;
+see [Choosing the monitor](proton.md#choosing-the-monitor).
 
 **Isolation** chooses what stands between the game and the graphics driver:
 **Bubblewrap**, with the GPU used directly (the default); **Bubblewrap with
@@ -184,8 +184,9 @@ fragments may contain spaces.
 when launching from the file manager.
 
 `primary_monitor` is a connector name, or empty for the runner's own choice, and
-applies only to Windows games with `wayland=1`. It sets
-`WAYLANDDRV_PRIMARY_MONITOR` and wins over the same variable in `env`.
+applies only to Windows games with `wayland=1`, and there not to split display's
+X11 windows. It sets `WAYLANDDRV_PRIMARY_MONITOR` and wins over the same variable
+in `env`.
 
 `hdr` does nothing with `host_x11=1`. `isolation=vtest` (or legacy
 `virtual_gpu=1`) and `isolation=microvm` do not start with `host_x11=1`;
