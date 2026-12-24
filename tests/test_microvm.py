@@ -207,6 +207,10 @@ class ControlSeqpacketBridgeTests(unittest.TestCase):
         rs_end.send(b"CTX_OK")
         self.assertEqual(vmm_end.recv(1024), b"CTX_OK")
 
+        # A message is counted just after it is passed on.
+        deadline = time.monotonic() + 5
+        while bridge.stats()[1] < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
         v2r, r2v, fds_fwd, closed = bridge.stats()
         self.assertEqual((v2r, r2v, fds_fwd, closed), (1, 1, 1, False))
 
@@ -818,7 +822,7 @@ class GuestAgentAndAttachTests(unittest.TestCase):
         payload = json.dumps(req).encode("utf-8")
         s.sendall(struct.pack("!BI", 0x01, len(payload)) + payload)
         deadline = time.monotonic() + 5.0
-        while not pidfile.is_file() and time.monotonic() < deadline:
+        while not (pidfile.is_file() and pidfile.read_text()) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertTrue(pidfile.is_file(), "attached pipe command did not start")
         child_pid = int(pidfile.read_text().strip())

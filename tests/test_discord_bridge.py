@@ -1372,7 +1372,8 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(parsed.get("evt"), "READY")
             extras.append(extra)
         fifth = TestClient(listen_path)
-        fifth.send(bridge.OP_HANDSHAKE, {"v": 1, "client_id": CLIENT_ID})
+        with contextlib.suppress(BrokenPipeError):      # may be refused by now
+            fifth.send(bridge.OP_HANDSHAKE, {"v": 1, "client_id": CLIENT_ID})
         fifth.expect_eof(timeout=5)
         fifth.close()
         for extra in extras:

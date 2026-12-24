@@ -790,7 +790,8 @@ def tick():
             manager.library.start = start
             manager.play.emit("clicked")
         elif stage == 5:
-            if not calls:
+            # Started, and the window told so: until then its buttons are off.
+            if not calls or manager.selected["name"] in manager.pending:
                 return True
             assert len(calls) == 1
             opened = []

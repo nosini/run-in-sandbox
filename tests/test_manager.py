@@ -415,7 +415,8 @@ esac
         thread = threading.Thread(target=download)
         thread.start()
         for _ in range(100):
-            if (self.home / "pid").is_file() and library.download_processes:
+            if ((self.home / "pid").is_file() and (self.home / "pid").read_text()
+                    and library.download_processes):
                 break
             time.sleep(0.05)
         pid = int((self.home / "pid").read_text())

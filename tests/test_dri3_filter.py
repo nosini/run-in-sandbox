@@ -20,6 +20,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import paths  # noqa: E402,F401  (takes the user's settings out of the environment)
+
 ROOT = Path(__file__).resolve().parents[1]
 FILTER = ROOT / "virtual-gpu/xwayland-dri3-filter"
 DRI3, BIG = 149, 133

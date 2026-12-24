@@ -378,7 +378,8 @@ class GetRuntimeTests(unittest.TestCase):
         bin_dir.mkdir()
         for folder in ("/bin", "/usr/bin"):
             for entry in os.listdir(folder):
-                if not entry.startswith(names) and not (bin_dir / entry).exists():
+                # lexists: a link there may lead nowhere.
+                if not entry.startswith(names) and not os.path.lexists(bin_dir / entry):
                     (bin_dir / entry).symlink_to(Path(folder) / entry)
         return bin_dir
 

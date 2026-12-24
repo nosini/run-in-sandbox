@@ -30,7 +30,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from paths import repo_path
+from paths import drop_settings, repo_path
 VIRTIO_ICD = f"/usr/share/vulkan/icd.d/virtio_icd.{os.uname().machine}.json"
 # Stands in for bwrap: prints the game's arguments for the test to read. The
 # virtualized GPU's render server has a bwrap of its own, which no container
@@ -447,6 +447,12 @@ class HostPythonTests(unittest.TestCase):
                    for match in cls.PYTHON.finditer(line)):
                 found.append((number, stripped))
         return found
+
+    def test_the_users_settings_stay_out_of_the_tests(self):
+        env = {"SANDBOX_SEPARATE_UID": "systemd", "XDG_DATA_HOME": "/x", "PROTON_DIR": "/x",
+               "SANDBOX_TEST_TMPDIR": "/x", "PATH": "/x", "XDG_RUNTIME_DIR": "/x"}
+        drop_settings(env)
+        self.assertEqual(sorted(env), ["PATH", "SANDBOX_TEST_TMPDIR", "XDG_RUNTIME_DIR"])
 
     def test_every_python3_run_is_isolated(self):
         names = set()
@@ -866,6 +872,14 @@ subprocess.Popen(child_argv)
         self.assertNotEqual(result.returncode, 0)
 
 
+def command_line(pid):
+    """A process's command line, empty for one that has just ended."""
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return b""
+
+
 class SecurityTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="sandbox-game-test-",
@@ -886,10 +900,6 @@ class SecurityTests(unittest.TestCase):
                     "XDG_RUNTIME_DIR": str(self.runtime),
                     "XDG_CONFIG_HOME": str(self.home / ".config"),
                     "REVIEW_SECRET": "must-not-leak"}
-        for key in ("MANGOHUD", "PROTON_DIR", "MKXP_DIR", "KAWARIKI_DIR", "PGMMV_DIR", "NWJS_DIR",
-                    "SANDBOX_DIALOG", "XDG_DATA_HOME",
-                    "SANDBOX_GPU_CARD", "DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64"):
-            self.env.pop(key, None)
         self.sandbox_game = repo_path("sandbox-game")
         self.virtio_icd = VIRTIO_ICD
         # A tools folder of the test's own, never the real one.
@@ -1594,10 +1604,10 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         # environment: the outer bwrap's child, read from out here.
         # (Started from our namespace; under a uid of its own it runs in another.)
         def bwrap(p):
-            return (p / "cmdline").read_bytes().split(b"\0")[0].endswith(b"bwrap")
+            return command_line(p.name).split(b"\0")[0].endswith(b"bwrap")
         outer = next(p for p in Path("/proc").glob("[0-9]*")
                      if bwrap(p)
-                     and f"game-sandboxes/{name}/home".encode() in (p / "cmdline").read_bytes()
+                     and f"game-sandboxes/{name}/home".encode() in command_line(p.name)
                      and os.path.samestat(
                          os.stat(Path("/proc", (p / "stat").read_text().rsplit(")", 1)[1].split()[1],
                                       "ns", "user")),
@@ -1717,7 +1727,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.addCleanup(target.wait)
         self.addCleanup(target.terminate)
         for _ in range(100):
-            if (home / "verdict").exists():
+            if (home / "verdict").exists() and (home / "verdict").read_text():
                 break
             time.sleep(0.1)
         self.assertEqual((home / "verdict").read_text(), "refused",
@@ -1793,8 +1803,14 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         probe = re.sub(r"\n    wine\)\n.*?;;\n", '\n    wine) env | grep -E "^WINE" | sort ;;\n',
                        inner, flags=re.S)
         self.assertNotEqual(probe, inner)
+        # In a sandbox there is no other wineserver to find. Out here there
+        # may be: only this test's own counts.
+        pgrep = self.base / "bin" / "pgrep"
+        pgrep.parent.mkdir(exist_ok=True)
+        pgrep.write_text(f'#!/bin/sh\nexec /usr/bin/pgrep -P {os.getpid()} "$@"\n')
+        pgrep.chmod(0o755)
         result = subprocess.run(["/bin/bash", "-c", probe, "sandbox-attach", "wine", "x.exe"],
-                                env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True,
+                                env={"PATH": f"{pgrep.parent}:/usr/bin:/bin"}, capture_output=True, text=True,
                                 timeout=10)
         self.assertNotIn("not a valid identifier", result.stderr)
         self.assertEqual(result.stdout.splitlines(),
@@ -1802,9 +1818,9 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
 
     def test_malformed_attach_requests_leave_the_sandbox_running(self):
         name = "malformed-" + self.base.name
-        proc = self.launch_named(name, "/bin/sh", "-c", "echo ready; exec sleep 30")
+        proc = self.launch_named(name, "/bin/sh", "-c", "echo ready; exec sleep 30.75")
         game = next(p for p in os.listdir("/proc") if p.isdigit() and
-                    Path(f"/proc/{p}/cmdline").read_bytes() == b"sleep\x0030\x00" and
+                    command_line(p) == b"sleep\x0030.75\x00" and
                     os.path.exists(f"/proc/{p}/root/run/sandbox-attach/socket"))
         for request in (b"[]", b'{"argv": "true"}', b'{"argv": ["true"], "env": []}',
                         b'{"argv": ["true"], "terminal": true, "size": [70000, 1]}',
@@ -1834,11 +1850,12 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
             "    path = '/run/sandbox-attach/' + name\n"
             "    s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
             "    s.connect(path)\n"
-            "    socket.send_fds(s, [json.dumps({'argv': ['touch', '/game/started']}).encode()],\n"
-            "                    [0, 1, 2])\n"
+            # The refusal may come before or after the request is sent.
             "    try:\n"
+            "        socket.send_fds(s, [json.dumps({'argv': ['touch', '/game/started']}).encode()],\n"
+            "                        [0, 1, 2])\n"
             "        print(name, 'answer', s.recv(100))\n"
-            "    except ConnectionResetError:\n"
+            "    except (BrokenPipeError, ConnectionResetError):\n"
             "        print(name, 'answer', b'')\n"
             "    try:\n"
             "        os.unlink(path)\n"
@@ -5849,7 +5866,8 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
                     exe = os.readlink(p / "exe")
                 except OSError:
                     continue
-                if os.path.basename(exe) in names:
+                # Another test's game may have the same name.
+                if os.path.basename(exe) in names and exe.startswith(str(self.base)):
                     found.append(exe)
             return found
         proc = subprocess.Popen([str(repo_path("sandbox-game")), "--headless", "--net",
@@ -9481,8 +9499,8 @@ time.sleep(60)
                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.addCleanup(self.end_quietly, proc)
         deadline = time.monotonic() + 5
-        while not ((work / "virgl_test_server.pid").exists()
-                   and (work / "game-bwrap.pid").exists()):
+        pids = [work / "virgl_test_server.pid", work / "game-bwrap.pid"]
+        while not all(pid.exists() and pid.read_text() for pid in pids):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.02)
         srv_pid = int((work / "virgl_test_server.pid").read_text())

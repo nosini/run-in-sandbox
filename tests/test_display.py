@@ -12,6 +12,9 @@ import tempfile
 import threading
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import paths  # noqa: E402,F401  (takes the user's settings out of the environment)
+
 HELPER = Path(__file__).resolve().parents[1] / "src/sandbox-display"
 relay = runpy.run_path(str(HELPER))
 APP_ID = "sandbox-game-Test"

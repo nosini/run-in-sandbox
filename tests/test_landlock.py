@@ -924,7 +924,8 @@ class ClientRelayTests(RunningStarter):
         pidfile = self.base / "writer.pid"
         try:
             client = self.client("socket", [
-                "/bin/sh", "-c", f'(echo $(exec sh -c \'echo $PPID\') > "{pidfile}"; '
+                "/bin/sh", "-c", f'(echo $(exec sh -c \'echo $PPID\') > "{pidfile}.new"; '
+                f'mv "{pidfile}.new" "{pidfile}"; '
                 'while :; do echo spam; sleep 0.05; done) & exit 0'],
                 stdin=subprocess.DEVNULL, stdout=slave, stderr=slave)
         finally:

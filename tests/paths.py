@@ -1,4 +1,5 @@
-"""Canonical repository paths for the test suite."""
+"""Canonical repository paths for the test suite, and a neutral environment."""
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +41,23 @@ FILES = {
     "renpy-release-key.asc": KEYS / "renpy-release-key.asc",
     "get-satellite.sh": SCRIPTS / "get-satellite.sh",
 }
+
+
+# Settings and folders of the user's own, which the tests would hand on to
+# what they start. A test that wants one sets it.
+SETTINGS = {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+            "MANGOHUD", "PROTON_DIR", "MKXP_DIR", "KAWARIKI_DIR", "PGMMV_DIR", "NWJS_DIR",
+            "RENPY_SDK_DIR", "DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64"}
+
+
+def drop_settings(environ):
+    """Take the user's settings out of ENVIRON, all but the tests' own."""
+    for key in list(environ):
+        if key in SETTINGS or (key.startswith("SANDBOX_") and not key.startswith("SANDBOX_TEST_")):
+            del environ[key]
+
+
+drop_settings(os.environ)
 
 
 def repo_path(name):
