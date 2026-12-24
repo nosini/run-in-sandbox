@@ -4868,6 +4868,7 @@ ID_ARGS+=( --ro-bind-data 8 /proc/sys/kernel/random/boot_id )
 # The kernel command line too, which tends to name the root filesystem by
 # UUID, and /proc/modules, the driver list /sys/module is hidden for.
 : > "$CAP/.empty"
+ID_FILES=()
 for f in /proc/cmdline /proc/modules \
          /sys/class/net/*/address /sys/class/ieee80211/*/macaddress \
          /sys/class/ieee80211/*/addresses /sys/class/bluetooth/*/address \
@@ -4884,14 +4885,19 @@ for f in /proc/cmdline /proc/modules \
          /sys/block/*/dm/uuid \
          /sys/class/dmi/id/product_uuid /sys/class/dmi/id/*_serial; do
     [ -f "$f" ] && [ -r "$f" ] || continue
-    # -try: a device can go between this and bwrap -- a wireless mouse or
-    # headset reconnecting takes its input and battery entries with it --
-    # and then there is nothing left to cover, where a plain bind would fail
-    # the launch.
-    if target="$(realpath -- "$f" 2>/dev/null)" && [ -n "$target" ]; then
-        ID_ARGS+=( --ro-bind-try "$CAP/.empty" "$target" )
-    fi
+    ID_FILES+=( "$f" )
 done
+# One realpath for all of them: there can be a hundred, and one each took a
+# quarter of the launch. It passes over a file that is gone by now.
+# -try: a device can go between this and bwrap -- a wireless mouse or
+# headset reconnecting takes its input and battery entries with it --
+# and then there is nothing left to cover, where a plain bind would fail
+# the launch.
+if [ "${#ID_FILES[@]}" -gt 0 ]; then
+    while IFS= read -r -d '' target; do
+        ID_ARGS+=( --ro-bind-try "$CAP/.empty" "$target" )
+    done < <(realpath -z -- "${ID_FILES[@]}" 2>/dev/null)
+fi
 
 # ---- network ---------------------------------------------------------------
 # Off unless --net. With it, the sandbox keeps its own network namespace and
