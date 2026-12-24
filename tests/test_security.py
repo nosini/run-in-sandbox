@@ -11444,6 +11444,21 @@ class SystemdBackendTests(unittest.TestCase):
         self.assertEqual((capture / "home" / "attached").stat().st_uid, os.getuid())
         self.cli("--stop", name)
 
+    def test_overlay_paths_are_literal(self):
+        name = "back\\slash \\, comma,colon:"
+        self.home = self.base / name / "home"
+        self.game = self.base / name / "game"
+        for folder in (self.home, self.game):
+            folder.mkdir(parents=True)
+        self.env["HOME"] = str(self.home)
+        (self.game / "asset").write_text("original")
+        script = 'cat /game/asset; printf changed > /game/asset'
+        for expected in ("original", "changed"):
+            result = self.cli("--headless", "--name", "literal", self.game, "/bin/sh", "-ec", script)
+            self.assertEqual(result.stdout, expected)
+        self.assertEqual((self.game / "asset").read_text(), "original")
+        self.assertEqual((self.home / "game-sandboxes/literal/overlay/rw/asset").read_text(), "changed")
+
     def test_sandbox_uid_run_is_just_the_command(self):
         self.run_guest("true")
         name = self.cli("--print-name", self.game).stdout.strip()

@@ -1731,6 +1731,9 @@ def place(delegated):
 def kernel_overlay(mp, lowers, upper, work):
     """overlayfs at MP, set up through descriptors: no commas or colons in a
     path read as anything else. Its errors are in the context's log."""
+    # Even so, it unescapes these two -- not the lower layers -- and would
+    # drop a backslash in a name.
+    upper, work = (path.replace("\\", "\\\\") for path in (upper, work))
     ctx = libc.syscall(SYS_FSOPEN, b"overlay", 1)
     check(-1 if ctx < 0 else 0, "fsopen overlay")
 
