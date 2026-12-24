@@ -25,7 +25,9 @@ UNITDIR = Path('/etc/systemd/system')
 LEGACY_UNITDIR = Path('/usr/local/lib/systemd/system')
 HELPER = Path('/usr/local/libexec/sandbox-game/systemd-render-devices')
 RULE = Path('/etc/udev/rules.d/99-sandbox-game-render.rules')
-DROPIN = Path('/etc/systemd/system/systemd-nsresourced.service.d/50-sandbox-game-overlay.conf')
+# Earlier versions wrote this one. The vendor unit has loaded overlayfs before
+# nsresourced itself since at least 261.4, our minimum; updates remove it.
+OLD_DROPIN = Path('/etc/systemd/system/systemd-nsresourced.service.d/50-sandbox-game-overlay.conf')
 # polkitd checks every delegation call and resolves the caller's groups to
 # do it; through nss-systemd those lookups reached nsresourced's workers too,
 # 13 per call for a user in seven groups, and a worker exits after 64
@@ -40,7 +42,7 @@ SERVICES = ('systemd-nsresourced.service', 'systemd-mountfsd.service')
 RENDER = 'sandbox-game-render-devices.service'
 MOUNT = 'run-sandboxgame-render.mount'
 LEGACY_FILES = (LEGACY_UNITDIR / RENDER, LEGACY_UNITDIR / MOUNT)
-FILES = (HELPER, RULE, DROPIN, POLKIT_DROPIN, UNITDIR / RENDER, UNITDIR / MOUNT, *LEGACY_FILES)
+FILES = (HELPER, RULE, OLD_DROPIN, POLKIT_DROPIN, UNITDIR / RENDER, UNITDIR / MOUNT, *LEGACY_FILES)
 
 
 def require(condition, message):
@@ -230,10 +232,10 @@ def install(values):
     for path in LEGACY_FILES:
         path.unlink(missing_ok=True)
     write(USERS, ''.join(f'{value}\n' for value in allowed).encode())
-    write(DROPIN, b'[Unit]\nRequires=modprobe@overlay.service\nAfter=modprobe@overlay.service\n')
+    OLD_DROPIN.unlink(missing_ok=True)
     write(POLKIT_DROPIN, b'[Service]\nEnvironment=SYSTEMD_BYPASS_USERDB=io.systemd.NamespaceResource\n')
     if selinux:
-        run('restorecon', str(HELPER), str(RULE), str(USERS), str(STATE), str(DROPIN),
+        run('restorecon', str(HELPER), str(RULE), str(USERS), str(STATE),
             str(POLKIT_DROPIN), str(UNITDIR / RENDER), str(UNITDIR / MOUNT))
     run('modprobe', 'overlay')
     run('systemctl', 'daemon-reload')

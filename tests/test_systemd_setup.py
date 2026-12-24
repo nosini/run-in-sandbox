@@ -1711,14 +1711,14 @@ class AdministratorLayoutTests(unittest.TestCase):
         self.legacy = self.root / setup.LEGACY_UNITDIR.relative_to('/')
         self.wanted = self.root / 'etc/systemd/system/multi-user.target.wants' / setup.RENDER
         mapped = {key: self.root / getattr(setup, key).relative_to('/') for key in
-                  ('CONFIG', 'STATE', 'USERS', 'UNITDIR', 'LEGACY_UNITDIR', 'HELPER', 'RULE', 'DROPIN',
+                  ('CONFIG', 'STATE', 'USERS', 'UNITDIR', 'LEGACY_UNITDIR', 'HELPER', 'RULE', 'OLD_DROPIN',
                    'POLKIT_DROPIN')}
         for key, value in mapped.items():
             stack.enter_context(mock.patch.object(setup, key, value))
         legacy_files = (self.legacy / setup.RENDER, self.legacy / setup.MOUNT)
         stack.enter_context(mock.patch.object(setup, 'LEGACY_FILES', legacy_files))
         stack.enter_context(mock.patch.object(setup, 'FILES',
-            (setup.HELPER, setup.RULE, setup.DROPIN, setup.POLKIT_DROPIN,
+            (setup.HELPER, setup.RULE, setup.OLD_DROPIN, setup.POLKIT_DROPIN,
              self.unitdir / setup.RENDER, self.unitdir / setup.MOUNT, *legacy_files)))
         # Exercise real file writes/removal, without root or live services.
         stack.enter_context(mock.patch.object(setup, 'trusted'))
@@ -1746,6 +1746,8 @@ class AdministratorLayoutTests(unittest.TestCase):
         self.legacy.mkdir(parents=True)
         for name in (setup.RENDER, setup.MOUNT):
             shutil.copyfile(setup.SOURCE / name, self.legacy / name)
+        setup.OLD_DROPIN.parent.mkdir(parents=True)
+        setup.OLD_DROPIN.write_text('[Unit]\nAfter=modprobe@overlay.service\n')
         self.wanted.parent.mkdir(parents=True, exist_ok=True)
         self.wanted.symlink_to('/usr/local/lib/systemd/system/' + setup.RENDER)
 
@@ -1797,6 +1799,7 @@ class AdministratorLayoutTests(unittest.TestCase):
         for name in (setup.RENDER, setup.MOUNT):
             self.assertFalse((self.legacy / name).exists())
             self.assertEqual((self.unitdir / name).read_bytes(), (setup.SOURCE / name).read_bytes())
+        self.assertFalse(setup.OLD_DROPIN.exists())
         self.assertIn(b'SYSTEMD_BYPASS_USERDB=io.systemd.NamespaceResource',
                       setup.POLKIT_DROPIN.read_bytes())
         self.commands.assert_any_call('systemctl', 'try-restart', setup.POLKIT)
@@ -1909,7 +1912,7 @@ class DesktopBootCheckScriptTests(unittest.TestCase):
         self.assertIn('copies', matches)
         self.assertIn('devices', matches)
 
-    def test_overlay_dependency_needs_an_exact_token_in_after_and_requires(self):
+    def test_overlay_dependency_needs_an_exact_token_in_after_and_wants(self):
         function = shell_function(self.path, 'nsresourced_waits_for_overlay')
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp) / 'systemctl'
@@ -1917,21 +1920,21 @@ class DesktopBootCheckScriptTests(unittest.TestCase):
                 '#!/bin/bash\n'
                 'case "$*" in\n'
                 '  *"-p After "*) printf "%s\\n" "$AFTER" ;;\n'
-                '  *"-p Requires "*) printf "%s\\n" "$REQUIRES" ;;\n'
+                '  *"-p Wants "*) printf "%s\\n" "$WANTS" ;;\n'
                 'esac\n')
             fake.chmod(0o755)
-            for after, requires, status in (
+            for after, wants, status in (
                     ('modprobe@overlay.service', 'modprobe@overlay.service', 0),
                     ('modprobe@overlay.service', '', 1),
                     ('', 'modprobe@overlay.service', 1),
                     ('xmodprobe@overlay.service', 'modprobe@overlay.service', 1),
                     ('modprobe@overlay.service other.service',
                      'other.service modprobe@overlay.service', 0)):
-                with self.subTest(after=after, requires=requires):
+                with self.subTest(after=after, wants=wants):
                     result = subprocess.run(
                         ['bash', '-c', function + '\nnsresourced_waits_for_overlay'],
                         env={**os.environ, 'PATH': f'{tmp}:{os.environ["PATH"]}',
-                             'AFTER': after, 'REQUIRES': requires},
+                             'AFTER': after, 'WANTS': wants},
                         text=True, capture_output=True)
                     self.assertEqual(result.returncode, status, result.stderr)
 

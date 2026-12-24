@@ -31,9 +31,11 @@ rerun the explicit administrator command to update it.
 
 The installer verifies the packaged managers, workers, shared library and
 vendor units against one source RPM build, installs the service-wide SELinux
-module before socket activation, and loads overlayfs. It installs an overlay
-ordering drop-in, enables the delegation sockets, and installs/enables the
-render helper, dedicated tmpfs mount, service and udev rule. A drop-in for
+module before socket activation, and loads overlayfs. At boot the vendor
+unit loads it before nsresourced starts; updates remove the ordering drop-in
+earlier versions installed. The installer enables the delegation sockets, and
+installs/enables the render helper, dedicated tmpfs mount, service and udev
+rule. A drop-in for
 `polkit.service` sets `SYSTEMD_BYPASS_USERDB=io.systemd.NamespaceResource`,
 so that polkitd's group lookups for each delegation call skip
 systemd-nsresourced: they used up its workers, which then started cold for

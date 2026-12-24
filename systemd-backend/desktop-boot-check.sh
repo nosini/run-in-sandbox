@@ -107,7 +107,7 @@ capture_is_ours() {
 }
 nsresourced_waits_for_overlay() {
     local property value
-    for property in After Requires; do
+    for property in After Wants; do
         value="$(systemctl show systemd-nsresourced.service -p "$property" --value)" \
             || return 1
         case " $value " in

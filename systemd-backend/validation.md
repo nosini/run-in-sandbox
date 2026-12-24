@@ -158,7 +158,7 @@ systemctl status sandbox-game-render-devices.service run-sandboxgame-render.moun
   systemd-nsresourced.socket systemd-mountfsd.socket
 systemctl show sandbox-game-render-devices.service run-sandboxgame-render.mount \
   systemd-user-sessions.service -p Id -p ActiveEnterTimestampMonotonic
-systemctl show systemd-nsresourced.service -p Requires -p After
+systemctl show systemd-nsresourced.service -p Wants -p After
 sudo journalctl -b -u sandbox-game-render-devices.service \
   -u run-sandboxgame-render.mount -u modprobe@overlay.service \
   -u systemd-nsresourced.service -u systemd-mountfsd.service
@@ -209,6 +209,13 @@ names it serves, but userdb applies that filter only to user and group
 records, not to memberships. One launch test still sent nsresourced 87
 membership lookups without the polkit drop-in, against 6 with it, so the
 drop-in stays.
+
+The installer used to add a drop-in ordering nsresourced after overlayfs; the
+vendor unit has `Wants=` and `After=modprobe@overlay.service` itself. On the
+same versions, a boot without the drop-in still loaded overlayfs first, and
+the live backend suite passed (33 tests, the same one skipped). With
+`modprobe@overlay.service` masked for a boot, as a control, the overlay mount
+failed with `EPERM`: the order matters, and the vendor unit provides it.
 
 EGL rendered the expected pixel and received a frame callback with llvmpipe.
 The device report identified software rendering and no render node; hardware
