@@ -8664,6 +8664,9 @@ time.sleep(600)
                                 if a == "/run/sandbox-landlock" and args[i + 1:i + 2] == ["--ls"]]
                 self.assertIn("/run/sandbox-x11", outer)
                 self.assertNotIn("/run/sandbox-x11", inner)
+                # What keeps the game off Xwayland's socket is not optional.
+                self.assertIn(("--require", "unix"), list(zip(inner, inner[1:])))
+                self.assertIn("--unix-connect-where-writable", inner)
                 for node in nodes:
                     self.assertIn(node, outer)
                     self.assertNotIn(node, inner)
@@ -8676,6 +8679,34 @@ time.sleep(600)
         result = self.cli("--virtual-gpu", self.game, "/bin/true", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("invalid SANDBOX_GPU_DRI3", result.stderr)
+
+    def test_dri3_filter_needs_landlocks_unix_socket_right(self):
+        # On a kernel without it, the game could connect to Xwayland's own
+        # socket: the launch is refused, and only where the filter is used.
+        self.venus_stub()
+        scripts = self.base / "old-kernel"
+        shutil.copytree(self.sandbox_game.parent, scripts)
+        landlock = scripts / repo_path("sandbox-landlock").relative_to(
+            repo_path("sandbox-game").parent)
+        if not landlock.exists():
+            landlock = scripts / "sandbox-landlock"
+        source = landlock.read_text()
+        probe = "    has_unix = fd >= 0\n"
+        self.assertEqual(source.count(probe), 1)
+        landlock.write_text(source.replace(probe, "    has_unix = False\n"))
+        self.sandbox_game = scripts / "sandbox-game"
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        self.env["SANDBOX_GPU_DRI3"] = "1"
+        self.addCleanup(self.env.pop, "SANDBOX_GPU_DRI3", None)
+        result = self.cli("--virtual-gpu", "--wayland-x11", "--proton=" + str(proton),
+                          self.game, "/bin/true", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SANDBOX_GPU_DRI3=1 needs Landlock Unix-socket filtering", result.stderr)
+        self.assertNotIn("DRI3", self.cli("--virtual-gpu", self.game, "/bin/true",
+                                          check=False).stderr)
 
     def test_xwayland_no_glamor_strips_glamor_and_passes_shm(self):
         # virtual-gpu/xwayland-no-glamor must strip any -glamor <arg> and

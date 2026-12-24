@@ -234,8 +234,15 @@ a launch and the backend's phases, timed, to standard error (the manager's
   DRI3 does not have, so the server makes the error and sequence numbers stay
   right. A filter in front of the display socket would not do, since the game
   can connect to gamescope's own: the filter takes over the listening sockets,
-  and Xwayland listens on one whose name is unlinked before `listen()`,
-  reachable only through the filter's `O_PATH` descriptor.
+  and Xwayland listens on a private one the filter connects to.
+- Landlock's Unix-socket right (`RESOLVE_UNIX`) is what keeps the game off that
+  private socket, so `SANDBOX_GPU_DRI3=1` is refused without it. Unlinking the
+  name before `listen()` does not replace it: an `O_PATH` descriptor opened
+  between `bind()` and `unlink()` still connects through `/proc/self/fd`, and
+  Landlock does not restrict opening one.
+- Descriptors Xwayland sends must be dma-bufs or on a tmpfs (memfds are), by
+  `fstatfs()`. The file type alone doesn't tell: an eventfd or a pidfd has none,
+  as a dma-buf, and a device node can be on a tmpfs.
 - Checked on an RX 9070 XT, under gamescope and satellite: `DRI3Open` is
   refused, vkcube presents over X11 through Venus without gamescope's Vulkan
   layer or `sw`, and `glxinfo` names Zink on Venus as its renderer with no

@@ -271,11 +271,13 @@ SANDBOX_GPU_DRI3=1 sandbox-game --virtual-gpu --wayland-x11 --proton ~/Games/Som
 
 Xwayland then keeps glamor and DRI3, behind a filter that every X11 program's
 connection goes through. The filter refuses the one request that hands out a
-render node, `DRI3Open`, and disconnects a program that would be sent any
-device's descriptor. The game's own connection to the GPU stays the render
-server's socket. 64-bit X11 OpenGL programs can use the GPU through it as well:
-with DRI3 there, Mesa runs OpenGL on top of Vulkan (Zink) instead of drawing on
-the CPU.
+render node, `DRI3Open`, and disconnects a program that would be sent a
+descriptor of anything but a buffer or shared memory. The kernel must support
+Landlock's restriction of Unix sockets, or the launch is refused: without it, a
+game could connect to Xwayland around the filter. The game's own connection to
+the GPU stays the render server's socket. 64-bit X11 OpenGL programs can use the
+GPU through it as well: with DRI3 there, Mesa runs OpenGL on top of Vulkan
+(Zink) instead of drawing on the CPU.
 
 It is off unless set, because it gives a game more to attack. X11 programs'
 drawing then runs through the GPU driver inside Xwayland, which is outside the

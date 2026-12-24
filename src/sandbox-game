@@ -2388,6 +2388,12 @@ if [ "$VENUS" = 1 ]; then
     [ "$_venus_abi" -ge 6 ] || {
         echo "--virtual-gpu needs Landlock ABI 6 (Linux 6.12) for scoped signals; this kernel has $_venus_abi" >&2
         exit 1; }
+    # Without it the game could connect to Xwayland's own socket, around the
+    # filter, through a descriptor opened while that socket had a name.
+    [ "$GPU_DRI3" = 0 ] || python3 -I "$(helper sandbox-landlock)" --has-unix-connect 2>/dev/null || {
+        echo "SANDBOX_GPU_DRI3=1 needs Landlock Unix-socket filtering, which this kernel lacks:" >&2
+        echo "without it the game could go around the filter on DRI3" >&2
+        exit 1; }
 fi
 if [ "$MICROVM" = 1 ]; then
     [ "$HOST_X11" = 0 ] || {
@@ -4617,7 +4623,8 @@ fi
 # In split display, SANDBOX_GPU_DRI3=1 puts virtual-gpu/xwayland-dri3-filter
 # there instead: glamor and DRI3 stay, for X11 Vulkan programs to present GPU
 # buffers with, and only Open is refused. Xwayland then needs the render nodes
-# in the outer domain, under satellite too.
+# in the outer domain, under satellite too, and the kernel Landlock's right for
+# Unix sockets, which keeps the game off the socket behind the filter.
 VENUS_BWRAP=(); VENUS_ENV=(); VENUS_LAUNCH=()
 if [ "$VENUS" = 1 ]; then
     [ -e "$VIRTIO_ICD" ] || {
@@ -6304,8 +6311,8 @@ done
 # sandbox's root, which no rule lets the game change, so it can neither
 # remove those sockets nor put one of its own in their place.
 BWRAP+=( --ro-bind "$LANDLOCK" /run/sandbox-landlock --perms 0700 --dir /run/sandbox-attach )
-# Satellite's Wayland socket, and the DRI3 filter's socket for Xwayland while
-# it still has a name: writable to the outer domain alone.
+# Satellite's Wayland socket, and the DRI3 filter's for Xwayland: the outer
+# domain alone may write here, and so connect to them.
 if [ "$X11_BACKEND" = satellite ] || [ "$GPU_DRI3" = 1 ]; then
     BWRAP+=( --perms 0700 --dir /run/sandbox-x11 )
 fi
@@ -6318,7 +6325,7 @@ if [ "$OUTER_DISPLAY" = 1 ]; then
     # sandbox-landlock to make the sockets there before restricting itself.
     INNER_DISPLAY_RULES=(); INNER_DISPLAY_ENV=(); GS_START=( -- "${GS_CMD[@]}" -- )
     INNER_REQUIRE=()
-    ! required private-display || INNER_REQUIRE=( --require unix )
+    if required private-display || [ "$GPU_DRI3" = 1 ]; then INNER_REQUIRE=( --require unix ); fi
     if [ "$WAYLAND_X11" = 1 ]; then
         # The game draws on the desktop, so the X11 server goes beside it,
         # not above: closing gamescope's window would end the game with it.

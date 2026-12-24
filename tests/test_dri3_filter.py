@@ -3,11 +3,13 @@ through, and the script end to end around a stand-in Xwayland. No X server or
 GPU: the stand-in speaks just enough X11, and hands out a descriptor of
 /dev/null where a real one would hand out its render node."""
 import array
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
 import os
 import random
+import resource
 import socket
 import struct
 import subprocess
@@ -16,6 +18,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 FILTER = ROOT / "virtual-gpu/xwayland-dri3-filter"
@@ -101,18 +104,43 @@ class RequestsTest(unittest.TestCase):
         requests = dri3.Requests(None, None)
         self.assertEqual(requests.filter(setup() + OPEN), setup() + OPEN)
 
-    def test_descriptors_of_devices_sockets_and_folders_are_refused(self):
+    def test_only_descriptors_of_buffers_and_shared_memory_pass(self):
         memfd = os.memfd_create("buffer")
-        event = os.eventfd(0)           # has no file type, as a dma-buf
-        null = os.open("/dev/null", os.O_RDWR)
-        folder = os.open("/", os.O_RDONLY)
+        # An eventfd and a pidfd have no file type, as a dma-buf; the files are
+        # plain ones, as shared memory. /dev is a tmpfs, which memfds are on.
+        others = {"eventfd": os.eventfd(0), "pidfd": os.pidfd_open(os.getpid())}
+        for path in ("/dev/null", "/dev", "/", "/proc/self/maps"):
+            others[path] = os.open(path, os.O_RDONLY)
         pair = socket.socketpair()
-        self.addCleanup(lambda: ([os.close(fd) for fd in (memfd, event, null, folder)],
+        self.addCleanup(lambda: ([os.close(fd) for fd in (memfd, *others.values())],
                                  [sock.close() for sock in pair]))
-        dri3.check_descriptors([memfd, event])
-        for fd in (null, folder, pair[0].fileno()):
-            with self.assertRaises(dri3.Refused):
+        others["socket"] = os.dup(pair[0].fileno())
+        dri3.check_descriptors([memfd])
+        for name, fd in others.items():
+            with self.subTest(name), self.assertRaises(dri3.Refused):
                 dri3.check_descriptors([memfd, fd])
+        # Not the file system alone: a device node can be on one that passes.
+        for magic in (dri3.TMPFS_MAGIC, dri3.DMA_BUF_MAGIC):
+            with mock.patch.object(dri3, "filesystem", return_value=magic), \
+                    self.assertRaises(dri3.Refused):
+                dri3.check_descriptors([others["/dev/null"]])
+
+    def test_dma_bufs_pass(self):
+        try:
+            device = os.open("/dev/udmabuf", os.O_RDWR | os.O_CLOEXEC)
+        except OSError as e:
+            self.skipTest(f"/dev/udmabuf: {e.strerror}")
+        self.addCleanup(os.close, device)
+        memfd = os.memfd_create("buffer", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        self.addCleanup(os.close, memfd)
+        size = resource.getpagesize()
+        os.ftruncate(memfd, size)
+        fcntl.fcntl(memfd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK)
+        udmabuf_create = 0x40187542
+        buffer = fcntl.ioctl(device, udmabuf_create,
+                             bytearray(struct.pack("=IIQQ", memfd, 1, 0, size)))
+        self.addCleanup(os.close, buffer)
+        dri3.check_descriptors([buffer])
 
     def test_arguments(self):
         self.assertEqual(
@@ -128,11 +156,53 @@ class RequestsTest(unittest.TestCase):
                 dri3.parse([":0", *args])
 
 
+class FilterTest(unittest.TestCase):
+    def test_a_link_that_fails_half_way_leaves_nothing_behind(self):
+        owner = dri3.Filter([], None, None)
+        self.addCleanup(owner.sel.close)
+        ends = [*socket.socketpair(), *socket.socketpair()]
+        for sock in ends:
+            self.addCleanup(sock.close)
+        register, seen = owner.sel.register, []
+
+        def second_fails(*args):
+            seen.append(args)
+            if len(seen) == 2:
+                raise OSError(dri3.errno.ENOSPC, "no more watches")
+            return register(*args)
+
+        with mock.patch.object(owner.sel, "register", second_fails), \
+                self.assertRaises(OSError):
+            dri3.Link(owner, ends[0], ends[2])
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(owner.sel.get_map()), 0)
+        self.assertEqual((ends[0].fileno(), ends[2].fileno()), (-1, -1))
+        self.assertFalse(owner.accepting)
+
+    def test_a_server_that_takes_no_clients_holds_nobody_up(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as server:
+            server.bind(folder + "/server")
+            server.listen(0)
+            target = os.open(folder + "/server", os.O_PATH)
+            self.addCleanup(os.close, target)
+            owner = dri3.Filter([], target, None)
+            self.addCleanup(owner.sel.close)
+            waiting = []
+            self.addCleanup(lambda: [sock.close() for sock in waiting])
+            started = time.monotonic()
+            with self.assertRaises(BlockingIOError):
+                for _ in range(10):
+                    waiting.append(owner.connect(0))
+            self.assertTrue(waiting)
+            self.assertLess(time.monotonic() - started, 5)
+
+
 # Takes the filter's own socket from its arguments. Every client gets setup,
 # QueryExtension, NoOperation, GetInputFocus and DRI3; anything else, or a
 # request number DRI3 does not have, gets BadRequest. DRI3Open and NoOperation
 # with data 1 answer with a descriptor: /dev/null, a character device. With
-# -terminate it ends when its last client leaves, as Xwayland does.
+# -terminate it ends when its last client leaves, as Xwayland does. An event
+# longer than 32 bytes comes before each answer to QueryExtension.
 XWAYLAND = r'''
 import array, json, os, socket, struct, sys, threading
 base = os.environ["TEST_BASE"]
@@ -166,6 +236,7 @@ def talk(sock):
         if major == 98:
             name = body[4:4 + struct.unpack("=H", body[:2])[0]]
             code = {b"DRI3": 149, b"BIG-REQUESTS": 133}[name]
+            sock.sendall(struct.pack("=BxHI24x", 35, seq, 2) + b"\1" * 8)
             sock.sendall(struct.pack("=BxHIBB22x", 1, seq, 0, 1, code))
         elif (major, minor) in ((149, 1), (127, 1)):
             fd = os.open("/dev/null", os.O_RDWR)
@@ -200,7 +271,7 @@ class ProcessTest(unittest.TestCase):
         self.log = open(self.base / "log", "w+")
         self.addCleanup(self.log.close)
 
-    def start(self, *args):
+    def start(self, *args, limits=None):
         display = socket.socket(socket.AF_UNIX)
         display.bind(str(self.base / "display"))
         display.listen(8)
@@ -209,7 +280,8 @@ class ProcessTest(unittest.TestCase):
             [sys.executable, "-I", str(self.script), ":7", "-rootless",
              "-listenfd", str(display.fileno()), *args],
             pass_fds=[display.fileno()], stderr=self.log, stdin=subprocess.DEVNULL,
-            env={"TEST_BASE": str(self.base), "PATH": "/usr/bin:/bin"})
+            env={"TEST_BASE": str(self.base), "PATH": "/usr/bin:/bin"},
+            preexec_fn=limits and (lambda: resource.setrlimit(resource.RLIMIT_NOFILE, limits)))
         display.close()
         self.addCleanup(self.process.wait)
         self.addCleanup(self.process.kill)
@@ -253,10 +325,10 @@ class ProcessTest(unittest.TestCase):
         other.sendall(struct.pack("=BBH", 43, 0, 1))
         self.assertEqual(self.read(other, 32)[0][0], 1)
         self.log.seek(0)
-        self.assertIn("a device, socket or folder", self.log.read())
+        self.assertIn("neither a buffer nor shared memory", self.log.read())
 
-        # Xwayland is the process that was started, listens on the filter's
-        # socket alone, and that socket has no name left to connect to.
+        # Xwayland is the process that was started, and listens on the
+        # filter's socket alone.
         started = json.loads((self.base / "started").read_text())
         self.assertEqual(started["pid"], self.process.pid)
         self.assertEqual(started["args"][:3], [":7", "-rootless", "-listenfd"])
@@ -277,6 +349,52 @@ class ProcessTest(unittest.TestCase):
         # And it is gone by then: the client is the last.
         sock.close()
         self.assertEqual(self.process.wait(10), 0)
+
+    def filter_pid(self):
+        children = Path(f"/proc/{self.process.pid}/task/{self.process.pid}/children")
+        return int(children.read_text().split()[0])
+
+    def test_the_soft_limit_on_descriptors_does_not_limit_clients(self):
+        # Two descriptors a client, so the soft limit would allow 16 or so.
+        self.start(limits=(40, 4096))
+        for _ in range(25):
+            self.connect()
+        # Xwayland keeps the limit it was given.
+        self.assertEqual(resource.prlimit(self.process.pid, resource.RLIMIT_NOFILE), (40, 4096))
+        self.assertEqual(resource.prlimit(self.filter_pid(), resource.RLIMIT_NOFILE), (4096, 4096))
+
+    def test_out_of_descriptors_it_waits_and_goes_on(self):
+        # Whether the client's or the server's descriptor is the one too many
+        # depends on how many are open, so with an even and an odd limit.
+        for limit in (40, 41):
+            with self.subTest(limit=limit):
+                self.start(limits=(limit, limit))
+                clients = [self.connect()]
+                pid = self.filter_pid()
+                for _ in range(24):
+                    sock = socket.socket(socket.AF_UNIX)
+                    self.addCleanup(sock.close)
+                    sock.setblocking(False)
+                    try:
+                        sock.connect(str(self.base / "display"))
+                    except BlockingIOError:     # nobody takes them any more
+                        break
+                    clients.append(sock)
+                    time.sleep(0.01)
+
+                def used():
+                    fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+                    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+                before = used()
+                time.sleep(1.5)
+                self.assertLess(used() - before, 0.5)
+                for sock in clients:
+                    sock.close()
+                self.connect()
+                self.process.kill()
+                self.process.wait()
+                (self.base / "display").unlink()
 
     def test_filter_ends_with_xwayland(self):
         self.start()
