@@ -40,7 +40,7 @@ out="$("$SUP" "${GPU_ARGS[@]}" -- /bin/sh -c '
     # Verify guest cannot see host /home or /root contents
     test ! -e /root/.ssh
     # Verify loopback works while external network is unreachable
-    python3 -c "
+    python3 -I -c "
 import errno, socket
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 try:
@@ -211,7 +211,7 @@ if [ -n "$SOMMELIER" ] && command -v weston >/dev/null; then
             # Verify RLIMIT_NOFILE was raised well above default 1024
             nof=$(ulimit -n)
             test "$nof" -ge 65536
-            python3 -c "
+            python3 -I -c "
 import socket, struct
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(\"/tmp/.X11-unix/X0\")
@@ -223,7 +223,7 @@ print(\"X11_SETUP_OK\")
 "
             # wl_output.release must not cost the client its connection: libdecor
             # sends it when a compositor (gamescope) lacks wl_subcompositor.
-            python3 -c "
+            python3 -I -c "
 import os, socket, struct
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(10)

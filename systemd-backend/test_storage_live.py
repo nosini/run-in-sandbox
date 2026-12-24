@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
 """Root controller for disposable filesystem tests on a dedicated VM.
 
 Uses fresh loop images and a tmpfs, runs the real launcher tests as the given
@@ -103,7 +103,7 @@ def main():
             mountpoint.chmod(0o755)
             foreign = foreign_game(mountpoint)
             env = {**os.environ, 'HOME': account.pw_dir}
-            command = [sys.executable, '-m', 'unittest', 'discover', '-s', str(checkout / 'tests'),
+            command = [sys.executable, '-I', '-m', 'unittest', 'discover', '-s', str(checkout / 'tests'),
                        '-p', 'test_security.py', '-v']
             for test in TESTS:
                 command += ['-k', 'SystemdBackendTests.' + test]

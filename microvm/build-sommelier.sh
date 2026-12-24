@@ -16,7 +16,7 @@ for tool in git meson ninja g++ pkg-config wayland-scanner python3; do
         exit 1
     }
 done
-python3 -c 'import jinja2' 2>/dev/null || {
+python3 -I -c 'import jinja2' 2>/dev/null || {
     echo "build-sommelier.sh: missing python3 jinja2 (openSUSE: zypper in python3-Jinja2)" >&2
     exit 1
 }
@@ -63,7 +63,7 @@ git -C "$WORK/src" checkout -q FETCH_HEAD
 #    is under gamescope, which took native Wayland games down with them.
 #    Outputs can now go before the client does: forget the released one, and
 #    ignore enter/leave events already on their way for it (NULL output).
-python3 - "$WORK/src/vm_tools/sommelier" <<'PY'
+python3 -I - "$WORK/src/vm_tools/sommelier" <<'PY'
 import sys
 from pathlib import Path
 

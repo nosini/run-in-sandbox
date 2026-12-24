@@ -372,31 +372,77 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
 class HostPythonTests(unittest.TestCase):
     """Python the host runs is isolated (-I): never the current folder's modules."""
 
-    SCRIPTS = ("sandbox-game", "sandbox-game-lib", "Sandbox game", "Sandbox game preferences",
-               "Stop sandboxed game", "sandbox-attach", "sandbox-manager-lib.py", "install.sh",
-               "get-satellite.sh", "completions/sandbox-game", "completions/sandbox-attach")
-    PYTHON_SCRIPTS = ("sandbox-seccomp", "sandbox-landlock", "sandbox-uid", "sandbox-game-icon",
-                      "sandbox-game-dialog", "sandbox-manager", "sandbox-get-runtime",
-                      "sandbox-evb-unpack", "sandbox-godot-pack",
-                      "systemd-backend/install-systemd.py")
+    # Every script outside these is checked, so a new one cannot be missed.
+    SKIPPED = ("tests", "docs", "handoff", "__pycache__")
+    # Lines that name python3 without running it: (file, text on the line).
+    NOT_RUN = (
+        ("install.sh", "needs python3 and libseccomp.so.2"),
+        ("microvm/build-sommelier.sh", "for tool in "),
+        ("microvm/build-sommelier.sh", "missing python3 jinja2"),
+        ("virtual-gpu/desktop-venus-check.sh", "for tool in "),
+    )
+    # python3 or sys.executable, not part of a longer name (python3-Jinja2,
+    # python3.13), and -I as the very next argument, in shell or a Python list.
+    # "[sys.executable, [sys.executable, ..." is execv's program, then its argv.
+    PYTHON = re.compile(r"(?<![-.\w])(?:python3|sys\.executable)\b(?![-.\w])(?!, \[sys\.executable)")
+    ISOLATED = re.compile(r"""[")']*,? +["']?-I\b""")
+
+    @classmethod
+    def scripts(cls):
+        """(repo-relative name, text) of every script or text file."""
+        for folder, folders, files in os.walk(ROOT):
+            folders[:] = sorted(f for f in folders
+                                if f not in cls.SKIPPED and not f.startswith("."))
+            for file in sorted(files):
+                path = Path(folder, file)
+                if path.suffix == ".md" or path.is_symlink() or not path.is_file():
+                    continue
+                data = path.read_bytes()
+                if b"\0" not in data:
+                    yield str(path.relative_to(ROOT)), data.decode("utf-8", "replace")
+
+    @classmethod
+    def unisolated(cls, name, text):
+        """The lines of a script that run Python without -I, as (number, line)."""
+        found = []
+        for number, line in enumerate(text.splitlines(), 1):
+            if line.lstrip().startswith("#") and not line.startswith("#!"):
+                continue
+            if any(name == file and part in line for file, part in cls.NOT_RUN):
+                continue
+            if any(not cls.ISOLATED.match(line, match.end())
+                   for match in cls.PYTHON.finditer(line)):
+                found.append((number, line.strip()))
+        return found
 
     def test_every_python3_run_is_isolated(self):
-        for name in self.SCRIPTS:
-            path = repo_path(name)
-            if not path.exists():
-                continue
-            for number, line in enumerate(path.read_text().splitlines(), 1):
-                if line.lstrip().startswith("#") or "needs python3" in line:
-                    continue
-                for match in re.finditer(r"\bpython3\b(?![-.\w])", line):
-                    if not re.match(r"""[")]*,? +"?-I\b""", line[match.end():]):
-                        self.fail(f"{name}:{number}: python3 without -I: {line.strip()}")
+        names = set()
+        for name, text in self.scripts():
+            names.add(name)
+            for number, line in self.unisolated(name, text):
+                with self.subTest(name, line=number):
+                    self.fail(f"{name}:{number}: python3 without -I: {line}")
+        # The walk found the scripts at all.
+        for name in ("install.sh", "src/sandbox-game", "src/sandbox-discord-bridge",
+                     "src/engines/sandbox-kirikiri-prep", "microvm/build-sommelier.sh"):
+            self.assertIn(name, names)
 
-    def test_python_helpers_are_isolated(self):
-        for name in self.PYTHON_SCRIPTS:
-            with self.subTest(name):
-                first = repo_path(name).read_text().splitlines()[0]
-                self.assertEqual(first, "#!/usr/bin/env -S python3 -I")
+    def test_the_check_notices_a_missing_flag(self):
+        for line in ("python3 - \"$1\" <<'PY'", "x=\"$(python3 -c 'import json')\"",
+                     '"$(command -v python3)" "$HELPER"', "#!/usr/bin/env python3",
+                     "#!/usr/bin/env -S python3", "#!/usr/bin/python3",
+                     'run([sys.executable, "-c", code])', "['/usr/bin/python3', '-c', code]",
+                     'os.execv(sys.executable, [sys.executable, "x.py"])',
+                     "python3 -I a.py; python3 b.py"):
+            with self.subTest(line):
+                self.assertTrue(self.unisolated("x", line))
+        for line in ("python3 -I - \"$1\" <<'PY'", '"$(command -v python3)" -I "$HELPER"',
+                     "#!/usr/bin/env -S python3 -I", 'run([sys.executable, "-I", "-c", code])',
+                     "['/usr/bin/python3', '-I', '-c', code]", "# python3 runs it",
+                     'os.execv(sys.executable, [sys.executable, "-I", "x.py"])',
+                     "zypper in python3-Jinja2"):
+            with self.subTest(line):
+                self.assertFalse(self.unisolated("x", line))
 
 
 class AttachHelperTests(unittest.TestCase):

@@ -5773,7 +5773,7 @@ with os.fdopen(fd, "w") as stream:
                "acl": acl, "seccomp_bpf": seccomp_bpf, "rules": rules}, stream)
 PY
     cat > "$VENUS_DIR/server.py" 18>&- <<'PY'
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 # Written by sandbox-game for one launch: the virtualized GPU's render server,
 # started in this launch's scope, and then the sandbox under it. Not run by hand.
 import ctypes
