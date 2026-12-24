@@ -53,8 +53,10 @@ For Sandbox Manager, and anything else that wants to ask:
 Archives are taken apart by a second process of this program, confined with
 bubblewrap, the games' seccomp filter and Landlock: it can write to the staging
 folder and nowhere else, and sees no home folder and no network (see
-unpack_confined). Without bubblewrap nothing is unpacked. krkrsdl3 is a single
-file, not an archive, and is only copied.
+unpack_confined). gpgv and openssl check signatures confined the same way, with
+nothing to write to (see verify_confined). Without bubblewrap nothing is
+unpacked or verified, so nothing is installed but a krkrsdl3 from a file or URL,
+which is a single file and only copied.
 
 Nothing is run from what is downloaded. SANDBOX_GODOT_DOWNLOADS,
 SANDBOX_RENPY_DOWNLOADS and SANDBOX_KIRIKIRI_RELEASES replace the download
@@ -129,6 +131,7 @@ MAX_TAR_HEADERS = 16 << 20
 # What the confined unpacker may use, and one line of what it says.
 MAX_UNPACK_MEMORY = 1 << 30
 MAX_LINE = 8 << 10
+VERIFY_TIMEOUT = 60
 
 
 class Failure(Exception):
@@ -455,29 +458,65 @@ def printable(text):
     return "".join(c if c.isprintable() else "?" for c in text)
 
 
-def confinement(task, out, args, archive):
-    """The command that runs TASK confined, writing to OUT and nowhere else."""
+def lower_limit(which, value):
+    hard = resource.getrlimit(which)[1]
+    value = value if hard == resource.RLIM_INFINITY else min(hard, value)
+    resource.setrlimit(which, (value, value))
+
+
+def confinement(command, readable, writable=(), env=()):
+    """COMMAND, confined to the system's /usr and what READABLE and WRITABLE
+    name, as (path here, path in there): no home folder, no network, no other
+    process and only the variables in ENV."""
     bwrap = shutil.which("bwrap")
     if bwrap is None:
-        raise Failure("unpacking a download safely needs bubblewrap (bwrap); not installing it")
+        raise Failure("handling a download safely needs bubblewrap (bwrap); not installing it")
     python = ["/usr/bin/python3", "-I"]
     # As PID 1, so that bwrap is not done before every process in there is.
     cmd = [bwrap, "--unshare-all", "--unshare-user", "--as-pid-1", "--die-with-parent",
            "--new-session", "--cap-drop", "ALL", "--clearenv",
-           "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
-           "--symlink", "usr/lib64", "/lib64", "--dev", "/dev",
+           "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+           "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--dev", "/dev",
            "--ro-bind", str(find_helper_file("sandbox-seccomp")), "/seccomp",
-           "--ro-bind", str(find_helper_file("sandbox-landlock")), "/landlock",
-           "--ro-bind", os.path.realpath(__file__), "/unpack"]
-    rules = ["--ro", "/usr", "--ro", "/unpack"]
-    if archive is not None:
-        cmd += ["--ro-bind", os.path.abspath(archive), "/archive"]
-        rules += ["--ro", "/archive"]
-    if out is not None:
-        cmd += ["--bind", os.path.abspath(out), "/out"]
-        rules += ["--rw", "/out"]
+           "--ro-bind", str(find_helper_file("sandbox-landlock")), "/landlock"]
+    rules = ["--ro", "/usr"]
+    for paths, bind, rule in ((readable, "--ro-bind", "--ro"), (writable, "--bind", "--rw")):
+        for here, there in paths:
+            cmd += [bind, os.path.abspath(here), there]
+            rules += [rule, there]
+    for name, value in env:
+        cmd += ["--setenv", name, value]
     return [*cmd, "--remount-ro", "/", "--chdir", "/", *python, "/seccomp",
-            *python, "/landlock", *rules, "--", *python, "/unpack", "--confined", task, *args]
+            *python, "/landlock", *rules, "--", *command]
+
+
+def verify_confined(program, args, folder, env=(), pass_fds=()):
+    """Run PROGRAM, a signature checker, on the files in FOLDER, which it sees
+    as /check, read-only; it can write nowhere. These read a signature before
+    anything vouches for it. One taken over could still lie about that
+    signature, but not touch anything else. Returns what it said, as bytes."""
+    def limit():
+        # What it may write to the two files below, and so make us read.
+        lower_limit(resource.RLIMIT_FSIZE, 2 * MAX_TEXT)
+        lower_limit(resource.RLIMIT_CORE, 0)
+    command = confinement(["/program", *args],
+                          [(os.path.realpath(program), "/program"), (folder, "/check")], env=env)
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            status = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                    pass_fds=pass_fds, preexec_fn=limit,
+                                    timeout=VERIFY_TIMEOUT).returncode
+        except subprocess.TimeoutExpired:
+            raise Failure(f"{os.path.basename(program)} did not finish checking a "
+                          "signature; not installing it") from None
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(command, status, out.read(), err.read())
+
+
+def last_line(output):
+    lines = output.decode("utf-8", "replace").strip().splitlines()
+    return printable(lines[-1])[:500] if lines else "it said nothing"
 
 
 def unpack_confined(task, out=None, *args, archive=None, remote=None):
@@ -485,7 +524,11 @@ def unpack_confined(task, out=None, *args, archive=None, remote=None):
     ask for parts of the RangeFile REMOTE, and write into the folder OUT.
     Beyond those it has the system's /usr, read-only: no home folder, no
     network and no other process. It is gone when this returns or raises."""
-    process = subprocess.Popen(confinement(task, out, args, archive),
+    command = confinement(
+        ["/usr/bin/python3", "-I", "/unpack", "--confined", task, *args],
+        [(os.path.realpath(__file__), "/unpack")] + ([(archive, "/archive")] if archive else []),
+        [(out, "/out")] if out else [])
+    process = subprocess.Popen(command,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT)
     done, said = False, ""
@@ -569,10 +612,8 @@ def say(line):
 def confined_main(task, *args):
     """Inside: run TASK and say how it went."""
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
-    hard = resource.getrlimit(resource.RLIMIT_AS)[1]
-    limit = MAX_UNPACK_MEMORY if hard == resource.RLIM_INFINITY else min(hard, MAX_UNPACK_MEMORY)
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    lower_limit(resource.RLIMIT_AS, MAX_UNPACK_MEMORY)
+    lower_limit(resource.RLIMIT_CORE, 0)
     os.umask(os.umask(0o077) | 0o022)
     try:
         CONFINED[task](*args)
@@ -804,12 +845,10 @@ def vouched_checksums(checksums, folder, stage):
     # their own, read once it has exited.
     status_read, status_write = os.pipe()
     try:
-        result = subprocess.run([gpgv, "--keyring", str(check / "key.gpg"),
-                                 "--status-fd", str(status_write), "--output", "-",
-                                 str(check / "checksums.txt")],
-                                env={**os.environ, "GNUPGHOME": str(check)},
-                                stdin=subprocess.DEVNULL, capture_output=True,
-                                pass_fds=(status_write,), timeout=60)
+        result = verify_confined(gpgv, ["--keyring", "/check/key.gpg",
+                                        "--status-fd", str(status_write), "--output", "-",
+                                        "/check/checksums.txt"],
+                                 check, env=[("GNUPGHOME", "/check")], pass_fds=(status_write,))
         os.close(status_write)
         status_write = None
         with os.fdopen(status_read, "rb") as status_file:
@@ -819,6 +858,9 @@ def vouched_checksums(checksums, folder, stage):
         for fd in (status_read, status_write):
             if fd is not None:
                 os.close(fd)
+    if "[GNUPG:] " not in status:            # it says something of any signature
+        raise Failure(f"gpgv could not check Ren'Py {folder}'s checksums.txt: "
+                      f"{last_line(result.stderr)}")
     signers = [line.split()[-1] for line in status.splitlines()
                if line.startswith("[GNUPG:] VALIDSIG ")]
     want = None if os.environ.get("SANDBOX_RENPY_KEY") else RENPY_KEY_FINGERPRINT
@@ -1126,11 +1168,14 @@ def kirikiri_sha256_of(checksums, name):
     return found.pop() if len(found) == 1 else None
 
 
-def openssl_supports_mldsa87(openssl):
-    """Whether OPENSSL supports ML-DSA-87 signatures (OpenSSL 3.5+)."""
-    result = subprocess.run([openssl, "list", "-signature-algorithms"],
-                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-    return result.returncode == 0 and bool(re.search(r"\bML-DSA-87\b", result.stdout))
+def openssl_supports_mldsa87(openssl, check):
+    """Whether OPENSSL supports ML-DSA-87 signatures (OpenSSL 3.5+). One that
+    does not answer (3.0 and later do) is no reason to check less."""
+    result = verify_confined(openssl, ["list", "-signature-algorithms"], check)
+    if result.returncode != 0:
+        raise Failure(f"openssl cannot check the krkrsdl3 release's signatures: "
+                      f"{last_line(result.stderr)}")
+    return bool(re.search(rb"\bML-DSA-87\b", result.stdout))
 
 
 def verify_kirikiri_checksums(tag, sums_bytes, sigs, stage):
@@ -1140,13 +1185,12 @@ def verify_kirikiri_checksums(tag, sums_bytes, sigs, stage):
     openssl = shutil.which("openssl")
     if openssl is None:
         raise Failure("checking the krkrsdl3 release's signatures needs openssl")
-    has_mldsa87 = openssl_supports_mldsa87(openssl)
+    check = Path(tempfile.mkdtemp(prefix="signature-", dir=stage))
+    has_mldsa87 = openssl_supports_mldsa87(openssl, check)
     if not has_mldsa87:
         print(f"note: this OpenSSL does not support ML-DSA-87 (needs OpenSSL 3.5+); "
               f"verifying krkrsdl3 {tag} with Ed448 only", file=sys.stderr)
-    check = Path(tempfile.mkdtemp(prefix="signature-", dir=stage))
-    sums_path = check / "SHA256SUMS"
-    sums_path.write_bytes(sums_bytes)
+    (check / "SHA256SUMS").write_bytes(sums_bytes)
     for alg, sig_name, key_name, env_var, key_sha256 in KIRIKIRI_KEYS:
         if alg == "ML-DSA-87" and not has_mldsa87:
             continue
@@ -1159,13 +1203,12 @@ def verify_kirikiri_checksums(tag, sums_bytes, sigs, stage):
         if not override and hashlib.sha256(key_bytes).hexdigest() != key_sha256:
             raise Failure(f"{key_file} does not match the bundled {alg} release key; "
                           "not installing it")
-        sig_path = check / sig_name
-        sig_path.write_bytes(sigs[sig_name])
-        result = subprocess.run(
-            [openssl, "pkeyutl", "-verify", "-pubin", "-inkey", str(key_file),
-             "-rawin", "-in", str(sums_path), "-sigfile", str(sig_path)],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-        if result.returncode != 0 or "Signature Verified Successfully" not in result.stdout:
+        (check / sig_name).write_bytes(sigs[sig_name])
+        (check / "key.pub").write_bytes(key_bytes)     # the very bytes checked above
+        result = verify_confined(
+            openssl, ["pkeyutl", "-verify", "-pubin", "-inkey", "/check/key.pub",
+                      "-rawin", "-in", "/check/SHA256SUMS", "-sigfile", f"/check/{sig_name}"], check)
+        if result.returncode != 0 or b"Signature Verified Successfully" not in result.stdout:
             raise Failure(f"krkrsdl3 {tag}'s SHA256SUMS failed {alg} signature "
                           "verification; not installing it")
     return sums_bytes.decode("utf-8", "replace")

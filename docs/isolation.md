@@ -565,9 +565,9 @@ away unless it comes from outside the sandbox's PID namespace.
 ## Runtime downloads
 
 `sandbox-get-runtime`, which Sandbox Manager uses for its downloads, runs as
-the user, outside any game's sandbox. It downloads and checks signatures
-itself, but leaves reading the archives (Godot's export templates and Ren'Py's
-SDKs) to a second process in a sandbox of its own. That process can write to
+the user, outside any game's sandbox. It downloads files itself, but leaves
+reading the archives (Godot's export templates and Ren'Py's SDKs) to a second
+process in a sandbox of its own. That process can write to
 one new, hidden folder in `~/.local/share` and read the system's `/usr`. It has
 no home folder and no network: for Godot, whose archive is read in parts, it
 asks the first process for each part. The games' seccomp filter and Landlock
@@ -575,12 +575,19 @@ apply to it as well.
 
 Afterwards the first process checks the result again: only plain files,
 folders and links that stay inside, nothing setuid or writable by others. Only
-then does it move the folder into place. If bubblewrap is missing or cannot
-start, no archive is unpacked. On a kernel without Landlock the unpacking goes
-ahead with a warning, since bubblewrap still confines it.
+then does it move the folder into place.
 
-KiriKiri's engine is a single file, copied into place as it is, so there is
-nothing to unpack.
+`gpgv` and `openssl`, which check the signatures on Ren'Py's and KiriKiri's
+downloads, run in the same kind of sandbox. They see only the key, the signed
+text and the signature, and can write nowhere. That protects the user's files
+from a flaw in either program. It does not make a signature more trustworthy:
+a checker that was taken over could still call a forged one valid.
+
+If bubblewrap is missing or cannot start, nothing is unpacked or verified, and
+the download is not installed. On a kernel without Landlock they go ahead,
+since bubblewrap still confines them. KiriKiri's engine is a single file,
+copied into place as it is, so there is nothing to unpack; one installed from
+a file or URL has no signature to check either.
 
 ## Memory, CPU and task limits
 

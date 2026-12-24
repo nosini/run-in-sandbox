@@ -1009,6 +1009,65 @@ sdk = out + "/renpy-8.3.7-sdk"
         result = self.run_tool("renpy", "8.3.7", tool=self.tool_unpacking_with(good))
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_signature_checkers_that_were_taken_over_reach_nothing(self):
+        # Stand-ins for gpgv and openssl that try to get out, then say so.
+        (self.home / "secret").write_text("secret")
+        port = self.site.server_address[1]
+        bin_dir = self.path_without("gpgv", "openssl")
+        self.env["PATH"] = str(bin_dir)
+        probe = f"""#!/usr/bin/python3 -I
+import ctypes, os, socket, sys
+got = []
+def attempt(what, action):
+    try:
+        action()
+    except OSError:
+        return
+    got.append(what)
+attempt("read home", lambda: open({str(self.home / "secret")!r}).read())
+for path in ({str(self.home / "planted")!r}, "/planted", "/check/planted", "/check/SHA256SUMS",
+             "/check/checksums.txt", "/program"):
+    attempt("write " + path, lambda: open(path, "a"))
+attempt("network", lambda: socket.create_connection(("127.0.0.1", {port}), 5))
+if {self.landlock()}:
+    attempt("past landlock", lambda: open("/landlock").read())
+if ctypes.CDLL(None).unshare(0x10000000) == 0:
+    got.append("user namespace")
+if any(key.startswith("SANDBOX_") or key == "HOME" for key in os.environ):
+    got.append("environment")
+print("saw", sorted(os.listdir("/check")), "reached", got, file=sys.stderr)
+sys.exit(1)
+"""
+        for name in ("gpgv", "openssl"):
+            (bin_dir / name).write_text(probe)
+            (bin_dir / name).chmod(0o755)
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        self.serve_kirikiri("v1", b"\x7fELF" + b"\1" * 60)
+        for args, saw in ((("renpy", "8.3.7"), ["checksums.txt", "key.gpg"]), (("kirikiri",), [])):
+            with self.subTest(args):
+                result = self.run_tool(*args)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertTrue(result.stderr.endswith(f": saw {saw} reached []\n"), result.stderr)
+                self.assertEqual(list(self.data.iterdir()), [])
+        self.assertFalse((self.home / "planted").exists())
+
+    def test_a_signature_checker_cannot_flood_the_parent(self):
+        bin_dir = self.path_without("openssl")
+        self.env["PATH"] = str(bin_dir)
+        (bin_dir / "openssl").write_text("#!/bin/sh\nexec yes\n")
+        (bin_dir / "openssl").chmod(0o755)
+        self.serve_kirikiri("v1", b"\x7fELF" + b"\1" * 60)
+        result = self.run_tool_limited("kirikiri")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("openssl cannot check", result.stderr)
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_a_signature_checker_that_hangs_is_ended(self):
+        tool = self.load_tool()
+        with mock.patch.object(tool, "VERIFY_TIMEOUT", 1), \
+                self.assertRaisesRegex(tool.Failure, "sleep did not finish"):
+            tool.verify_confined(shutil.which("sleep"), ["60"], self.base)
+
     def test_the_unpacker_gets_only_the_file_it_was_given(self):
         # The parent answers reads of that one file, within its size.
         tool = self.load_tool()
@@ -1053,10 +1112,11 @@ time.sleep(120)
     def test_without_a_working_bubblewrap_nothing_is_downloaded_or_unpacked(self):
         self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
         self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable", padding=1000))
+        self.serve_kirikiri("v1", b"\x7fELF" + b"\1" * 60)
         bin_dir = self.path_without("bwrap")
         self.env["PATH"] = str(bin_dir)
         for message in ("needs bubblewrap", "bwrap: No permissions to create new namespace"):
-            for args in (("renpy", "8.3.7"), ("godot", "4.2.2")):
+            for args in (("renpy", "8.3.7"), ("godot", "4.2.2"), ("kirikiri",)):
                 with self.subTest(message, args=args):
                     result = self.run_tool(*args)
                     self.assertEqual(result.returncode, 1, result.stdout)
@@ -1066,7 +1126,8 @@ time.sleep(120)
             bwrap = bin_dir / "bwrap"
             bwrap.write_text("#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n")
             bwrap.chmod(0o755)
-        self.assertFalse([path for path, _ in self.site.requests if path.endswith(".tar.bz2")])
+        self.assertFalse([path for path, _ in self.site.requests
+                          if path.endswith((".tar.bz2", f"krkrsdl3-linux-{ARCH}"))])
 
     def test_renpy_top_folders_that_remove_and_list_could_not_handle_get_another_name(self):
         for top in ("renpy", "renpy-8.3.7\tbad", "renpy-8.3.7\nbad", "renpy-"):
