@@ -373,7 +373,8 @@ class HostPythonTests(unittest.TestCase):
     """Python the host runs is isolated (-I): never the current folder's modules."""
 
     # Every script outside these is checked, so a new one cannot be missed.
-    SKIPPED = ("tests", "docs", "handoff", "__pycache__")
+    # The last two are third-party bundles .gitignore lets a checkout hold.
+    SKIPPED = ("tests", "docs", "handoff", "__pycache__", "mkxp-z", "pgmmv-player-decrypt")
     # Lines that name python3 without running it: (file, text on the line).
     NOT_RUN = (
         ("install.sh", "needs python3 and libseccomp.so.2"),
@@ -386,33 +387,65 @@ class HostPythonTests(unittest.TestCase):
     # "[sys.executable, [sys.executable, ..." is execv's program, then its argv.
     PYTHON = re.compile(r"(?<![-.\w])(?:python3|sys\.executable)\b(?![-.\w])(?!, \[sys\.executable)")
     ISOLATED = re.compile(r"""[")']*,? +["']?-I\b""")
+    # Linux hands over everything after the interpreter as one argument, so
+    # "env python3 -I" and "python3 -I -u" do not start at all.
+    SHEBANGS = ("#!/usr/bin/env -S python3 -I", "#!/usr/bin/python3 -I")
+
+    @classmethod
+    def skipped(cls, part):
+        return part in cls.SKIPPED or part.startswith(".")
+
+    @classmethod
+    def files(cls, root):
+        """Repo-relative paths of the files that belong to the checkout at
+        root: git's list, new files included and ignored ones left out, or
+        everything there without a usable git, as in a release archive."""
+        if (root / ".git").exists():
+            try:
+                listed = subprocess.run(
+                    ["git", "-C", str(root), "ls-files", "-z",
+                     "--cached", "--others", "--exclude-standard"],
+                    capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                listed = None
+            if listed is not None and listed.returncode == 0:
+                paths = {Path(os.fsdecode(name)) for name in listed.stdout.split(b"\0") if name}
+                return sorted(path for path in paths if not any(map(cls.skipped, path.parts)))
+        found = []
+        for folder, folders, files in os.walk(root):
+            folders[:] = [name for name in folders if not cls.skipped(name)]
+            found += [Path(folder, name).relative_to(root)
+                      for name in files if not cls.skipped(name)]
+        return sorted(found)
 
     @classmethod
     def scripts(cls):
         """(repo-relative name, text) of every script or text file."""
-        for folder, folders, files in os.walk(ROOT):
-            folders[:] = sorted(f for f in folders
-                                if f not in cls.SKIPPED and not f.startswith("."))
-            for file in sorted(files):
-                path = Path(folder, file)
-                if path.suffix == ".md" or path.is_symlink() or not path.is_file():
-                    continue
-                data = path.read_bytes()
-                if b"\0" not in data:
-                    yield str(path.relative_to(ROOT)), data.decode("utf-8", "replace")
+        for name in cls.files(ROOT):
+            path = ROOT / name
+            if path.suffix == ".md" or path.is_symlink() or not path.is_file():
+                continue
+            data = path.read_bytes()
+            if b"\0" not in data:
+                yield str(name), data.decode("utf-8", "replace")
 
     @classmethod
     def unisolated(cls, name, text):
         """The lines of a script that run Python without -I, as (number, line)."""
         found = []
         for number, line in enumerate(text.splitlines(), 1):
-            if line.lstrip().startswith("#") and not line.startswith("#!"):
+            stripped = line.strip()
+            if stripped.startswith("#!"):
+                if cls.PYTHON.search(stripped) and stripped not in cls.SHEBANGS:
+                    found.append((number, stripped))
+                continue
+            if stripped.startswith("#"):
                 continue
             if any(name == file and part in line for file, part in cls.NOT_RUN):
                 continue
             if any(not cls.ISOLATED.match(line, match.end())
                    for match in cls.PYTHON.finditer(line)):
-                found.append((number, line.strip()))
+                found.append((number, stripped))
         return found
 
     def test_every_python3_run_is_isolated(self):
@@ -421,7 +454,7 @@ class HostPythonTests(unittest.TestCase):
             names.add(name)
             for number, line in self.unisolated(name, text):
                 with self.subTest(name, line=number):
-                    self.fail(f"{name}:{number}: python3 without -I: {line}")
+                    self.fail(f"{name}:{number}: python3 without -I, or a broken #! line: {line}")
         # The walk found the scripts at all.
         for name in ("install.sh", "src/sandbox-game", "src/sandbox-discord-bridge",
                      "src/engines/sandbox-kirikiri-prep", "microvm/build-sommelier.sh"):
@@ -431,18 +464,38 @@ class HostPythonTests(unittest.TestCase):
         for line in ("python3 - \"$1\" <<'PY'", "x=\"$(python3 -c 'import json')\"",
                      '"$(command -v python3)" "$HELPER"', "#!/usr/bin/env python3",
                      "#!/usr/bin/env -S python3", "#!/usr/bin/python3",
+                     "#!/usr/bin/env python3 -I", "#!/usr/bin/python3 -I -u",
+                     "    #!/usr/bin/python3",
                      'run([sys.executable, "-c", code])', "['/usr/bin/python3', '-c', code]",
                      'os.execv(sys.executable, [sys.executable, "x.py"])',
                      "python3 -I a.py; python3 b.py"):
             with self.subTest(line):
                 self.assertTrue(self.unisolated("x", line))
         for line in ("python3 -I - \"$1\" <<'PY'", '"$(command -v python3)" -I "$HELPER"',
-                     "#!/usr/bin/env -S python3 -I", 'run([sys.executable, "-I", "-c", code])',
+                     "#!/usr/bin/env -S python3 -I", "#!/usr/bin/python3 -I",
+                     "\t#!/usr/bin/python3 -I", "#!/bin/sh",
+                     'run([sys.executable, "-I", "-c", code])',
                      "['/usr/bin/python3', '-I', '-c', code]", "# python3 runs it",
                      'os.execv(sys.executable, [sys.executable, "-I", "x.py"])',
                      "zypper in python3-Jinja2"):
             with self.subTest(line):
                 self.assertFalse(self.unisolated("x", line))
+
+    def test_only_the_projects_own_files_are_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("run.sh", "src/new", "tests/t.py", "handoff/x", ".cache/x",
+                         "mkxp-z/tool.py", "built/tool.py"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("python3 x\n")
+            (root / ".gitignore").write_text("mkxp-z/\nbuilt/\n")
+            own = [Path("run.sh"), Path("src/new")]
+            # Without git nothing says that built/ is not the project's.
+            self.assertEqual(self.files(root), [Path("built/tool.py"), *own])
+            if not shutil.which("git"):
+                self.skipTest("no git")
+            subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+            self.assertEqual(self.files(root), own)
 
 
 class AttachHelperTests(unittest.TestCase):
