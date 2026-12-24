@@ -542,7 +542,8 @@ class Preferences:
 
     def offers_default(self, key, scope=None):
         scope = self.security_scope if scope is None else scope
-        # For the defaults, None and No override already are the built-in values.
+        # For the defaults, None, Automatic and No override already are the
+        # built-in values.
         return scope in self.files and not (scope == "all" and key in ("with_proton", "primary_monitor", "resolution"))
 
     def scope_choices(self, scope):
@@ -649,7 +650,8 @@ class Preferences:
 
     def mark_saved(self, result=None):
         if self.scope == "all" and self.security_controls:
-            self.saved_defaults.update({key: self.values[key] for key in SECURITY_CHOICES})
+            self.saved_defaults.update({key: self.values[key] for key in SECURITY_CHOICES
+                                        if result is None or key in result})
         # Later Default choices compare against what the files now hold.
         if result is None or self.scope not in self.files and self.scope != "clear":
             return
@@ -793,10 +795,13 @@ class Preferences:
     @property
     def gpu_dri3_controls(self):
         """Only split display's X11 windows, under the virtualized GPU; and a
-        saved value that is none, which no game starts with, to replace it."""
+        saved value that is none, which no game starts with, until another
+        one is saved in its place."""
+        valid = ("", *(value for value, _ in SECURITY_CHOICES["gpu_dri3"]))
         return self.security_controls and (
             self.split_controls and self.values.get("isolation") == "vtest"
-            or self.values["gpu_dri3"] not in ("", *(value for value, _ in SECURITY_CHOICES["gpu_dri3"])))
+            or self.values["gpu_dri3"] not in valid
+            or self.files[self.scope].get("gpu_dri3", "") not in valid)
 
     @property
     def primary_monitor_controls(self):

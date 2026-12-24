@@ -751,8 +751,26 @@ class PreferencePolicyTests(unittest.TestCase):
         state = state_of({"gpu_dri3": "yes"})
         self.assertTrue(state.gpu_dri3_controls)
         self.assertIn("gpu_dri3", state.error())
-        state.values["gpu_dri3"] = ""
-        self.assertIsNone(state.error())
+        for value in ("0", "1", ""):
+            state.values["gpu_dri3"] = value
+            self.assertIsNone(state.error())
+            # Still shown and returned, or the file would keep the bad one.
+            self.assertEqual(state.result()["gpu_dri3"], value)
+        state.mark_saved(state.result())
+        self.assertFalse(state.gpu_dri3_controls)
+        self.assertNotIn("gpu_dri3", state.result())
+
+    def test_a_hidden_edit_of_the_defaults_is_not_taken_for_saved(self):
+        defaults = {"wayland": "1", "wayland_x11": "1", "isolation": "vtest", "gpu_dri3": "1"}
+        state = Preferences({"engine": "proton", "values": dict(defaults), "security": {"game": {}, "all": defaults}})
+        state.set_scope("all")
+        state.values["gpu_dri3"] = "0"
+        state.choose("isolation", "bwrap")
+        result = state.result()
+        self.assertNotIn("gpu_dri3", result)
+        state.mark_saved(result)
+        state.set_scope("game")
+        self.assertEqual(state.security_choices("gpu_dri3")[0][1], "Default — On (from the defaults)")
 
     def test_primary_monitor_that_is_no_name_does_not_block_saving(self):
         own = {"wayland": "1", "primary_monitor": "DP-1 --net"}
