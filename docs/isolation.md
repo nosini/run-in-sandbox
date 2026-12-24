@@ -562,6 +562,26 @@ outside the sandbox can ask: the request comes through one of two sockets on
 the sandbox's root that no rule lets the game remove or replace, and is turned
 away unless it comes from outside the sandbox's PID namespace.
 
+## Runtime downloads
+
+`sandbox-get-runtime`, which Sandbox Manager uses for its downloads, runs as
+the user, outside any game's sandbox. It downloads and checks signatures
+itself, but leaves reading the archives (Godot's export templates and Ren'Py's
+SDKs) to a second process in a sandbox of its own. That process can write to
+one new, hidden folder in `~/.local/share` and read the system's `/usr`. It has
+no home folder and no network: for Godot, whose archive is read in parts, it
+asks the first process for each part. The games' seccomp filter and Landlock
+apply to it as well.
+
+Afterwards the first process checks the result again: only plain files,
+folders and links that stay inside, nothing setuid or writable by others. Only
+then does it move the folder into place. If bubblewrap is missing or cannot
+start, no archive is unpacked. On a kernel without Landlock the unpacking goes
+ahead with a warning, since bubblewrap still confines it.
+
+KiriKiri's engine is a single file, copied into place as it is, so there is
+nothing to unpack.
+
 ## Memory, CPU and task limits
 
 The sandbox runs in a transient systemd scope,

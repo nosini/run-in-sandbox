@@ -50,6 +50,12 @@ For Sandbox Manager, and anything else that wants to ask:
   sandbox-get-runtime --progress ...    also print "progress DONE TOTAL" lines
                                         (bytes; TOTAL 0 while unknown)
 
+Archives are taken apart by a second process of this program, confined with
+bubblewrap, the games' seccomp filter and Landlock: it can write to the staging
+folder and nowhere else, and sees no home folder and no network (see
+unpack_confined). Without bubblewrap nothing is unpacked. krkrsdl3 is a single
+file, not an archive, and is only copied.
+
 Nothing is run from what is downloaded. SANDBOX_GODOT_DOWNLOADS,
 SANDBOX_RENPY_DOWNLOADS and SANDBOX_KIRIKIRI_RELEASES replace the download
 sites (godot-builds' release download URL, renpy.org/dl and kirikiri-native's
@@ -69,8 +75,10 @@ import json
 import os
 import platform
 import re
+import resource
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -118,6 +126,9 @@ MAX_RANGE_READ = MAX_RUNTIME + (32 << 20)
 # together; a tar header is a few hundred bytes, and real pax headers are small.
 MAX_TAR_READ = 1 << 20
 MAX_TAR_HEADERS = 16 << 20
+# What the confined unpacker may use, and one line of what it says.
+MAX_UNPACK_MEMORY = 1 << 30
+MAX_LINE = 8 << 10
 
 
 class Failure(Exception):
@@ -379,7 +390,7 @@ def find_helper_file(name):
     here = Path(os.path.realpath(__file__)).parent
     folders = [here]
     if here.name == "src":
-        folders.append(here.parent / "keys")
+        folders += [here / "security", here.parent / "keys"]
     folders.append(Path.home() / ".local/lib/sandbox-game")
     for folder in folders:
         if (folder / name).is_file():
@@ -429,6 +440,151 @@ def clear_away(path):
     return not os.path.lexists(path)
 
 
+# ---- the confined unpacker --------------------------------------------------
+# Reading an archive is where a mistake in this program, or in Python's own
+# decompressors, would meet what someone else wrote. So a second process of
+# this program does it, where such a mistake reaches the staging folder only.
+# The two talk over its stdin and stdout, in lines from the unpacker:
+#   read OFFSET SIZE   answered with exactly that part of the remote file
+#   left SIZE          how much of it is still to be read, for the progress
+#   failed MESSAGE     it is not installing this; MESSAGE says why
+#   done               everything is unpacked
+# This side takes none of it on trust, nor the folder it leaves (check_tree).
+
+def printable(text):
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def confinement(task, out, args, archive):
+    """The command that runs TASK confined, writing to OUT and nowhere else."""
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        raise Failure("unpacking a download safely needs bubblewrap (bwrap); not installing it")
+    python = ["/usr/bin/python3", "-I"]
+    # As PID 1, so that bwrap is not done before every process in there is.
+    cmd = [bwrap, "--unshare-all", "--unshare-user", "--as-pid-1", "--die-with-parent",
+           "--new-session", "--cap-drop", "ALL", "--clearenv",
+           "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+           "--symlink", "usr/lib64", "/lib64", "--dev", "/dev",
+           "--ro-bind", str(find_helper_file("sandbox-seccomp")), "/seccomp",
+           "--ro-bind", str(find_helper_file("sandbox-landlock")), "/landlock",
+           "--ro-bind", os.path.realpath(__file__), "/unpack"]
+    rules = ["--ro", "/usr", "--ro", "/unpack"]
+    if archive is not None:
+        cmd += ["--ro-bind", os.path.abspath(archive), "/archive"]
+        rules += ["--ro", "/archive"]
+    if out is not None:
+        cmd += ["--bind", os.path.abspath(out), "/out"]
+        rules += ["--rw", "/out"]
+    return [*cmd, "--remount-ro", "/", "--chdir", "/", *python, "/seccomp",
+            *python, "/landlock", *rules, "--", *python, "/unpack", "--confined", task, *args]
+
+
+def unpack_confined(task, out=None, *args, archive=None, remote=None):
+    """Run the CONFINED function TASK in a process that can read ARCHIVE, or
+    ask for parts of the RangeFile REMOTE, and write into the folder OUT.
+    Beyond those it has the system's /usr, read-only: no home folder, no
+    network and no other process. It is gone when this returns or raises."""
+    process = subprocess.Popen(confinement(task, out, args, archive),
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT)
+    done, said = False, ""
+    try:
+        while line := process.stdout.readline(MAX_LINE):
+            text = line.decode("utf-8", "replace").rstrip("\n")
+            if remote and (match := re.fullmatch(r"read ([0-9]{1,18}) ([0-9]{1,18})", text)):
+                offset, size = map(int, match.groups())
+                if offset + size > remote.size:
+                    raise Failure(f"{remote.url}: read past its end")
+                remote.seek(offset)
+                data = remote.read(size)
+                with contextlib.suppress(BrokenPipeError):   # it ended: read on for why
+                    process.stdin.write(data)
+                    process.stdin.flush()
+            elif remote and (match := re.fullmatch(r"left ([0-9]{1,18})", text)):
+                remote.progress.total = remote.progress.done + int(match.group(1))
+            elif text.startswith("failed "):
+                raise Failure(printable(text.removeprefix("failed ")))
+            elif text == "done":
+                done = True
+            elif text.strip():
+                said = printable(text)       # bwrap's or a helper's, or a traceback's end
+        status = process.wait()
+        if status != 0 or not done:
+            raise Failure("the confined unpacker did not finish: "
+                          + (said or f"it exited with status {status}"))
+        if said:                             # a kernel without Landlock, say
+            print(said, file=sys.stderr)
+    finally:
+        process.kill()
+        # Until its end of the pipe closes it may still be writing to OUT.
+        while process.stdout.read(1 << 16):
+            pass
+        with contextlib.suppress(BrokenPipeError):
+            process.stdin.close()
+        process.stdout.close()
+        process.wait()
+
+
+def check_tree(root):
+    """Refuse an unpacked folder holding anything but plain files, folders and
+    links that stay inside it, or anything setuid or writable by others. The
+    unpacker checks each entry as it goes; this looks at the finished tree,
+    where a link may have gained a target that only later became a link, and
+    does not take the unpacker's word for any of it."""
+    real = os.path.realpath(root)
+
+    def unreadable(error):
+        raise error
+
+    def check(path):
+        name = os.path.relpath(path, root)
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            target = os.readlink(path)
+            if path == str(root) or os.path.isabs(target) or info.st_nlink > 1 \
+                    or not inside(os.path.realpath(path), real):
+                raise Failure(f"link out of the SDK folder: {name!r} -> {target!r}")
+            return
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise Failure(f"unexpected kind of file unpacked: {name!r}")
+        # A folder may be setgid, as one made in a setgid folder is.
+        if info.st_mode & 0o022 or (info.st_mode & 0o700 != 0o700 if stat.S_ISDIR(info.st_mode)
+                                    else info.st_mode & 0o7000):
+            raise Failure(f"unexpected permissions on an unpacked file: {name!r}")
+
+    check(str(root))
+    for folder, subfolders, files in os.walk(root, onerror=unreadable, followlinks=False):
+        for name in subfolders + files:
+            check(os.path.join(folder, name))
+
+
+# The unpacker's own side, below: what runs confined.
+
+def say(line):
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def confined_main(task, *args):
+    """Inside: run TASK and say how it went."""
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    hard = resource.getrlimit(resource.RLIMIT_AS)[1]
+    limit = MAX_UNPACK_MEMORY if hard == resource.RLIM_INFINITY else min(hard, MAX_UNPACK_MEMORY)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.umask(os.umask(0o077) | 0o022)
+    try:
+        CONFINED[task](*args)
+    except Failure as e:
+        say(f"failed {printable(str(e))[:MAX_LINE // 8]}")
+    except (OSError, zipfile.BadZipFile, tarfile.TarError) as e:
+        say(f"failed download failed: {printable(str(e))[:MAX_LINE // 8]}")
+    else:
+        say("done")
+    return 0
+
+
 # ---- Godot ------------------------------------------------------------------
 
 def godot_version(text):
@@ -461,6 +617,52 @@ def installed_godot(version, status):
     return None
 
 
+class ParentFile(RangeFile):
+    """The parent's RangeFile, as the confined unpacker reads it."""
+
+    def __init__(self, size):
+        self.size, self.pos = size, 0
+
+    def read(self, size=-1):
+        left = max(0, self.size - self.pos)
+        size = left if size is None or size < 0 else min(size, left)
+        if not size:
+            return b""
+        say(f"read {self.pos} {size}")
+        data = sys.stdin.buffer.read(size)
+        if len(data) != size:
+            raise Failure("the download ended early")
+        self.pos += size
+        return data
+
+
+def unpack_godot(size, name, runtime, out="/out"):
+    """Confined: version.txt and RUNTIME out of the export templates NAME."""
+    try:
+        with zipfile.ZipFile(ParentFile(int(size))) as archive:
+            members = set(archive.namelist())
+            for member, limit in (("templates/version.txt", MAX_VERSION_TXT),
+                                  (f"templates/{runtime}", MAX_RUNTIME)):
+                if member not in members:
+                    raise Failure(f"{name} has no {member}")
+                # ZipExtFile stops at the size the directory gives (and checks
+                # the CRC-32 there): that size is what is bounded.
+                if archive.getinfo(member).file_size > limit:
+                    raise Failure(f"{name}'s {member} is larger than any Godot runtime's")
+            # What is left to fetch: the runtime, compressed.
+            say(f"left {archive.getinfo(f'templates/{runtime}').compress_size}")
+            # ZipExtFile checks each member's CRC-32 when it reaches its end.
+            for member, mode in (("templates/version.txt", 0o644),
+                                 (f"templates/{runtime}", 0o755)):
+                out_path = Path(out) / member.split("/", 1)[1]
+                with archive.open(member) as src, open(out_path, "wb") as dest:
+                    shutil.copyfileobj(src, dest, CHUNK)
+                out_path.chmod(mode)
+    except (RuntimeError, NotImplementedError, EOFError, zlib.error) as e:
+        # Encrypted, of a compression zipfile lacks, or damaged inside.
+        raise Failure(f"{name} cannot be unpacked: {e}") from None
+
+
 def get_godot(text):
     release, status, version = godot_version(text)
     found = installed_godot(version, status)
@@ -485,31 +687,11 @@ def get_godot(text):
     stage = staging(target.parent)
     try:
         folder = stage / target.name
-        folder.mkdir()
-        try:
-            with zipfile.ZipFile(remote) as archive:
-                members = set(archive.namelist())
-                for member, limit in (("templates/version.txt", MAX_VERSION_TXT),
-                                      (f"templates/{runtime}", MAX_RUNTIME)):
-                    if member not in members:
-                        raise Failure(f"{name} has no {member}")
-                    # ZipExtFile stops at the size the directory gives (and checks
-                    # the CRC-32 there): that size is what is bounded.
-                    if archive.getinfo(member).file_size > limit:
-                        raise Failure(f"{name}'s {member} is larger than any Godot runtime's")
-                # What is left to fetch: the runtime, compressed.
-                remote.progress.total = (remote.progress.done
-                                         + archive.getinfo(f"templates/{runtime}").compress_size)
-                # ZipExtFile checks each member's CRC-32 when it reaches its end.
-                for member, mode in (("templates/version.txt", 0o644),
-                                     (f"templates/{runtime}", 0o755)):
-                    out_path = folder / member.split("/", 1)[1]
-                    with archive.open(member) as src, open(out_path, "wb") as out:
-                        shutil.copyfileobj(src, out, CHUNK)
-                    out_path.chmod(mode)
-        except (RuntimeError, NotImplementedError, EOFError, zlib.error) as e:
-            # Encrypted, of a compression zipfile lacks, or damaged inside.
-            raise Failure(f"{name} cannot be unpacked: {e}") from None
+        folder.mkdir(mode=0o755)
+        unpack_confined("godot", folder, str(remote.size), name, runtime, remote=remote)
+        check_tree(folder)
+        if set(os.listdir(folder)) != {"version.txt", runtime}:
+            raise Failure(f"{name} was not unpacked as expected")
         remote.progress.finish()
         status_entry, entry = lib('godot_template_entry "$1"', str(folder))
         got = entry.split("\t")[0] if status_entry == 0 else ""
@@ -673,23 +855,6 @@ def link_target(parts, linkname, root):
     return current if current and current[0] == parts[0] else None
 
 
-def check_extracted(root):
-    """Refuse an unpacked SDK with a link out of itself. The archive checks
-    see each member as it goes; this walk sees the finished tree, where a
-    link may have gained a target that only later became a link."""
-    real = os.path.realpath(root)
-    for folder, subfolders, files in os.walk(root, followlinks=False):
-        for name in subfolders + files:
-            path = os.path.join(folder, name)
-            if not os.path.islink(path):
-                continue
-            target = os.readlink(path)
-            if os.path.isabs(target) or os.lstat(path).st_nlink > 1 \
-                    or not inside(os.path.realpath(path), real):
-                raise Failure(f"link out of the SDK folder: "
-                              f"{os.path.relpath(path, root)!r} -> {target!r}")
-
-
 class LimitedReader(io.RawIOBase):
     """A decompressed archive stream that refuses an unbounded read or more
     than any SDK unpacks to, before tarfile buffers it in memory."""
@@ -819,6 +984,17 @@ def sdk_filter(member, destination):
     return filtered
 
 
+def unpack_renpy(name, source="/archive", out="/out"):
+    """Confined: the SDK archive NAME."""
+    tops = set()
+    extra = {"filter": sdk_filter} if hasattr(tarfile, "data_filter") else {}
+    with bz2.BZ2File(source, "rb") as compressed, \
+            tarfile.open(fileobj=LimitedReader(compressed), mode="r:") as archive:
+        archive.extractall(out, members=safe_members(archive, out, tops), **extra)
+    if not tops:
+        raise Failure(f"{name} is empty")
+
+
 def get_renpy(text):
     if not re.fullmatch(r"[0-9]{1,9}(\.[0-9]{1,9}){1,3}", text):
         raise Failure(f"not a Ren'Py version: {text!r} (for example 8.3.7 or 7.3.5)")
@@ -828,6 +1004,8 @@ def get_renpy(text):
         print(f"Ren'Py {release} SDK already installed: {found}")
         return
     base = (os.environ.get("SANDBOX_RENPY_DOWNLOADS") or RENPY_DOWNLOADS).rstrip("/")
+    # Whether unpacking will work here, before a download of its size.
+    unpack_confined("check")
     flavours = ["sdkarm", "sdk"] if platform.machine() in ("aarch64", "arm64") else ["sdk"]
     data = data_home()
     stage = staging(data)
@@ -869,18 +1047,15 @@ def get_renpy(text):
 
         print(f"Unpacking {name}")
         unpacked = stage / "unpacked"
-        unpacked.mkdir()
-        tops = set()
-        extra = {"filter": sdk_filter} if hasattr(tarfile, "data_filter") else {}
-        with bz2.BZ2File(archive_path, "rb") as compressed, \
-                tarfile.open(fileobj=LimitedReader(compressed), mode="r:") as archive:
-            archive.extractall(unpacked, members=safe_members(archive, unpacked, tops), **extra)
-        if not tops:
-            raise Failure(f"{name} is empty")
-        sdk = unpacked / tops.pop()
+        unpacked.mkdir(mode=0o755)
+        unpack_confined("renpy", unpacked, name, archive=archive_path)
+        tops = os.listdir(unpacked)
+        if len(tops) != 1:
+            raise Failure(f"{name} was not unpacked as expected")
+        sdk = unpacked / tops[0]
         if sdk.is_symlink() or not sdk.is_dir():
             raise Failure(f"{name} holds no SDK folder")
-        check_extracted(sdk)
+        check_tree(sdk)
         archive_path.unlink()
 
         status_sdk, sdk_version = lib('is_renpy_sdk "$1" && renpy_version "$1"', str(sdk))
@@ -1240,6 +1415,9 @@ def remove(folder):
     print(f"Removed {want}")
 
 
+# What unpack_confined can run: the archives' side of this program.
+CONFINED = {"check": lambda: None, "godot": unpack_godot, "renpy": unpack_renpy}
+
 USAGE = """usage: sandbox-get-runtime [--progress] GAME_FOLDER
        sandbox-get-runtime [--progress] godot VERSION
        sandbox-get-runtime [--progress] renpy VERSION
@@ -1255,6 +1433,8 @@ def interrupted(signum, frame):
 
 
 def main(argv):
+    if argv[:1] == ["--confined"] and argv[1:2] and argv[1] in CONFINED:
+        return confined_main(*argv[1:])      # only unpack_confined starts this
     sys.stdout.reconfigure(line_buffering=True)
     signal.signal(signal.SIGTERM, interrupted)
     if argv in (["-h"], ["--help"]):

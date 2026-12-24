@@ -244,6 +244,7 @@ unpacks it into `~/.local/share/renpy-VERSION-sdk/`. Every release since
 `FAFD 1498 44CD 47EA 464B A5C8 10B3 CD3B 7EB3 1D66`), which the project ships
 as `renpy-release-key.asc`. The signature is checked with `gpgv` before
 anything else is downloaded, and an SDK without a valid one is not installed.
+The archive is unpacked [in a sandbox of its own](isolation.md#runtime-downloads).
 Older releases were never signed; for those, that the SDK is Ren'Py's own
 rests on HTTPS to renpy.org:
 
@@ -311,8 +312,10 @@ templates on
 [godot-builds](https://github.com/godotengine/godot-builds/releases), about 25
 MB of the 1 GB archive, and checks each file's CRC-32 from the archive. That
 catches a damaged download; that the runtime is Godot's own rests on HTTPS to
-GitHub. They go into `~/.local/share/godot-VERSION-stable-runtime/`, apart from
-the Godot editor's own templates folder:
+GitHub. The archive is read [in a sandbox of its
+own](isolation.md#runtime-downloads). The files go into
+`~/.local/share/godot-VERSION-stable-runtime/`, apart from the Godot editor's
+own templates folder:
 
 ```sh
 sandbox-get-runtime ~/Games/SomeGodotGame     # reads the version from the game

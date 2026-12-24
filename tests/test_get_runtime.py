@@ -71,6 +71,9 @@ def setUpModule():
         raise unittest.SkipTest("needs gpg and gpgv")
     if not shutil.which("openssl"):
         raise unittest.SkipTest("needs openssl")
+    if subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "true"],
+                      capture_output=True).returncode if shutil.which("bwrap") else True:
+        raise unittest.SkipTest("needs a working bubblewrap")
     GNUPG = tempfile.mkdtemp(prefix="sgr-gpg-")
     for uid in ("renpy", "other"):
         gpg("--passphrase", "", "--quick-gen-key", f"{uid}@test.invalid", "ed25519", "sign", "never")
@@ -329,19 +332,44 @@ class GetRuntimeTests(unittest.TestCase):
                     "SANDBOX_RENPY_KEY": str(KEYS["renpy"]),
                     "SANDBOX_GODOT_PACK": str(repo_path("sandbox-godot-pack"))}
 
-    def run_tool(self, *args):
-        return subprocess.run([sys.executable, "-I", str(repo_path("sandbox-get-runtime")), *args],
+    @staticmethod
+    def landlock():
+        """Whether this kernel has Landlock."""
+        abi = subprocess.run([sys.executable, "-I", str(repo_path("sandbox-landlock")), "--abi"],
+                             capture_output=True, text=True).stdout
+        return int(abi) > 0
+
+    def run_tool(self, *args, tool=None):
+        return subprocess.run([sys.executable, "-I", str(tool or repo_path("sandbox-get-runtime")), *args],
                               env=self.env, capture_output=True, text=True, timeout=60)
 
-    def run_tool_without_data_filter(self, *args):
-        script = ("import runpy, sys, tarfile\n"
-                  "if hasattr(tarfile, 'data_filter'):\n"
-                  "    del tarfile.data_filter\n"
-                  "sys.argv = [sys.argv[1]] + sys.argv[2:]\n"
-                  "runpy.run_path(sys.argv[0], run_name='__main__')\n")
-        return subprocess.run([sys.executable, "-I", "-c", script,
-                               str(repo_path("sandbox-get-runtime")), *args],
-                              env=self.env, capture_output=True, text=True, timeout=60)
+    def tool_unpacking_with(self, code):
+        """A copy of the tool whose confined Ren'Py unpacker is CODE, the body
+        of unpack_renpy(name, source, out): the checks it makes are gone, and
+        only the confinement and the parent's own checks are left."""
+        folder = self.base / "altered"
+        folder.mkdir(exist_ok=True)
+        text = repo_path("sandbox-get-runtime").read_text()
+        marker = "# What unpack_confined can run"
+        self.assertEqual(text.count(marker), 1)
+        body = "".join(f"    {line}\n" for line in code.strip().splitlines())
+        tool = folder / "sandbox-get-runtime"
+        tool.write_text(text.replace(
+            marker, f'def unpack_renpy(name, source="/archive", out="/out"):\n{body}\n\n{marker}'))
+        for name in ("sandbox-landlock", "sandbox-seccomp", "sandbox-game-lib"):
+            if not (folder / name).exists():
+                (folder / name).symlink_to(repo_path(name))
+        return tool
+
+    def path_without(self, *names):
+        """A PATH folder with every system program but NAMES."""
+        bin_dir = self.base / "bin"
+        bin_dir.mkdir()
+        for folder in ("/bin", "/usr/bin"):
+            for entry in os.listdir(folder):
+                if not entry.startswith(names) and not (bin_dir / entry).exists():
+                    (bin_dir / entry).symlink_to(Path(folder) / entry)
+        return bin_dir
 
     def run_tool_limited(self, *args, memory=256 << 20, timeout=60):
         def limit():
@@ -355,9 +383,9 @@ class GetRuntimeTests(unittest.TestCase):
                                str(repo_path("sandbox-game-lib")), *args],
                               env=self.env, capture_output=True, text=True).stdout.strip()
 
-    def load_tool(self):
-        loader = importlib.machinery.SourceFileLoader("sandbox_get_runtime",
-                                                      str(repo_path("sandbox-get-runtime")))
+    def load_tool(self, path=None):
+        loader = importlib.machinery.SourceFileLoader(
+            "sandbox_get_runtime", str(path or repo_path("sandbox-get-runtime")))
         tool = importlib.util.module_from_spec(
             importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(tool)
@@ -739,13 +767,7 @@ class GetRuntimeTests(unittest.TestCase):
                 self.assertEqual(list(self.data.iterdir()), [])
 
     def test_renpy_without_gpgv_downloads_nothing(self):
-        bin_dir = self.base / "bin"
-        bin_dir.mkdir()
-        for folder in ("/bin", "/usr/bin"):
-            for entry in os.listdir(folder):
-                if not entry.startswith("gpgv") and not (bin_dir / entry).exists():
-                    (bin_dir / entry).symlink_to(Path(folder) / entry)
-        self.env["PATH"] = str(bin_dir)
+        self.env["PATH"] = str(self.path_without("gpgv"))
         self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
         result = self.run_tool("renpy", "8.3.7")
         self.assertEqual(result.returncode, 1, result.stdout)
@@ -873,17 +895,178 @@ class GetRuntimeTests(unittest.TestCase):
                  link=f"{top}/d1/d2/d3/d4/d5/d6/d7/d8/d9/d10/deep_sym"),
         ])
         for label, data in (("forward", forward), ("hard link", hard)):
-            for hidden in (False, True):
-                with self.subTest(label, hidden=hidden):
-                    self.serve_renpy("8.3.7", data)
-                    if hidden:
-                        result = self.run_tool_without_data_filter("renpy", "8.3.7")
-                    else:
-                        result = self.run_tool("renpy", "8.3.7")
+            with self.subTest(label):
+                self.serve_renpy("8.3.7", data)
+                result = self.run_tool("renpy", "8.3.7")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("link out of the SDK folder", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(list(self.data.iterdir()), [])
+            # The unpacker's own checks, where tarfile has no data filter.
+            with self.subTest(label, hidden=True):
+                tool = self.load_tool()
+                archive = self.base / "sdk.tar.bz2"
+                archive.write_bytes(data)
+                out = Path(tempfile.mkdtemp(dir=self.base))
+                with mock.patch.object(tarfile, "data_filter", create=True):
+                    del tarfile.data_filter
+                    with self.assertRaisesRegex(tool.Failure, "link out of the SDK folder"):
+                        tool.unpack_renpy("sdk", archive, out)
+
+    # ---- the confinement ----------------------------------------------------
+
+    def test_archives_cannot_write_outside_even_without_the_checks(self):
+        tool = self.tool_unpacking_with("""
+extra = {"filter": "fully_trusted"} if hasattr(tarfile, "data_filter") else {}
+with tarfile.open(source) as archive:
+    archive.extractall(out, **extra)
+""")
+        top = "renpy-8.3.7-sdk"
+        outside = self.base / "outside"
+        loose = self.load_tool(tool)
+        for label, extra in (
+                ("absolute path", [dict(name=str(outside), data=b"x")]),
+                ("dot-dot", [dict(name="../" * 40 + str(outside)[1:], data=b"x")]),
+                ("through a link", [dict(name=f"{top}/up", kind=tarfile.SYMTYPE, link=str(self.base)),
+                                    dict(name=f"{top}/up/outside", data=b"x")])):
+            with self.subTest(label):
+                data = sdk_tar(top, "8.3.7.1", extra)
+                # This archive does get out of an unpacker that nothing holds.
+                archive = self.base / "sdk.tar.bz2"
+                archive.write_bytes(data)
+                loose.unpack_renpy("sdk", archive, tempfile.mkdtemp(dir=self.base))
+                self.assertTrue(outside.exists())
+                outside.unlink()
+                self.serve_renpy("8.3.7", data)
+                result = self.run_tool("renpy", "8.3.7", tool=tool)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                # It ran, and the system refused it or had no such folder.
+                self.assertRegex(result.stderr, r"^sandbox-get-runtime: download failed: \[Errno \d+\]")
+                self.assertFalse(outside.exists())
+                self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_an_unpacker_that_was_taken_over_reaches_nothing(self):
+        (self.home / "secret").write_text("secret")
+        port = self.site.server_address[1]
+        tool = self.tool_unpacking_with(f"""
+import ctypes, socket
+def attempt(what, action):
+    try:
+        action()
+    except OSError:
+        return
+    got.append(what)
+got = []
+attempt("read home", lambda: open({str(self.home / "secret")!r}).read())
+attempt("write home", lambda: open({str(self.home / "planted")!r}, "w"))
+attempt("write root", lambda: open("/planted", "w"))
+attempt("write archive", lambda: open(source, "ab"))
+attempt("network", lambda: socket.create_connection(("127.0.0.1", {port}), 5))
+if {self.landlock()}:
+    attempt("past landlock", lambda: open("/landlock").read())
+if ctypes.CDLL(None).unshare(0x10000000) == 0:
+    got.append("user namespace")
+if any(key.startswith("SANDBOX_") or key == "HOME" for key in os.environ):
+    got.append("environment")
+open(out + "/allowed", "w").close()
+raise Failure("reached: " + repr(got))
+""")
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        self.site.requests.clear()
+        result = self.run_tool("renpy", "8.3.7", tool=tool)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stderr, "sandbox-get-runtime: reached: []\n")
+        self.assertFalse((self.home / "planted").exists())
+        self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_what_an_unpacker_that_was_taken_over_leaves_is_refused(self):
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        good = """
+import subprocess
+with tarfile.open(source) as archive:
+    archive.extractall(out, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+sdk = out + "/renpy-8.3.7-sdk"
+"""
+        for label, code, message in (
+                ("link", 'os.symlink("/etc/passwd", sdk + "/x")', "link out of the SDK folder"),
+                ("top link", 'os.rename(sdk, out + "/.a"); os.symlink("/etc", sdk)',
+                 "not unpacked as expected"),
+                ("only a link", 'shutil.rmtree(sdk); os.symlink("/etc", sdk)', "holds no SDK folder"),
+                ("fifo", 'os.mkfifo(sdk + "/x")', "unexpected kind of file"),
+                ("setuid", 'os.chmod(sdk + "/renpy.sh", 0o4755)', "unexpected permissions"),
+                ("writable", 'os.chmod(sdk + "/renpy.sh", 0o777)', "unexpected permissions"),
+                ("closed", 'os.chmod(sdk + "/renpy", 0)', "unexpected permissions"),
+                ("escape codes", 'raise Failure("a\\x1b[2Jb\\nc")', "a?[2Jb?c"),
+                ("no answer", "os._exit(0)", "did not finish"),
+                ("a crash", "os.kill(os.getpid(), 9); os.abort()", "did not finish")):
+            with self.subTest(label):
+                result = self.run_tool("renpy", "8.3.7", tool=self.tool_unpacking_with(good + code))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+                self.assertEqual(list(self.data.iterdir()), [])
+        # The same unpacker, leaving things as they should be.
+        result = self.run_tool("renpy", "8.3.7", tool=self.tool_unpacking_with(good))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_unpacker_gets_only_the_file_it_was_given(self):
+        # The parent answers reads of that one file, within its size.
+        tool = self.load_tool()
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable", padding=1000))
+        name = "Godot_v4.2.2-stable_export_templates.tpz"
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            remote = tool.RangeFile(f"{self.env['SANDBOX_GODOT_DOWNLOADS']}/4.2.2-stable/{name}", "x")
+            out = self.base / "out"
+            out.mkdir()
+            with self.assertRaisesRegex(tool.Failure, "past its end"):
+                # Told of a larger file than there is, it asks past its end.
+                tool.unpack_confined("godot", out, str(remote.size + 1), name, "x", remote=remote)
+
+    def test_sigterm_during_unpacking_stops_the_unpacker(self):
+        tool = self.tool_unpacking_with("""
+import time
+open(out + "/started", "w").close()
+time.sleep(120)
+""")
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        process = subprocess.Popen([sys.executable, "-I", str(tool), "renpy", "8.3.7"],
+                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 30
+            while not list(self.data.glob(".sandbox-get-runtime-*/unpacked/started")):
+                self.assertLess(time.monotonic(), deadline, "the unpacker never started")
+                time.sleep(0.02)
+            process.terminate()
+            self.assertNotEqual(process.wait(timeout=30), 0)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        self.assertEqual(list(self.data.iterdir()), [])
+        left = []
+        for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+            with contextlib.suppress(OSError):
+                if str(self.data).encode() in cmdline.read_bytes():
+                    left.append(cmdline)
+        self.assertEqual(left, [])
+
+    def test_without_a_working_bubblewrap_nothing_is_downloaded_or_unpacked(self):
+        self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable", padding=1000))
+        bin_dir = self.path_without("bwrap")
+        self.env["PATH"] = str(bin_dir)
+        for message in ("needs bubblewrap", "bwrap: No permissions to create new namespace"):
+            for args in (("renpy", "8.3.7"), ("godot", "4.2.2")):
+                with self.subTest(message, args=args):
+                    result = self.run_tool(*args)
                     self.assertEqual(result.returncode, 1, result.stdout)
-                    self.assertIn("link out of the SDK folder", result.stderr)
-                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
                     self.assertEqual(list(self.data.iterdir()), [])
+            bwrap = bin_dir / "bwrap"
+            bwrap.write_text("#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n")
+            bwrap.chmod(0o755)
+        self.assertFalse([path for path, _ in self.site.requests if path.endswith(".tar.bz2")])
 
     def test_renpy_top_folders_that_remove_and_list_could_not_handle_get_another_name(self):
         for top in ("renpy", "renpy-8.3.7\tbad", "renpy-8.3.7\nbad", "renpy-"):
