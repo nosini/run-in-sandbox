@@ -343,10 +343,10 @@ class GetRuntimeTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", str(tool or repo_path("sandbox-get-runtime")), *args],
                               env=self.env, capture_output=True, text=True, timeout=60)
 
-    def tool_unpacking_with(self, code):
-        """A copy of the tool whose confined Ren'Py unpacker is CODE, the body
-        of unpack_renpy(name, source, out): the checks it makes are gone, and
-        only the confinement and the parent's own checks are left."""
+    def tool_unpacking_with(self, code, task='renpy(name, source="/archive", out="/out")'):
+        """A copy of the tool whose confined unpacker is CODE, the body of
+        unpack_TASK: the checks it makes are gone, and only the confinement
+        and the parent's own checks are left."""
         folder = self.base / "altered"
         folder.mkdir(exist_ok=True)
         text = repo_path("sandbox-get-runtime").read_text()
@@ -355,11 +355,22 @@ class GetRuntimeTests(unittest.TestCase):
         body = "".join(f"    {line}\n" for line in code.strip().splitlines())
         tool = folder / "sandbox-get-runtime"
         tool.write_text(text.replace(
-            marker, f'def unpack_renpy(name, source="/archive", out="/out"):\n{body}\n\n{marker}'))
+            marker, f"def unpack_{task}:\n{body}\n\n{marker}"))
         for name in ("sandbox-landlock", "sandbox-seccomp", "sandbox-game-lib"):
             if not (folder / name).exists():
                 (folder / name).symlink_to(repo_path(name))
         return tool
+
+    GODOT_TASK = 'godot(size, name, runtime, out="/out")'
+
+    def script(self, name, text):
+        """An executable TEXT in a folder of its own, to stand in for NAME."""
+        folder = self.base / "stand-ins"
+        folder.mkdir(exist_ok=True)
+        path = folder / name
+        path.write_text(text)
+        path.chmod(0o755)
+        return path
 
     def path_without(self, *names):
         """A PATH folder with every system program but NAMES."""
@@ -989,6 +1000,16 @@ sdk = out + "/renpy-8.3.7-sdk"
 """
         for label, code, message in (
                 ("link", 'os.symlink("/etc/passwd", sdk + "/x")', "link out of the SDK folder"),
+                # Out of the folder and back in by its name, which it loses when
+                # it is moved into place: to ~/.local/share/keyrings, then.
+                ("link back in", 'os.rename(sdk, out + "/keyrings"); '
+                 'os.symlink("../../keyrings/login.keyring", out + "/keyrings/lib/leak")',
+                 "link out of the SDK folder"),
+                ("link back in through another", 'os.rename(sdk, out + "/keyrings"); '
+                 'os.symlink("..", out + "/keyrings/lib/up"); '
+                 'os.symlink("lib/up/../keyrings/login.keyring", out + "/keyrings/leak")',
+                 "link out of the SDK folder"),
+                ("link to itself", 'os.symlink("x", sdk + "/x")', "link out of the SDK folder"),
                 ("top link", 'os.rename(sdk, out + "/.a"); os.symlink("/etc", sdk)',
                  "not unpacked as expected"),
                 ("only a link", 'shutil.rmtree(sdk); os.symlink("/etc", sdk)', "holds no SDK folder"),
@@ -1011,6 +1032,7 @@ sdk = out + "/renpy-8.3.7-sdk"
 
     def test_signature_checkers_that_were_taken_over_reach_nothing(self):
         # Stand-ins for gpgv and openssl that try to get out, then say so.
+        # openssl's also vouches for everything, so that each call is made.
         (self.home / "secret").write_text("secret")
         port = self.site.server_address[1]
         bin_dir = self.path_without("gpgv", "openssl")
@@ -1026,7 +1048,7 @@ def attempt(what, action):
     got.append(what)
 attempt("read home", lambda: open({str(self.home / "secret")!r}).read())
 for path in ({str(self.home / "planted")!r}, "/planted", "/check/planted", "/check/SHA256SUMS",
-             "/check/checksums.txt", "/program"):
+             "/check/checksums.txt", "/check/key.pub", "/program"):
     attempt("write " + path, lambda: open(path, "a"))
 attempt("network", lambda: socket.create_connection(("127.0.0.1", {port}), 5))
 if {self.landlock()}:
@@ -1036,19 +1058,31 @@ if ctypes.CDLL(None).unshare(0x10000000) == 0:
 if any(key.startswith("SANDBOX_") or key == "HOME" for key in os.environ):
     got.append("environment")
 print("saw", sorted(os.listdir("/check")), "reached", got, file=sys.stderr)
-sys.exit(1)
+print("ML-DSA-87 Signature Verified Successfully")
 """
         for name in ("gpgv", "openssl"):
             (bin_dir / name).write_text(probe)
             (bin_dir / name).chmod(0o755)
         self.serve_renpy("8.3.7", sdk_tar("renpy-8.3.7-sdk", "8.3.7.1"))
         self.serve_kirikiri("v1", b"\x7fELF" + b"\1" * 60)
-        for args, saw in ((("renpy", "8.3.7"), ["checksums.txt", "key.gpg"]), (("kirikiri",), [])):
-            with self.subTest(args):
-                result = self.run_tool(*args)
-                self.assertEqual(result.returncode, 1, result.stdout)
-                self.assertTrue(result.stderr.endswith(f": saw {saw} reached []\n"), result.stderr)
-                self.assertEqual(list(self.data.iterdir()), [])
+        tool = self.load_tool()
+        said = []
+
+        def verify(*args, original=tool.verify_confined, **kwargs):
+            result = original(*args, **kwargs)
+            said.append(result.stderr.decode())
+            return result
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(tool, "verify_confined", verify), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(tool.Failure, "gpgv could not check"):
+                tool.get_renpy("8.3.7")
+            tool.get_kirikiri("")
+        first = ["SHA256SUMS", "SHA256SUMS.mldsa87.sig", "key.pub"]
+        both = ["SHA256SUMS", "SHA256SUMS.ed448.sig", "SHA256SUMS.mldsa87.sig", "key.pub"]
+        self.assertEqual(said, [f"saw {saw} reached []\n" for saw in
+                                (["checksums.txt", "key.gpg"], [], first, both)])
         self.assertFalse((self.home / "planted").exists())
 
     def test_a_signature_checker_cannot_flood_the_parent(self):
@@ -1064,9 +1098,91 @@ sys.exit(1)
 
     def test_a_signature_checker_that_hangs_is_ended(self):
         tool = self.load_tool()
+        slow = self.script("slow", "#!/bin/sh\nsleep 60\n")
         with mock.patch.object(tool, "VERIFY_TIMEOUT", 1), \
-                self.assertRaisesRegex(tool.Failure, "sleep did not finish"):
-            tool.verify_confined(shutil.which("sleep"), ["60"], self.base)
+                self.assertRaisesRegex(tool.Failure, "slow did not finish"):
+            tool.verify_confined(str(slow), [], self.base)
+
+    def test_godot_files_an_unpacker_that_was_taken_over_leaves_are_refused(self):
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable", padding=1000))
+        good = """
+version, program = out + "/version.txt", out + "/" + runtime
+for path, text in ((version, "4.2.2.stable\\n"), (program, "\\x7fELF")):
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, 0o755)
+"""
+        for label, code in (
+                ("runtime is a link", "os.unlink(program); os.symlink('version.txt', program)"),
+                ("version is a link", "os.unlink(version); os.symlink(runtime, version)"),
+                ("runtime is a folder", "os.unlink(program); os.mkdir(program)"),
+                ("large version", "open(version, 'a').write('x' * MAX_VERSION_TXT)"),
+                ("large runtime", "os.truncate(program, MAX_RUNTIME + 1)")):
+            with self.subTest(label):
+                tool = self.tool_unpacking_with(good + code, self.GODOT_TASK)
+                result = self.run_tool("godot", "4.2.2", tool=tool)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("not unpacked as expected", result.stderr)
+                self.assertEqual(list(self.data.iterdir()), [])
+        result = self.run_tool("godot", "4.2.2", tool=self.tool_unpacking_with(good, self.GODOT_TASK))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_an_unpacker_cannot_hold_up_the_parent(self):
+        self.serve_godot("4.2.2-stable", templates_zip("4.2.2.stable"))
+        for label, code, message in (
+                ("does not read", 'say("read 0 1000000"); time.sleep(20)', "stopped answering"),
+                ("says nothing", "time.sleep(20)", "stopped answering"),
+                ("closes its output", "os.close(1); os.close(2); time.sleep(20)", "stopped answering"),
+                ("reads the same again", 'while True: say("read 0 1"); sys.stdin.buffer.read(1)',
+                 "more than any"),
+                ("talks on", 'while True: say("hello")', "more than any")):
+            with self.subTest(label):
+                tool = self.load_tool(self.tool_unpacking_with(f"import time\n{code}", self.GODOT_TASK))
+                started = time.monotonic()
+                with mock.patch.dict(os.environ, self.env, clear=True), \
+                        mock.patch.object(tool, "UNPACK_TIMEOUT", 2, create=True), \
+                        mock.patch.object(tool, "MAX_RANGE_READ", 4 << 20), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaisesRegex(tool.Failure, message):
+                    tool.get_godot("4.2.2")
+                self.assertLess(time.monotonic() - started, 15)
+                self.assertEqual(list(self.data.iterdir()), [])
+
+    def test_all_of_a_signature_checkers_status_is_read_up_to_a_limit(self):
+        # More than a pipe holds, with what counts at the end.
+        tool = self.load_tool()
+        gpgv = self.script("gpgv", """#!/usr/bin/python3 -I
+import os, sys
+fd = int(sys.argv[sys.argv.index("--status-fd") + 1])
+line = b"[GNUPG:] NOTATION_DATA " + b"x" * 1000 + b"\\n"
+if "flood" in open("/check/checksums.txt").read():
+    while True:
+        os.write(fd, line)
+for _ in range(200):
+    os.write(fd, line)
+os.write(fd, b"[GNUPG:] VALIDSIG ABCD\\n")
+print("the signed text")
+""".replace("\\\\n", "\\n"))
+        self.env["PATH"] = f"{gpgv.parent}:{self.env['PATH']}"
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+                mock.patch.object(tool, "VERIFY_TIMEOUT", 10):
+            head = "-----BEGIN PGP SIGNED MESSAGE-----\n"
+            self.assertEqual(tool.vouched_checksums(head, "8.3.7", self.base), "the signed text\n")
+            with self.assertRaisesRegex(tool.Failure, "more than any signature"):
+                tool.vouched_checksums(head + "flood", "8.3.7", self.base)
+
+    def test_a_signature_checker_has_a_memory_limit(self):
+        tool = self.load_tool()
+        greedy = self.script("greedy", """#!/usr/bin/python3 -I
+try:
+    bytearray(2 << 30)
+    print("given")
+except MemoryError:
+    print("refused")
+""")
+        folder = self.base / "check"
+        folder.mkdir()
+        self.assertEqual(tool.verify_confined(str(greedy), [], folder).stdout, b"refused\n")
 
     def test_the_unpacker_gets_only_the_file_it_was_given(self):
         # The parent answers reads of that one file, within its size.

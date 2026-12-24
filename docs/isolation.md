@@ -575,7 +575,8 @@ apply to it as well.
 
 Afterwards the first process checks the result again: only plain files,
 folders and links that stay inside, nothing setuid or writable by others. Only
-then does it move the folder into place.
+then does it move the folder into place. An unpacker that stops answering is
+ended after 15 minutes.
 
 `gpgv` and `openssl`, which check the signatures on Ren'Py's and KiriKiri's
 downloads, run in the same kind of sandbox. They see only the key, the signed

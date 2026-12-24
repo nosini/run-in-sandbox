@@ -85,6 +85,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import zipfile
 import zlib
 from pathlib import Path
@@ -132,6 +133,10 @@ MAX_TAR_HEADERS = 16 << 20
 MAX_UNPACK_MEMORY = 1 << 30
 MAX_LINE = 8 << 10
 VERIFY_TIMEOUT = 60
+MAX_STATUS = 1 << 20
+# How long the unpacker may go without a word: a whole SDK is unpacked in one
+# silence, a minute or so on a slow disk.
+UNPACK_TIMEOUT = 15 * 60
 
 
 class Failure(Exception):
@@ -496,8 +501,9 @@ def verify_confined(program, args, folder, env=(), pass_fds=()):
     anything vouches for it. One taken over could still lie about that
     signature, but not touch anything else. Returns what it said, as bytes."""
     def limit():
-        # What it may write to the two files below, and so make us read.
+        # What it may write to a file, and so make us read.
         lower_limit(resource.RLIMIT_FSIZE, 2 * MAX_TEXT)
+        lower_limit(resource.RLIMIT_AS, MAX_UNPACK_MEMORY)
         lower_limit(resource.RLIMIT_CORE, 0)
     command = confinement(["/program", *args],
                           [(os.path.realpath(program), "/program"), (folder, "/check")], env=env)
@@ -519,6 +525,26 @@ def last_line(output):
     return printable(lines[-1])[:500] if lines else "it said nothing"
 
 
+class Patience:
+    """Ends PROCESS if what is done "with" this takes longer than
+    UNPACK_TIMEOUT, so that waiting for it always comes to an end."""
+
+    def __init__(self, process):
+        self.process, self.ran_out = process, False
+
+    def _end(self):
+        self.ran_out = True
+        self.process.kill()
+
+    def __enter__(self):
+        self.timer = threading.Timer(UNPACK_TIMEOUT, self._end)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def __exit__(self, *_):
+        self.timer.cancel()
+
+
 def unpack_confined(task, out=None, *args, archive=None, remote=None):
     """Run the CONFINED function TASK in a process that can read ARCHIVE, or
     ask for parts of the RangeFile REMOTE, and write into the folder OUT.
@@ -531,17 +557,28 @@ def unpack_confined(task, out=None, *args, archive=None, remote=None):
     process = subprocess.Popen(command,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT)
-    done, said = False, ""
+    done, said, spent = False, "", 0
+    patience = Patience(process)
     try:
-        while line := process.stdout.readline(MAX_LINE):
+        while True:
+            with patience:
+                line = process.stdout.readline(MAX_LINE)
+            if not line:
+                break
+            # Every line costs something, so that none can be said forever.
+            spent += 4096
+            if spent > MAX_RANGE_READ:
+                raise Failure("the confined unpacker asked for more than any runtime takes")
             text = line.decode("utf-8", "replace").rstrip("\n")
             if remote and (match := re.fullmatch(r"read ([0-9]{1,18}) ([0-9]{1,18})", text)):
                 offset, size = map(int, match.groups())
                 if offset + size > remote.size:
                     raise Failure(f"{remote.url}: read past its end")
+                # Also what RangeFile has at hand and does not count again.
+                spent += size
                 remote.seek(offset)
                 data = remote.read(size)
-                with contextlib.suppress(BrokenPipeError):   # it ended: read on for why
+                with patience, contextlib.suppress(BrokenPipeError):   # it ended: read on for why
                     process.stdin.write(data)
                     process.stdin.flush()
             elif remote and (match := re.fullmatch(r"left ([0-9]{1,18})", text)):
@@ -552,7 +589,10 @@ def unpack_confined(task, out=None, *args, archive=None, remote=None):
                 done = True
             elif text.strip():
                 said = printable(text)       # bwrap's or a helper's, or a traceback's end
+        # At once: bwrap holds the pipe too, and only its end closes it.
         status = process.wait()
+        if patience.ran_out:
+            raise Failure("the confined unpacker stopped answering")
         if status != 0 or not done:
             raise Failure("the confined unpacker did not finish: "
                           + (said or f"it exited with status {status}"))
@@ -569,14 +609,40 @@ def unpack_confined(task, out=None, *args, archive=None, remote=None):
         process.wait()
 
 
+def stays_inside(root, path):
+    """Whether the link PATH leads somewhere in ROOT without ever leaving it,
+    followed one step at a time as the kernel does. Where it ends up is not
+    enough: one that goes out and back in by ROOT's own name leads elsewhere
+    once ROOT is renamed."""
+    todo = os.path.relpath(path, root).split(os.sep)[::-1]
+    here, links = [], 0
+    while todo:
+        part = todo.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not here:
+                return False
+            here.pop()
+            continue
+        try:
+            target = os.readlink(os.path.join(root, *here, part))
+        except OSError:                          # no link, or not there
+            here.append(part)
+            continue
+        links += 1
+        if links > 40 or os.path.isabs(target):  # the kernel's own limit
+            return False
+        todo += target.split("/")[::-1]
+    return True
+
+
 def check_tree(root):
     """Refuse an unpacked folder holding anything but plain files, folders and
     links that stay inside it, or anything setuid or writable by others. The
     unpacker checks each entry as it goes; this looks at the finished tree,
     where a link may have gained a target that only later became a link, and
     does not take the unpacker's word for any of it."""
-    real = os.path.realpath(root)
-
     def unreadable(error):
         raise error
 
@@ -584,10 +650,8 @@ def check_tree(root):
         name = os.path.relpath(path, root)
         info = os.lstat(path)
         if stat.S_ISLNK(info.st_mode):
-            target = os.readlink(path)
-            if path == str(root) or os.path.isabs(target) or info.st_nlink > 1 \
-                    or not inside(os.path.realpath(path), real):
-                raise Failure(f"link out of the SDK folder: {name!r} -> {target!r}")
+            if path == str(root) or info.st_nlink > 1 or not stays_inside(root, path):
+                raise Failure(f"link out of the SDK folder: {name!r} -> {os.readlink(path)!r}")
             return
         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
             raise Failure(f"unexpected kind of file unpacked: {name!r}")
@@ -731,7 +795,13 @@ def get_godot(text):
         folder.mkdir(mode=0o755)
         unpack_confined("godot", folder, str(remote.size), name, runtime, remote=remote)
         check_tree(folder)
-        if set(os.listdir(folder)) != {"version.txt", runtime}:
+        # Two plain files: what reads them next would follow a link, and read
+        # a version.txt of any size.
+        expected = {"version.txt": MAX_VERSION_TXT, runtime: MAX_RUNTIME}
+        found = {entry.name: entry.stat(follow_symlinks=False) for entry in os.scandir(folder)}
+        if found.keys() != expected.keys() or any(
+                not stat.S_ISREG(info.st_mode) or info.st_size > expected[entry]
+                for entry, info in found.items()):
             raise Failure(f"{name} was not unpacked as expected")
         remote.progress.finish()
         status_entry, entry = lib('godot_template_entry "$1"', str(folder))
@@ -841,23 +911,20 @@ def vouched_checksums(checksums, folder, stage):
     (check / "key.gpg").write_bytes(dearmor(key_file.read_text(encoding="ascii", errors="replace")))
     (check / "checksums.txt").write_bytes(checksums.encode("utf-8"))
     # The signed text comes on stdout: gpgv 2.5 leaves --output FILE as
-    # FILE.part. Its status lines, a few hundred bytes, come on a pipe of
-    # their own, read once it has exited.
-    status_read, status_write = os.pipe()
-    try:
+    # FILE.part. Its status lines come in a file of their own: a pipe would
+    # hold it up once full.
+    with tempfile.TemporaryFile() as status_file:
         result = verify_confined(gpgv, ["--keyring", "/check/key.gpg",
-                                        "--status-fd", str(status_write), "--output", "-",
+                                        "--status-fd", str(status_file.fileno()), "--output", "-",
                                         "/check/checksums.txt"],
-                                 check, env=[("GNUPGHOME", "/check")], pass_fds=(status_write,))
-        os.close(status_write)
-        status_write = None
-        with os.fdopen(status_read, "rb") as status_file:
-            status_read = None
-            status = status_file.read(1 << 20).decode("utf-8", "replace")
-    finally:
-        for fd in (status_read, status_write):
-            if fd is not None:
-                os.close(fd)
+                                 check, env=[("GNUPGHOME", "/check")],
+                                 pass_fds=(status_file.fileno(),))
+        status_file.seek(0)
+        status = status_file.read(MAX_STATUS + 1)
+    if len(status) > MAX_STATUS:
+        raise Failure(f"gpgv said more than any signature needs of Ren'Py {folder}'s "
+                      "checksums.txt; not installing it")
+    status = status.decode("utf-8", "replace")
     if "[GNUPG:] " not in status:            # it says something of any signature
         raise Failure(f"gpgv could not check Ren'Py {folder}'s checksums.txt: "
                       f"{last_line(result.stderr)}")

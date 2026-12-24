@@ -244,7 +244,8 @@ unpacks it into `~/.local/share/renpy-VERSION-sdk/`. Every release since
 `FAFD 1498 44CD 47EA 464B A5C8 10B3 CD3B 7EB3 1D66`), which the project ships
 as `renpy-release-key.asc`. The signature is checked with `gpgv` before
 anything else is downloaded, and an SDK without a valid one is not installed.
-The archive is unpacked [in a sandbox of its own](isolation.md#runtime-downloads).
+Checking the signature and unpacking the archive each happen [in a sandbox of
+their own](isolation.md#runtime-downloads), which needs bubblewrap.
 Older releases were never signed; for those, that the SDK is Ren'Py's own
 rests on HTTPS to renpy.org:
 
@@ -425,7 +426,9 @@ Before downloading the engine, `sandbox-get-runtime` checks the release's
 (`kirikiri-release-mldsa87.pub` and `kirikiri-release-ed448.pub`), and checks
 the downloaded binary against that signed digest. On systems with OpenSSL older
 than 3.5 (without ML-DSA-87), it falls back to verifying the Ed448 signature
-alone and prints a note. Each release also carries a GitHub build provenance
+alone and prints a note. `openssl` runs [in a sandbox of its
+own](isolation.md#runtime-downloads), so installing a release needs bubblewrap;
+installing a file or URL does not. Each release also carries a GitHub build provenance
 attestation, which `gh attestation verify krkrsdl3-linux-x86_64 --repo
 nosini/kirikiri-native` checks when signed in to GitHub. The engine goes to
 `~/.local/share/kirikiri/krkrsdl3`; `KRKRSDL3=/path/to/krkrsdl3` or
