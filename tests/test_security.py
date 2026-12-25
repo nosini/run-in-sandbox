@@ -450,6 +450,7 @@ class HostPythonTests(unittest.TestCase):
 
     def test_the_users_settings_stay_out_of_the_tests(self):
         env = {"SANDBOX_SEPARATE_UID": "systemd", "XDG_DATA_HOME": "/x", "PROTON_DIR": "/x",
+               "GODOT_RUNTIME": "/x", "KRKRSDL3": "/x", "KRKRSDL3_URL": "/x",
                "SANDBOX_TEST_TMPDIR": "/x", "PATH": "/x", "XDG_RUNTIME_DIR": "/x"}
         drop_settings(env)
         self.assertEqual(sorted(env), ["PATH", "SANDBOX_TEST_TMPDIR", "XDG_RUNTIME_DIR"])
@@ -592,7 +593,8 @@ subprocess.Popen(child_argv)
                     cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
                 except OSError:
                     continue
-                if cmdline.split(b"\0")[0].endswith(b"bwrap"):
+                # Not one that is still a copy of the outer, before its exec.
+                if cmdline.split(b"\0")[:2] == [b"bwrap", os.fsencode(child_script)]:
                     child = int(pid)
                     break
             if child is None:
@@ -814,7 +816,8 @@ subprocess.Popen(child_argv)
                     cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
                 except OSError:
                     continue
-                if cmdline.split(b"\0")[0].endswith(b"bwrap"):
+                # Not one that is still a copy of the outer, before its exec.
+                if cmdline.split(b"\0")[:2] == [b"bwrap", os.fsencode(child_script)]:
                     child = int(pid)
                     break
             if child is None:
@@ -4926,6 +4929,9 @@ while True:
     data, anc, _, _ = client.recvmsg(64, socket.CMSG_SPACE(4))
     if data in (b"close", b"crash"):
         os.unlink(f"/tmp/.X{n}-lock")
+        # Before the clients: at a process's end the newest descriptors close
+        # first, and a program back in between would still connect here.
+        server.close()
         os._exit(0 if data == b"close" else 2)
     fds = array.array("i")
     for _, _, raw in anc:
@@ -5877,10 +5883,12 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.addCleanup(proc.stderr.close)
         self.addCleanup(proc.kill)
         for _ in range(100):
-            if running() or proc.poll() is not None:
+            # Kept: pasta goes on in a process of its own, and a second look
+            # could fall in between.
+            if (found := running()) or proc.poll() is not None:
                 break
             time.sleep(0.1)
-        self.assertTrue(running(), f"no process runs from {names}: {proc.stderr.read() if proc.poll() is not None else ''}")
+        self.assertTrue(found, f"no process runs from {names}: {proc.stderr.read() if proc.poll() is not None else ''}")
         # The systemd backend starts pasta before it executes the outer
         # bwrap, which --stop looks for: until then there is none to stop.
         for _ in range(50):
@@ -5921,7 +5929,9 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
             found = {}
             for p in Path("/proc").glob("[0-9]*"):
                 try:
-                    if os.path.basename(os.readlink(p / "exe")) in names:
+                    exe = os.readlink(p / "exe")
+                    # Another test's game may have the same name.
+                    if os.path.basename(exe) in names and exe.startswith(str(self.base)):
                         found[p.name] = (p / "attr/current").read_text().strip("\0\n")
                 except OSError:
                     continue
@@ -5933,10 +5943,11 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.addCleanup(proc.stderr.close)
         self.addCleanup(proc.kill)
         for _ in range(100):
-            if domains() or proc.poll() is not None:
+            # Kept: pasta goes on in a process of its own, and a second look
+            # could fall in between.
+            if (found := domains()) or proc.poll() is not None:
                 break
             time.sleep(0.1)
-        found = domains()
         self.assertTrue(found, proc.stderr.read() if proc.poll() is not None else "no pasta")
         for pid, context in found.items():
             self.assertEqual(context.split(":")[2], "sandbox_pasta_t", (pid, context))
@@ -7648,9 +7659,16 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         bindir = self.base / "bin"
         bindir.mkdir(exist_ok=True)
         recorder = bindir / "bwrap"
-        recorder.write_text('#!/usr/bin/python3\nimport json,sys\n'
+        # The helper of detect mode starts just before the game, and ends with
+        # it: this one lasts until the helper has recorded its call.
+        wait = "detect" in options and not missing_helper
+        recorder.write_text('#!/usr/bin/python3\nimport json,os,sys,time\n'
                             'if sys.argv[1:] == ["--help"]: print("--overlay")\n'
-                            'else: print(json.dumps(sys.argv[1:]))\n')
+                            'else:\n'
+                            '    print(json.dumps(sys.argv[1:]))\n'
+                            f'    for _ in range(200 if {wait} else 0):\n'
+                            f'        if os.path.exists({str(log)!r}) and os.path.getsize({str(log)!r}): break\n'
+                            '        time.sleep(0.05)\n')
         recorder.chmod(0o755)
         gs = bindir / "gamescope"
         gs.write_text("#!/bin/sh\nexit 99\n")

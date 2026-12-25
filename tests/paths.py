@@ -47,7 +47,8 @@ FILES = {
 # what they start. A test that wants one sets it.
 SETTINGS = {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
             "MANGOHUD", "PROTON_DIR", "MKXP_DIR", "KAWARIKI_DIR", "PGMMV_DIR", "NWJS_DIR",
-            "RENPY_SDK_DIR", "DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64"}
+            "RENPY_SDK_DIR", "GODOT_RUNTIME", "KRKRSDL3", "KRKRSDL3_URL",
+            "DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64"}
 
 
 def drop_settings(environ):
