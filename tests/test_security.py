@@ -4662,6 +4662,24 @@ main().catch((error) => { console.error(error); process.exit(1); });
                                 capture_output=True, text=True, timeout=20)
         self.assertNotEqual(launch.returncode, 0)
         self.assertIn("PipeWire 1.6.5 is older than 1.6.6", launch.stderr)
+        # Nor on one that was down as the requirements were checked.
+        native = self.runtime / "sandbox-pulse" / "native"
+        script = scripts / "sandbox-game"
+        original = script.read_text()
+        at = '\nSANDBOX_PULSE="$RT/sandbox-pulse/native"\n'
+        self.assertEqual(original.count(at), 1)
+        script.write_text(original.replace(at, f"\nmv {native}.later {native}{at}"))
+        native.rename(f"{native}.later")
+        launch = subprocess.run([str(script), "--require", "audio", "--headless", str(self.game), "/bin/true"],
+                                env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(launch.returncode, 0)
+        self.assertIn("not starting game: PipeWire 1.6.5 is older than 1.6.6", launch.stderr)
+        script.write_text(original)
+        # The version counts for a server found running without its unit too.
+        service.unlink()
+        result, unitless = line()
+        self.assertEqual(unitless.split()[0], "!!", unitless)
+        service.write_text("")
         library.write_text(library.read_text().replace('printf "1.6.5\\n"',
                                                        'printf "1.6.6\\n"'))
         result, current = line()

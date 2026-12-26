@@ -1389,7 +1389,7 @@ check_host() {
         _check_line '!!' sound "the desktop's own sockets: games can record (./install.sh --restrict-audio)"
     fi
     out="$(pipewire_version)"
-    if [ -e "$PULSE_UNIT" ]; then
+    if [ -e "$PULSE_UNIT" ] || [ -S "$rt/sandbox-pulse/native" ]; then
         if [ -z "$out" ]; then
             _check_line '!!' pipewire "version unknown: restricted sound needs PipeWire 1.6.6 or later (CVE-2026-5674)"
         elif pipewire_at_least "$out" 1.6.6; then
@@ -4630,6 +4630,12 @@ PULSE_HINT="./install.sh --restrict-audio sets one up"
 [ ! -e "$PULSE_UNIT" ] && [ ! -S "$SANDBOX_PULSE" ] \
     || PULSE_HINT="it is set up but not running: systemctl --user restart sandbox-pulse"
 PULSE_UP=0; ! pulse_answers "$SANDBOX_PULSE" || PULSE_UP=1
+# Required, it is judged again now that the game gets it: it may have been down
+# when the requirements were checked, and no sound meets this one too.
+if [ "$PULSE_UP" = 1 ] && required audio; then
+    UNMET="$(requirement_failures audio)"
+    [ -z "$UNMET" ] || { echo "sandbox-game: not starting $NAME: ${UNMET#audio: }" >&2; exit 1; }
+fi
 if [ "$PULSE_UP" = 1 ]; then
     AUDIO_ARGS=( --ro-bind "$SANDBOX_PULSE" "$RT/pulse/native"
         --setenv PULSE_SERVER "unix:$RT/pulse/native" )
