@@ -409,6 +409,10 @@ has none; `module-native-protocol-tcp` would open the sound server to the LAN.
   Everything connecting to it gets an access class of its own,
   `sandbox-game`. The game gets this socket alone, where Pulse clients look
   for one, and no PipeWire socket.
+- **That server confined as well.** Every game talks to it, and it runs outside
+  their sandboxes. systemd keeps it from the network, devices, the home folder
+  and most system calls; it sees PipeWire's configuration and socket and its own
+  folder.
 - **Nothing to record, nothing of others to see.** A game sees the outputs,
   the default-device setting and its own streams, and nothing else: no source
   or microphone, no monitor of a sink, no link factory, and none of other

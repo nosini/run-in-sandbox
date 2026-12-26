@@ -1,5 +1,10 @@
 # Installed to ~/.config/systemd/user/ by `install.sh --restrict-audio`.
 # See sandbox-pulse.conf for what this is and why it is separate.
+#
+# Every game talks to this server directly, and it runs outside their
+# sandboxes, so it is confined itself: of the home folder and the runtime
+# directory it sees its configuration, PipeWire's socket and its own folder,
+# and it has no network and no devices. PipeWire does the talking to those.
 [Unit]
 Description=Playback-only PulseAudio server for run-in-sandbox games
 Requires=pipewire.socket wireplumber.service
@@ -7,15 +12,38 @@ After=pipewire.socket pipewire.service wireplumber.service
 
 [Service]
 Type=simple
-NoNewPrivileges=yes
 Environment=PULSE_RUNTIME_PATH=%t/sandbox-pulse
-ExecStartPre=/usr/bin/mkdir -p %t/sandbox-pulse
-ExecStartPre=/usr/bin/chmod 0700 %t/sandbox-pulse
+RuntimeDirectory=sandbox-pulse
+RuntimeDirectoryMode=0700
+BindReadOnlyPaths=%t/pipewire-0 %E/pipewire
 ExecStart=/usr/bin/pipewire -c sandbox-pulse.conf
 Restart=on-failure
 Slice=session.slice
 MemoryMax=128M
 TasksMax=64
+# One byte: at 0 the kernel would still start the crash handler, as root.
+LimitCORE=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=private:localhost
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
 
 [Install]
 WantedBy=default.target

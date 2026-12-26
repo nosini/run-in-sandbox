@@ -2087,6 +2087,11 @@ class AudioPolicyTests(unittest.TestCase):
         requires = [line for line in unit.splitlines() if line.startswith('Requires=')]
         self.assertTrue(any('wireplumber.service' in line.split() for line in requires))
         self.assertIn('NoNewPrivileges=yes', body.splitlines())
+        # Every game talks to it, and it runs outside their sandboxes.
+        for line in ('ProtectHome=tmpfs', 'ProtectSystem=strict', 'PrivateNetwork=yes',
+                     'RestrictAddressFamilies=AF_UNIX', 'SystemCallFilter=@system-service',
+                     'BindReadOnlyPaths=%t/pipewire-0 %E/pipewire', 'LimitCORE=1'):
+            self.assertIn(line, body.splitlines())
 
     def test_access_script_claims_clients_only_after_activation(self):
         text = (ROOT / 'audio/sandbox-access.lua').read_text()
