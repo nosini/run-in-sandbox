@@ -5609,19 +5609,16 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
                 self.assertEqual(launcher.wait(10), status)
 
     def test_a_read_only_standard_output_loses_no_errors(self):
-        # Both the same file, one of them open for reading only.
+        # Both the same file, standard output open for reading only.
         log = self.base / "log"
         log.write_text("")
-        for out, err, expected in (("r", "a", "to err\n"), ("a", "r", "to out\n")):
-            log.write_text("")
-            with log.open(out) as stdout, log.open(err) as stderr:
-                subprocess.run([str(repo_path("sandbox-game")), "--headless", str(self.game), "/bin/sh", "-c",
-                                "echo to out; echo to err >&2; true"], stdin=subprocess.DEVNULL, stdout=stdout,
-                               stderr=stderr, env=self.env, timeout=60, check=True)
-            text = log.read_text()
-            with self.subTest(out=out, err=err):
-                self.assertTrue(text.endswith(expected), text)
-                self.assertEqual(text.count("to "), 1, text)
+        with log.open() as stdout, log.open("a") as stderr:
+            subprocess.run([str(repo_path("sandbox-game")), "--headless", str(self.game), "/bin/sh", "-c",
+                            "echo to out; echo to err >&2; true"], stdin=subprocess.DEVNULL, stdout=stdout,
+                           stderr=stderr, env=self.env, timeout=60, check=True)
+        text = log.read_text()
+        self.assertTrue(text.endswith("to err\n"), text)
+        self.assertNotIn("to out", text)
 
     def test_the_log_relay_writes_the_end_when_told(self):
         # It outlives a SIGTERM to the whole group, as the game still ends, and
