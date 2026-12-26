@@ -2,6 +2,7 @@
 """Unit tests for microvm/ initramfs caching, control bridge, and helpers."""
 import array
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import gzip
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -472,15 +473,17 @@ class SupervisorHelperTests(unittest.TestCase):
 
             def accept(self):
                 if not self.peers:
-                    raise OSError("done")
+                    raise OSError(errno.EBADF, "closed")
+                if isinstance(self.peers[0], OSError):
+                    raise self.peers.pop(0)
                 return self.peers.pop(0)
 
-        def accepted(cid):
+        def accepted(cid, *before_it):
             ours, theirs = socket.socketpair()
             self.addCleanup(theirs.close)
             server = agent.AttachServer.__new__(agent.AttachServer)
             server.stop_event, server.unix_socket = threading.Event(), None
-            server.srv, served = Listener([(ours, (cid, 1234))]), []
+            server.srv, served = Listener([*before_it, (ours, (cid, 1234))]), []
             server._serve = lambda conn: (served.append(conn), conn.close())
             before = set(threading.enumerate())
             server._accept_loop()
@@ -491,6 +494,59 @@ class SupervisorHelperTests(unittest.TestCase):
         self.assertEqual(accepted(2), (1, -1))          # the host
         self.assertEqual(accepted(3), (0, -1))          # the guest itself
         self.assertEqual(accepted(1), (0, -1))          # and by way of loopback
+        # The game can use up what an accept needs; the port must not go free.
+        short = [OSError(code, os.strerror(code)) for code in
+                 (errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ECONNABORTED)]
+        self.assertEqual(accepted(2, *short), (1, -1))
+
+    def test_guest_agent_bounds_what_the_game_can_open(self):
+        import threading
+        from unittest import mock
+        from importlib.machinery import SourceFileLoader
+        agent = SourceFileLoader("guest_agent_cap", str(AGENT_BIN)).load_module()
+        release = threading.Event()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "pulse" / "native"
+            with mock.patch.object(agent.UnixToVsockBridge, "_handle",
+                                   lambda self, client: (release.wait(30), client.close())):
+                bridge = agent.UnixToVsockBridge(path, 5002, threading.Event())
+                clients, before = [], threading.active_count()
+                try:
+                    for _ in range(3 * 32):
+                        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        clients.append(c)
+                        c.connect(str(path))
+                    # The last ones are refused: end of file, not a wait.
+                    for c in clients[-8:]:
+                        c.settimeout(3)
+                        self.assertEqual(c.recv(1), b"")
+                    self.assertLessEqual(threading.active_count() - before, 32)
+                    # And room again once the others have ended.
+                    release.set()
+                    for c in clients:
+                        c.settimeout(5)
+                        self.assertEqual(c.recv(1), b"")
+                    release.clear()
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as late:
+                        late.connect(str(path))
+                        late.settimeout(1)
+                        with self.assertRaises(TimeoutError):
+                            late.recv(1)
+                finally:
+                    release.set()
+                    for c in clients:
+                        c.close()
+                    bridge.stop_event.set()
+                    bridge.close()
+
+        # Nor does a thread that cannot be started end the service.
+        ours, theirs = socket.socketpair()
+        with ours, theirs, mock.patch.object(agent.threading.Thread, "start",
+                                             side_effect=RuntimeError("can't start new thread")):
+            srv = mock.Mock()
+            srv.accept.side_effect = [(ours, (2, 1)), OSError(errno.EBADF, "closed")]
+            agent.accept_connections(srv, threading.Event(), 1, lambda conn: None)
+            self.assertEqual(ours.fileno(), -1)
 
     def test_build_host_net_policy_and_stop_verifies_pasta_exe(self):
         from unittest import mock

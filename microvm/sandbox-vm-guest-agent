@@ -86,6 +86,8 @@ VMADDR_CID_ANY = 0xFFFFFFFF
 FRAME_HDR = struct.Struct("!BI")
 MAX_FRAME_SIZE = 256 * 1024
 MAX_REQ_SIZE = 64 * 1024
+MAX_BRIDGED = 32        # connections at once to each of the host's services
+MAX_SESSIONS = 16       # sandbox-attach sessions at once
 
 MSG_REQ = 0x01
 MSG_STDIN = 0x02
@@ -198,6 +200,40 @@ def _pump_bidirectional(a, b):
                 pass
 
 
+def accept_connections(srv, stop_event, limit, handle, admit=lambda peer: True):
+    """Run HANDLE for each connection to SRV in a thread, at most LIMIT at
+    once. The game can use up descriptors, memory and threads: what fails for
+    want of them is tried again, since a server that gave up would leave its
+    port to the game."""
+    slots = threading.BoundedSemaphore(limit)
+
+    def run(conn):
+        try:
+            handle(conn)
+        finally:
+            conn.close()
+            slots.release()
+
+    while not stop_event.is_set():
+        try:
+            conn, peer = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.EBADF, errno.EINVAL):
+                break                       # closed
+            stop_event.wait(0.05)
+            continue
+        if not admit(peer) or not slots.acquire(blocking=False):
+            conn.close()
+            continue
+        try:
+            threading.Thread(target=run, args=(conn,), daemon=True).start()
+        except RuntimeError:                # no thread to be had
+            conn.close()
+            slots.release()
+
+
 class UnixToVsockBridge:
     """Listens on a guest Unix socket and bridges each client to a host vsock port."""
 
@@ -223,15 +259,7 @@ class UnixToVsockBridge:
         self.thread.start()
 
     def _accept_loop(self):
-        while not self.stop_event.is_set():
-            try:
-                client, _ = self.srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            t = threading.Thread(target=self._handle, args=(client,), daemon=True)
-            t.start()
+        accept_connections(self.srv, self.stop_event, MAX_BRIDGED, self._handle)
 
     def _handle(self, client):
         upstream = None
@@ -727,35 +755,22 @@ class AttachServer:
         else:
             self.srv = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
             self.srv.bind((VMADDR_CID_ANY, vsock_port))
-        self.srv.listen(8)
+        # Room for the host beside what the game has waiting to be refused.
+        self.srv.listen(64)
         self.srv.settimeout(0.5)
         self.thread = threading.Thread(target=self._accept_loop, daemon=True)
         self.thread.start()
 
     def _accept_loop(self):
-        while not self.stop_event.is_set():
-            try:
-                conn, peer = self.srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            # The host alone may ask: a program in the guest that reaches this
-            # port would start others outside its own Landlock scope.
-            if self.unix_socket is None and peer[0] != VMADDR_CID_HOST:
-                conn.close()
-                continue
-            t = threading.Thread(target=self._serve, args=(conn,), daemon=True)
-            t.start()
+        accept_connections(self.srv, self.stop_event, MAX_SESSIONS, self._serve, self._admit)
+
+    def _admit(self, peer):
+        # The host alone may ask: a program in the guest that reaches this
+        # port would start others outside its own Landlock scope.
+        return self.unix_socket is not None or peer[0] == VMADDR_CID_HOST
 
     def _serve(self, conn):
-        try:
-            handle_attach_client(conn, self.windows)
-        finally:
-            try:
-                conn.close()
-            except OSError:
-                pass
+        handle_attach_client(conn, self.windows)
 
     def close(self):
         try:
