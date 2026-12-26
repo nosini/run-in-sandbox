@@ -291,11 +291,13 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False, nested=F
          ArgCmp(0, CMP_MASKED_EQ, UFFD_USER_MODE_ONLY, 0))
     # sandbox-game starts everything with a core limit of one byte, which keeps
     # the kernel from starting the host's crash handler, as root, on a crashed
-    # game. A limit of 0 does not, so a game may not lower it to that. (The
-    # icon reader sets that limit itself, under its filter.)
-    if not nested:
-        rule(act(EPERM), "setrlimit", ArgCmp(0, CMP_MASKED_EQ, INT, RLIMIT_CORE))
-        rule(act(EPERM), "prlimit64", ArgCmp(1, CMP_MASKED_EQ, INT, RLIMIT_CORE),
+    # game. A limit of 0 does not, so a game may not lower it to that. It is told
+    # that it worked: there are no core dumps either way, and a script with
+    # `set -e` and `ulimit -c 0` would end there. (The icon reader sets that
+    # limit itself, under its filter.) SANDBOX_CORE_DUMPS=1 leaves limits alone.
+    if not nested and os.environ.get("SANDBOX_CORE_DUMPS") != "1":
+        rule(act(0), "setrlimit", ArgCmp(0, CMP_MASKED_EQ, INT, RLIMIT_CORE))
+        rule(act(0), "prlimit64", ArgCmp(1, CMP_MASKED_EQ, INT, RLIMIT_CORE),
              ArgCmp(2, CMP_NE, 0, 0))
     for request in IDENTITY_IOCTLS:
         rule(act(errno.ENOTTY), "ioctl", ArgCmp(1, CMP_MASKED_EQ, INT, request))

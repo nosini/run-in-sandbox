@@ -5506,7 +5506,9 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
             "resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))\n")
         if os.uname().machine == "x86_64":
             self.assertEqual(self.run_guest("python3 /game/probe.py").stdout.split(),
-                             ["-1"] * 4 + ["1", "1"])
+                             ["0"] * 4 + ["1", "1"])
+        # A start script that wants no core dumps goes on.
+        self.assertEqual(self.run_guest("set -e; ulimit -c 0; echo on").stdout.split(), ["on"])
         # The starter that stays above the game ends the way the game did.
         crashed = self.cli("--headless", self.game, "/bin/sh", "-c", "kill -SEGV $$", check=False)
         self.assertEqual(crashed.returncode, 128 + signal.SIGSEGV, crashed.stderr)
@@ -5516,6 +5518,7 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         limits = self.run_guest("ulimit -Hc").stdout.strip()
         self.assertEqual(limits, subprocess.run(["sh", "-c", "ulimit -Hc"], capture_output=True,
                                                 text=True).stdout.strip())
+        self.assertEqual(self.run_guest("ulimit -c 0; ulimit -Hc").stdout.strip(), "0")
 
     def to_log(self, script, limit=None, *options):
         """What a launch leaves in the file its output goes to, and its status."""

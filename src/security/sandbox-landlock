@@ -394,8 +394,8 @@ def finish(status):
         sig = os.WTERMSIG(status)
         # The game may have dumped a core already; this process has none worth
         # keeping. One byte, not 0, keeps the host's crash handler from being
-        # started as well (see sandbox-game). Under the game's filter this is
-        # refused, and the limit is that already.
+        # started as well (see sandbox-game). Under the game's filter this does
+        # nothing, and the limit is that already.
         try:
             resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
         except (OSError, ValueError):

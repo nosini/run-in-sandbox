@@ -727,7 +727,8 @@ When a program crashes, the kernel starts the host's crash handler, usually
 program's memory and store a copy. A game decides what is in that memory.
 Everything `sandbox-game` starts therefore runs with a core size limit of one
 byte, which tells the kernel not to start the handler; at 0 it would still start.
-The game can neither raise the limit nor lower it to 0.
+The game can neither raise the limit nor lower it to 0. Changing it appears to
+work, so that a start script with `ulimit -c 0` in it goes on.
 
 So there are no core dumps of games. `SANDBOX_CORE_DUMPS=1` leaves the limit as it
 was for one launch, to look into a crash. Where the core size limit is 0

@@ -199,7 +199,7 @@ fi
 # which then only stores nothing. Set here, on the launcher, so that everything
 # started from it has it: the game, the render server, the microVM, and the
 # helpers that read a game's files. The game cannot raise it, and its filter
-# refuses lowering it to 0 (see sandbox-seccomp). Where the limit is 0 already,
+# keeps it from lowering it to 0 (see sandbox-seccomp). Where the limit is 0 already,
 # it cannot be raised to one, and stays as it is.
 [ "${SANDBOX_CORE_DUMPS:-0}" = 1 ] || prlimit --pid "$$" --core=1:1 2>/dev/null || true
 
