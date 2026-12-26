@@ -680,7 +680,7 @@ MAX_FRAME = 256 * 1024
 MSG_REQ, MSG_STDIN, MSG_WINCH, MSG_SIGNAL = 0x01, 0x02, 0x03, 0x04
 MSG_STDOUT, MSG_STDERR, MSG_EXIT, MSG_ERROR = 0x11, 0x12, 0x13, 0x14
 
-path, argv = sys.argv[1], sys.argv[2:]
+path, mode, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
 for fd in (0, 1, 2):
     try:
         os.fstat(fd)
@@ -757,7 +757,8 @@ if conn is None:
     sys.exit(f"sandbox-attach: cannot reach microVM attach socket: {msg}")
 
 terminal = os.isatty(0) and os.isatty(1)
-req = {"argv": argv, "env": {"TERM": os.environ.get("TERM") or "dumb"}, "terminal": terminal}
+req = {"argv": argv, "env": {"TERM": os.environ.get("TERM") or "dumb"}, "terminal": terminal,
+       "wine": mode == "wine"}
 if terminal:
     req["size"] = list(struct.unpack("4H", fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))[:2])
 
@@ -943,7 +944,7 @@ verify_target "$TOUTER" "$TARGET" "$TNAME" "$TBACKEND" "$TATTACH_SOCK" || {
 if [ "$TBACKEND" = microvm ]; then
     [ -n "$TATTACH_SOCK" ] || {
         echo "$SELF: '$TNAME' has no attach socket" >&2; exit 1; }
-    exec python3 -I -c "$VM_CLIENT" "$TATTACH_SOCK" /bin/bash -c "$INNER" "$SELF" "$MODE" ${ARGS[@]+"${ARGS[@]}"}
+    exec python3 -I -c "$VM_CLIENT" "$TATTACH_SOCK" "$MODE" /bin/bash -c "$INNER" "$SELF" "$MODE" ${ARGS[@]+"${ARGS[@]}"}
 fi
 ENTER=()
 OUTER="$TOUTER"

@@ -457,7 +457,9 @@ class SupervisorHelperTests(unittest.TestCase):
             self.assertIn("--discord-socket /tmp/xdg-runtime/discord-ipc-0", txt)
             self.assertIn("--attach-port 5004", txt)
             self.assertIn('kill "$AGENT_PID"', txt)
-            self.assertIn('python3 -I /helpers/sandbox-vm-guest-agent --scope-exec -- "$@"', txt)
+            starter = "--wine-starter /tmp/xdg-runtime/.wine-starter"
+            self.assertIn(f"--attach-port 5004 {starter} ", txt)
+            self.assertIn(f'python3 -I /helpers/sandbox-vm-guest-agent --scope-exec {starter} -- "$@"', txt)
 
     def test_attach_service_answers_the_host_alone(self):
         import threading
@@ -783,6 +785,27 @@ class GuestAgentAndAttachTests(unittest.TestCase):
         self.assertEqual(dst.read_bytes(), b"SAVE_DATA_12345\n")
         self.assertIn(f"put {dst}", put.stdout)
 
+    def test_only_a_windows_program_is_asked_for_as_one(self):
+        self._write_record("testvm", proton=True)
+        self.sock.unlink()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+            srv.bind(str(self.sock))
+            srv.listen(1)
+            srv.settimeout(10)
+            for args, wine in ((["--exec", "--", "/bin/true"], False),
+                               (["/game/tool.exe"], True)):
+                client = subprocess.Popen([str(SANDBOX_ATTACH), "--name", "testvm", *args],
+                                          stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                          env=self._env())
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        size = struct.unpack("!BI", conn.recv(5, socket.MSG_WAITALL))[1]
+                        req = json.loads(conn.recv(size, socket.MSG_WAITALL))
+                finally:
+                    client.wait(timeout=10)
+                self.assertIs(req["wine"], wine)
+
     def test_attach_pty_shell_and_oversized_frame_rejection(self):
         self._write_record("testvm")
         master, slave = pty.openpty()
@@ -864,6 +887,97 @@ class GuestAgentAndAttachTests(unittest.TestCase):
             capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def _agent_with_starter(self):
+        """An agent of the test's own, with its socket and that of its
+        starter for Windows programs."""
+        sock, starter = (Path(tempfile.mkdtemp(dir=self.base)) / n for n in ("s", "wine-starter"))
+        ready = self.base / f"{sock.parent.name}.ready"
+        agent = subprocess.Popen(
+            [sys.executable, "-I", str(AGENT_BIN), "--attach-unix-socket", str(sock),
+             "--wine-starter", str(starter), "--ready-file", str(ready)],
+            stdin=subprocess.DEVNULL)
+        self.addCleanup(agent.wait)
+        self.addCleanup(agent.kill)
+        deadline = time.monotonic() + 5
+        while not ready.exists() and agent.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(ready.exists(), "guest agent did not become ready")
+        return agent, sock, starter
+
+    def test_windows_programs_reach_the_game_and_not_the_agent(self):
+        agent, sock, starter = self._agent_with_starter()
+        pidfile = self.base / "game.pid"
+        game = subprocess.Popen(
+            [sys.executable, "-I", str(AGENT_BIN), "--scope-exec",
+             "--wine-starter", str(starter), "--",
+             sys.executable, "-c",
+             "import ctypes, os, time\n"
+             # Yama's own limit is not what is tested here.
+             "ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0)\n"
+             f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+             "time.sleep(60)"],
+            stdin=subprocess.DEVNULL)
+        self.addCleanup(game.wait)
+        self.addCleanup(game.kill)
+        deadline = time.monotonic() + 10
+        while not (pidfile.exists() and pidfile.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        game_pid = int(pidfile.read_text())
+        self.assertFalse(starter.exists(), "the game could connect to the starter's socket")
+
+        probe = self.base / "probe"
+        probe.write_text(f"""#!{sys.executable} -I
+import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+def reaches(pid):
+    try:
+        os.kill(pid, 0)
+        signals = True
+    except PermissionError:
+        signals = False
+    traces = libc.ptrace(16, pid, 0, 0) == 0        # PTRACE_ATTACH
+    if traces:
+        os.waitpid(pid, 0)
+        libc.ptrace(17, pid, 0, 0)
+    return signals, traces
+print("agent", *reaches({agent.pid}), "game", *reaches({game_pid}))
+""")
+        probe.chmod(0o755)
+        def ask(wine):
+            req = json.dumps({"argv": [str(probe)], "terminal": False, "wine": wine}).encode()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(10)
+                s.connect(str(sock))
+                s.sendall(struct.pack("!BI", 0x01, len(req)) + req)
+                out = b""
+                while b"\x13" not in out:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    out += chunk
+                return out.decode("latin-1")
+
+        self.assertIn("agent False False game True True", ask(True))
+        self.assertIn("game True True", ask(False))
+
+        # The agent's port is free once it ends: the game goes with it.
+        agent.kill()
+        agent.wait()
+        self.assertEqual(game.wait(timeout=10), 128 + signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while Path(f"/proc/{game_pid}").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(Path(f"/proc/{game_pid}").exists())
+
+    def test_starter_for_windows_programs_exits_as_the_game_did(self):
+        for command, status in (("exit 7", 7), ("kill -TERM $$", 128 + signal.SIGTERM)):
+            _agent, _sock, starter = self._agent_with_starter()
+            r = subprocess.run(
+                [sys.executable, "-I", str(AGENT_BIN), "--scope-exec",
+                 "--wine-starter", str(starter), "--", "/bin/sh", "-c", command],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, status, r.stderr)
 
     def test_attach_pipe_disconnect_kills_orphan_and_pty_bad_size(self):
         pidfile = self.base / "orphan.pid"

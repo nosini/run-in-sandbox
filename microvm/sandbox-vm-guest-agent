@@ -7,6 +7,9 @@ Provides three optional host-mediated channels for the running guest session:
   3. Bounded attach server on AF_VSOCK (port 5004) for sandbox-attach
      (--shell, --exec, --put, and Proton/Wine tools).
 
+With --scope-exec it starts the game instead, and then serves the attach
+requests for Windows programs: see run_game().
+
 All framing sizes are bounded and every worker thread cleans up on disconnect.
 """
 import argparse
@@ -54,7 +57,7 @@ def enter_child_landlock_scope():
     A process in a child domain cannot signal or ptrace processes in ancestor
     domains (guest-run.sh, sommelier, sandbox-vm-guest-agent, and native tools
     started by sandbox-attach), while ancestor domains can still inspect and
-    signal the game.
+    signal the game. Windows programs are in between: see run_game().
     """
     libc = ctypes.CDLL(None, use_errno=True)
     attr = _LandlockRulesetAttr(0, 0, LANDLOCK_SCOPE_SIGNAL)
@@ -268,8 +271,9 @@ def _set_winsize(fd, rows, cols):
         pass
 
 
-def handle_attach_client(conn):
-    """Serve one framed sandbox-attach session over a stream socket."""
+def handle_attach_client(conn, windows=None):
+    """Serve one framed sandbox-attach session over a stream socket. WINDOWS
+    takes the connection and the request of one for a Windows program."""
     conn.settimeout(15.0)
     try:
         mtype, payload = recv_frame(conn, max_size=MAX_REQ_SIZE)
@@ -281,6 +285,10 @@ def handle_attach_client(conn):
         return
     if mtype != MSG_REQ or payload is None:
         return
+    handle_request(conn, payload, windows)
+
+
+def handle_request(conn, payload, windows=None):
     try:
         req = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -296,6 +304,16 @@ def handle_attach_client(conn):
             send_frame(conn, MSG_ERROR, "invalid argv")
         except OSError:
             pass
+        return
+
+    if windows is not None and req.get("wine"):
+        try:
+            windows(conn, payload)
+        except OSError as exc:
+            try:
+                send_frame(conn, MSG_ERROR, f"starting a Windows program: {exc.strerror or exc}")
+            except OSError:
+                pass
         return
 
     terminal = bool(req.get("terminal"))
@@ -570,11 +588,133 @@ def _run_attached_pipes(conn, argv, env):
         pass
 
 
+class WindowsStarter:
+    """The agent's end of the connection to run_game()'s starter, which gets
+    the attach requests for Windows programs. The starter removes the socket
+    before it starts the game, so nothing the game runs can connect."""
+
+    def __init__(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        self.lock = threading.Lock()
+        self.conn = None
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.listener.bind(str(path))
+        os.chmod(path, 0o600)
+        self.listener.listen(1)
+        self.listener.setblocking(False)
+
+    def __call__(self, conn, payload):
+        with self.lock:
+            if self.conn is None:
+                try:
+                    self.conn, _ = self.listener.accept()
+                except BlockingIOError:
+                    raise OSError("the game has not started yet") from None
+                # A Windows program can stop the starter.
+                self.conn.settimeout(5.0)
+            # A timeout on this end makes the shared description non-blocking.
+            conn.settimeout(None)
+            socket.send_fds(self.conn, [payload], [conn.fileno()])
+
+    def close(self):
+        for sock in (self.conn, self.listener):
+            if sock is not None:
+                sock.close()
+
+
+def no_windows_programs(_conn, _payload):
+    raise OSError("there is no starter for them")
+
+
+def serve_windows_programs(agent):
+    """Run what the agent passes on, until the agent ends."""
+    def serve(conn, payload):
+        with conn:
+            handle_request(conn, payload)
+
+    while True:
+        try:
+            payload, fds, _, _ = socket.recv_fds(
+                agent, MAX_REQ_SIZE, 1, socket.MSG_CMSG_CLOEXEC)
+        except InterruptedError:
+            continue
+        except OSError:
+            return
+        if not payload:
+            return
+        for fd in fds:
+            conn = socket.socket(fileno=fd)
+            try:
+                threading.Thread(target=serve, args=(conn, payload), daemon=True).start()
+            except RuntimeError:
+                conn.close()
+
+
+def run_game(argv, starter_socket):
+    """Start the game, stay behind as the starter for Windows programs, and
+    exit as the game did.
+
+    The game can take over a Windows program: it controls the wineserver and
+    the prefix that one uses. Such a program must be able to reach the game,
+    as Cheat Engine does, but not the agent, whose port the game could then
+    take to get everything a later sandbox-attach sends. So there are three
+    Landlock domains, one inside the other: the agent's, with the native
+    programs it starts; this process's, with the Windows programs; and the
+    game's. A Windows program can end this process, and the game with it.
+    """
+    agent = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    agent.connect(starter_socket)
+    os.unlink(starter_socket)
+    _set_non_dumpable()
+    enter_child_landlock_scope()
+    game = os.fork()
+    if game == 0:
+        try:
+            agent.close()
+            enter_child_landlock_scope()
+            exec_game(argv)
+        except OSError as exc:
+            print(f"sandbox-vm-guest-agent: {argv[0]}: {exc.strerror or exc}", file=sys.stderr)
+        finally:
+            os._exit(127)
+
+    def forward(sig, _frame):
+        try:
+            os.kill(game, sig)
+        except ProcessLookupError:
+            pass
+    for sig in ALLOWED_SIGNALS:
+        signal.signal(sig, forward)
+
+    def serve():
+        serve_windows_programs(agent)
+        # Without the agent its port is free for the game to take. Landlock
+        # keeps this to the Windows programs and the game.
+        try:
+            os.kill(-1, signal.SIGKILL)
+        except OSError:
+            pass
+        os._exit(128 + signal.SIGKILL)
+
+    threading.Thread(target=serve, daemon=True).start()
+    code = os.waitstatus_to_exitcode(os.waitpid(game, 0)[1])
+    os._exit(code if code >= 0 else 128 - code)
+
+
+def exec_game(argv):
+    for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(sig, signal.SIG_DFL)
+    os.execvp(argv[0], argv)
+
+
 class AttachServer:
     """Listens on AF_VSOCK (or AF_UNIX in container tests) for attach sessions."""
 
-    def __init__(self, stop_event, vsock_port=0, unix_socket=""):
+    def __init__(self, stop_event, vsock_port=0, unix_socket="", windows=None):
         self.stop_event = stop_event
+        self.windows = windows
         self.unix_socket = Path(unix_socket) if unix_socket else None
         if self.unix_socket is not None:
             try:
@@ -610,7 +750,7 @@ class AttachServer:
 
     def _serve(self, conn):
         try:
-            handle_attach_client(conn)
+            handle_attach_client(conn, self.windows)
         finally:
             try:
                 conn.close()
@@ -632,14 +772,17 @@ class AttachServer:
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "--scope-exec":
         rest = sys.argv[2:]
+        starter_socket = ""
+        if rest[:1] == ["--wine-starter"]:
+            starter_socket, rest = rest[1], rest[2:]
         if rest[:1] == ["--"]:
             rest = rest[1:]
         if not rest:
             sys.exit("sandbox-vm-guest-agent: --scope-exec requires a command")
+        if starter_socket:
+            run_game(rest, starter_socket)
         enter_child_landlock_scope()
-        for sig in (signal.SIGPIPE, signal.SIGXFSZ):
-            signal.signal(sig, signal.SIG_DFL)
-        os.execvp(rest[0], rest)
+        exec_game(rest)
 
     p = argparse.ArgumentParser(description="Guest vsock bridge and attach agent.")
     p.add_argument("--pulse-socket", default="")
@@ -648,6 +791,8 @@ def main():
     p.add_argument("--discord-port", type=int, default=0)
     p.add_argument("--attach-port", type=int, default=0)
     p.add_argument("--attach-unix-socket", default="")
+    p.add_argument("--wine-starter", default="",
+                   help="Socket for --scope-exec to get the requests for Windows programs from")
     p.add_argument("--ready-file", default="")
     args = p.parse_args()
 
@@ -672,8 +817,12 @@ def main():
         if args.discord_socket and args.discord_port > 0:
             services.append(UnixToVsockBridge(args.discord_socket, args.discord_port, stop_event))
         if args.attach_port > 0 or args.attach_unix_socket:
+            windows = no_windows_programs
+            if args.wine_starter:
+                windows = WindowsStarter(args.wine_starter)
+                services.append(windows)
             services.append(AttachServer(stop_event, vsock_port=args.attach_port,
-                                         unix_socket=args.attach_unix_socket))
+                                         unix_socket=args.attach_unix_socket, windows=windows))
         if args.ready_file:
             rf = Path(args.ready_file)
             rf.parent.mkdir(parents=True, exist_ok=True)

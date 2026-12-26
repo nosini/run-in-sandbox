@@ -43,6 +43,7 @@ CTRL_VSOCK_PORT = 4401
 PULSE_VSOCK_PORT = 5002
 DISCORD_VSOCK_PORT = 5003
 ATTACH_VSOCK_PORT = 5004
+WINE_STARTER_SOCKET = "/tmp/xdg-runtime/.wine-starter"      # in the guest
 HANDSHAKE_TIMEOUT_S = 20.0
 
 NS_GET_USERNS = 0xB701
@@ -1196,7 +1197,8 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
             agent_cmd += ["--discord-socket", "/tmp/xdg-runtime/discord-ipc-0",
                           "--discord-port", str(DISCORD_VSOCK_PORT)]
         if use_attach:
-            agent_cmd += ["--attach-port", str(ATTACH_VSOCK_PORT)]
+            agent_cmd += ["--attach-port", str(ATTACH_VSOCK_PORT),
+                          "--wine-starter", WINE_STARTER_SOCKET]
         lines += [
             "rm -f /tmp/xdg-runtime/.agent-ready",
             f"{shlex.join(agent_cmd)} &",
@@ -1212,8 +1214,9 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
             "fi",
         ]
     if use_agent:
+        starter = f"--wine-starter {WINE_STARTER_SOCKET} " if use_attach else ""
         lines += [
-            'python3 -I /helpers/sandbox-vm-guest-agent --scope-exec -- "$@"',
+            f'python3 -I /helpers/sandbox-vm-guest-agent --scope-exec {starter}-- "$@"',
         ]
     else:
         lines += [
