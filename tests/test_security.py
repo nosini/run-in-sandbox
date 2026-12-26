@@ -5578,10 +5578,16 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
             "print(libc.setrlimit(4, zero), libc.syscall(160, 4, zero),\n"
             "      libc.syscall(302, 0, 4, zero, None), libc.syscall(302, 0, ctypes.c_long(1 << 32 | 4), zero, None))\n"
             "print(*resource.getrlimit(resource.RLIMIT_CORE))\n"
-            "resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))\n")
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))\n"
+            # Told that it worked, it would take whatever was there for the old limit.
+            "try:\n"
+            "    print(resource.prlimit(0, resource.RLIMIT_CORE, (0, 0)))\n"
+            "except PermissionError:\n"
+            "    print('refused')\n"
+            "print(*resource.prlimit(0, resource.RLIMIT_CORE), *resource.prlimit(0, resource.RLIMIT_NOFILE, (32, 32)))\n")
         if os.uname().machine == "x86_64":
             self.assertEqual(self.run_guest("python3 /game/probe.py").stdout.split(),
-                             ["0"] * 4 + ["1", "1"])
+                             ["0"] * 4 + ["1", "1", "refused", "1", "1", "64", "64"])
         # A start script that wants no core dumps goes on.
         self.assertEqual(self.run_guest("set -e; ulimit -c 0; echo on").stdout.split(), ["on"])
         # The starter that stays above the game ends the way the game did.
@@ -5877,6 +5883,21 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
             for arch in ((0xC000003E, 0x40000003) if os.uname().machine == "x86_64" else (0xC00000B7,)):
                 with self.subTest(policy=policy, arch=hex(arch)):
                     self.assertEqual(verdict(program, arch, 467), 0x50000 | errno.ENOSYS)
+
+    def test_a_core_limit_is_only_said_to_be_set_where_nothing_else_was_asked(self):
+        arches = {0xC000003E: 302, 0x40000003: 340} if os.uname().machine == "x86_64" else {0xC00000B7: 261}
+        allow, done, refused = 0x7FFF0000, 0x50000, 0x50000 | errno.EPERM
+        new, old = 0x7F0000001000, 0x7F0000002000
+        for policy, options in (("denylist", []), ("allowlist", []), ("denylist", ["--nested"])):
+            program = subprocess.run([str(repo_path("sandbox-seccomp")), *options], capture_output=True, check=True,
+                                     env={**self.env, "SANDBOX_SECCOMP_POLICY": policy}).stdout
+            for arch, prlimit in arches.items():
+                if options and arch == 0x40000003:
+                    continue        # that one has no 32-bit calls at all
+                for args, answer in (((0, 4, new, 0), done), ((0, 4, new, old), refused), ((0, 4, 0, old), allow),
+                                     ((0, 1 << 32 | 4, new, old), refused), ((0, 7, new, old), allow)):
+                    with self.subTest(policy=policy, options=options, arch=hex(arch), args=args):
+                        self.assertEqual(verdict(program, arch, prlimit, *args), answer)
 
     def test_installed_versions_are_not_listed(self):
         folders = [f for f in ("/usr/lib/sysimage", "/usr/lib/modules", "/usr/src")

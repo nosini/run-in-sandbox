@@ -306,7 +306,10 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False, nested=F
     if os.environ.get("SANDBOX_CORE_DUMPS") != "1":
         rule(act(0), "setrlimit", ArgCmp(0, CMP_MASKED_EQ, INT, RLIMIT_CORE))
         rule(act(0), "prlimit64", ArgCmp(1, CMP_MASKED_EQ, INT, RLIMIT_CORE),
-             ArgCmp(2, CMP_NE, 0, 0))
+             ArgCmp(2, CMP_NE, 0, 0), ArgCmp(3, CMP_EQ, 0, 0))
+        # Asked for the old limit as well, a success would leave that unwritten.
+        rule(act(EPERM), "prlimit64", ArgCmp(1, CMP_MASKED_EQ, INT, RLIMIT_CORE),
+             ArgCmp(2, CMP_NE, 0, 0), ArgCmp(3, CMP_NE, 0, 0))
     for request in IDENTITY_IOCTLS:
         rule(act(errno.ENOTTY), "ioctl", ArgCmp(1, CMP_MASKED_EQ, INT, request))
     if compat and not families_filtered(lib):
