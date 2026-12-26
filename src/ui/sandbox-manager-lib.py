@@ -833,10 +833,31 @@ class Library:
 
     NO_ICON = 3  # sandbox-game-icon's status for a file without a usable icon
 
+    def icon_filter(self):
+        """The syscall filter for the icon reader, as bwrap --seccomp takes it."""
+        with self.lock:
+            if not getattr(self, "_icon_filter", None):
+                result = subprocess.run([str(self.helper("sandbox-seccomp")), "--nested"],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, timeout=ICON_TIMEOUT)
+                if result.returncode or not result.stdout:
+                    raise OSError("cannot build the icon reader's syscall filter")
+                self._icon_filter = result.stdout
+            return self._icon_filter
+
     @staticmethod
-    def _run_icon(args, fd):
-        """Run the isolated extractor with both streams bounded and a timeout."""
-        process = subprocess.Popen(args, stdin=fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    def _run_icon(args, fd, seccomp=None):
+        """Run the isolated extractor with both streams bounded and a timeout.
+        SECCOMP returns the filter bwrap puts it under."""
+        if seccomp is None:
+            process = subprocess.Popen(args, stdin=fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        else:
+            with tempfile.TemporaryFile() as program:
+                program.write(seccomp())
+                program.seek(0)
+                number = program.fileno()
+                process = subprocess.Popen([args[0], "--seccomp", str(number), *args[1:]], stdin=fd,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(number,))
         selector = selectors.DefaultSelector()
         stdout, stderr = bytearray(), bytearray()
         for stream, target, limit in ((process.stdout, stdout, MAX_ICON_PNG_BYTES),
@@ -946,6 +967,8 @@ class Library:
                 # The parser/decoder gets one open file, no home, display or network.
                 # New GdkPixbuf builds invoke their own Glycin sandbox, so
                 # permit that nested decoder while isolating the PE reader too.
+                # The syscall filter leaves open what a bwrap needs and no
+                # more. Landlock cannot help: under it nothing may mount.
                 args = ["bwrap", "--unshare-all", "--unshare-user",
                         "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
                         "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
@@ -954,7 +977,7 @@ class Library:
                         "--proc", "/proc", "--setenv", "HOME", "/tmp",
                         "--ro-bind", str(helper), "/extract.py",
                         "--chdir", "/", "/usr/bin/python3", "-I", "/extract.py", "-"]
-                output = self._run_icon(args, fd)
+                output = self._run_icon(args, fd, seccomp=self.icon_filter)
             except subprocess.TimeoutExpired:
                 definite = False
                 continue  # this file may just be slow; the others still get a turn

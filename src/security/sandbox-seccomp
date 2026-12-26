@@ -13,8 +13,9 @@
 #     sudo ausearch -m SECCOMP -ts recent | grep -o 'arch=[0-9a-f]* syscall=[0-9]*' | sort | uniq -c
 #   counts them, and without it they land in the kernel log (journalctl -k).
 #   clone3 alone is still refused unlogged, see below. It is about the game's
-#   filter: --venus and --vmm, for the render server and the microVM's host
-#   process, which run outside the game's sandbox, go on refusing.
+#   filter: --venus, --vmm and --nested, for the render server, the microVM's
+#   host process and the manager's icon reader, which run outside the game's
+#   sandbox, go on refusing.
 #
 #   SANDBOX_SECCOMP_POLICY=allowlist adds the allowlist further
 #   down to the denylist: every call not named there is refused as well. It
@@ -81,6 +82,7 @@ CMP_NE, CMP_EQ, CMP_GE, CMP_MASKED_EQ = 1, 4, 5, 7
 AF_UNIX, AF_INET, AF_INET6, AF_NETLINK = 1, 2, 10, 16
 SOCKET_FAMILIES = (AF_UNIX, AF_INET, AF_INET6, AF_NETLINK)
 VENUS_SOCKET_FAMILIES = (AF_UNIX, AF_NETLINK)
+NESTED_SOCKET_FAMILIES = (AF_UNIX, AF_NETLINK)
 SYS_SOCKET, SYS_SOCKETPAIR = 1, 8       # socketcall()'s first argument
 IP_PROTOCOLS = (0, 1, 6, 17, 58)        # the type's default, ICMP, TCP, UDP, ICMPv6
 NETLINK_PROTOCOLS = (0, 15)             # NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT
@@ -131,6 +133,10 @@ BLOCK = {
     ],
 }
 
+
+# What bwrap needs to set up a sandbox, for --nested: the manager's icon reader.
+# Its image library, Glycin, decodes in a bwrap of its own.
+NESTED = {"unshare", "mount", "umount", "umount2", "pivot_root", "mount_setattr"}
 
 # Where distributions keep the 32-bit libc: Fedora and openSUSE, Arch, Debian.
 I386_LIBCS = ("/usr/lib/libc.so.6", "/usr/lib32/libc.so.6",
@@ -246,7 +252,7 @@ def log_mode():
     return os.environ.get("SANDBOX_SECCOMP") == "log"
 
 
-def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False):
+def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False, nested=False):
     ctx = context(lib, ACT_ALLOW, compat=compat)
 
     def rule(action, name, *cmps):
@@ -263,9 +269,11 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False):
 
     for err, names in BLOCK.items():
         for name in names:
-            rule(act(err, name), name)
-    rule(act(EPERM), "clone",
-         ArgCmp(0, CMP_MASKED_EQ, CLONE_NEWUSER, CLONE_NEWUSER))
+            if not nested or name not in NESTED:
+                rule(act(err, name), name)
+    if not nested:
+        rule(act(EPERM), "clone",
+             ArgCmp(0, CMP_MASKED_EQ, CLONE_NEWUSER, CLONE_NEWUSER))
     # userfaultfd only when it would handle faults taken inside the kernel:
     # that is the part exploits use, to stall the kernel mid-copy and win a
     # race. Wine uses the user-mode-only kind to track write watches, and
@@ -274,10 +282,12 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False):
          ArgCmp(0, CMP_MASKED_EQ, UFFD_USER_MODE_ONLY, 0))
     # sandbox-game starts everything with a core limit of one byte, which keeps
     # the kernel from starting the host's crash handler, as root, on a crashed
-    # game. A limit of 0 does not, so a game may not lower it to that.
-    rule(act(EPERM), "setrlimit", ArgCmp(0, CMP_MASKED_EQ, INT, RLIMIT_CORE))
-    rule(act(EPERM), "prlimit64", ArgCmp(1, CMP_MASKED_EQ, INT, RLIMIT_CORE),
-         ArgCmp(2, CMP_NE, 0, 0))
+    # game. A limit of 0 does not, so a game may not lower it to that. (The
+    # icon reader sets that limit itself, under its filter.)
+    if not nested:
+        rule(act(EPERM), "setrlimit", ArgCmp(0, CMP_MASKED_EQ, INT, RLIMIT_CORE))
+        rule(act(EPERM), "prlimit64", ArgCmp(1, CMP_MASKED_EQ, INT, RLIMIT_CORE),
+             ArgCmp(2, CMP_NE, 0, 0))
     if compat and not families_filtered(lib):
         return ctx
     # libseccomp takes one comparison per argument, so no ranges: every family
@@ -577,11 +587,15 @@ def main():
     args = sys.argv[1:]
     venus = False
     vmm = False
+    nested = False
     if args[:1] == ["--venus"]:
         venus = True
         args = args[1:]
     elif args[:1] == ["--vmm"]:
         vmm = True
+        args = args[1:]
+    elif args[:1] == ["--nested"]:
+        nested = True
         args = args[1:]
     lib = load_lib()
     if venus:
@@ -590,9 +604,10 @@ def main():
         program = chain(export(lib, ctx),
                         export(lib, build_allowlist(lib, compat=False, allow=VENUS_ALLOW,
                                                     personalities=VENUS_PERSONALITIES)))
-    elif vmm:
+    elif vmm or nested:
         allowlist = False
-        ctx = build(lib, compat=False, socket_families=SOCKET_FAMILIES)
+        ctx = build(lib, compat=False, nested=nested,
+                    socket_families=NESTED_SOCKET_FAMILIES if nested else SOCKET_FAMILIES)
         for name in ("ptrace", "process_vm_readv", "process_vm_writev"):
             add_rule(lib, ctx, act_errno(EPERM), name)
         program = None
@@ -603,7 +618,7 @@ def main():
         # Built before anything is said, so that --check shows a list this
         # libseccomp cannot build as the failure it is.
         program = chain(export(lib, ctx), export(lib, build_allowlist(lib, log=log))) if allowlist else None
-    if not venus and not vmm and args == ["--status"]:    # for sandbox-game --check
+    if not (venus or vmm or nested) and args == ["--status"]:    # for sandbox-game --check
         if families_filtered(lib):
             print("socket families filtered")
         else:

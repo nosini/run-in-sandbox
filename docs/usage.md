@@ -37,8 +37,9 @@ how long each step takes, close the manager and start it from a terminal with
 `SANDBOX_MANAGER_TIMING=1 sandbox-manager`.
 
 Game icons are picked up from the selected executable's embedded icon or nearby
-PNG/ICO files. Extraction and image decoding run in a separate bwrap sandbox,
-and the manager caches a small PNG. No icon searches or downloads are made.
+PNG/ICO files. Extraction and image decoding run in a separate bwrap sandbox with
+no network, home folder or display, under a syscall filter, and the manager
+caches a small PNG. No icon searches or downloads are made.
 If no suitable icon is found, the library uses its default game icon.
 
 ### Game details and shortcuts

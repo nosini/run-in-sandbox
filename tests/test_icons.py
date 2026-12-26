@@ -1,4 +1,5 @@
 """PE icon parsing and isolated local icon extraction."""
+import errno
 import importlib.machinery
 import importlib.util
 import os
@@ -257,6 +258,42 @@ class ManagerIconTests(unittest.TestCase):
         index = words.index("--tmpfs")
         self.assertEqual(words[index - 2:index + 2],
                          ["--size", str(manager.ICON_TMPFS_BYTES), "--tmpfs", "/tmp"])
+
+    def test_the_reader_runs_under_a_filter_its_nested_sandbox_works_under(self):
+        # Glycin decodes in a bwrap of its own, so this decodes for real, and
+        # looks at what the same filter refuses.
+        bwrap = ["bwrap", "--unshare-all", "--unshare-user", "--ro-bind", "/", "/", "--proc", "/proc",
+                 "--dev", "/dev"]
+        if not shutil.which("bwrap") or subprocess.run([*bwrap, "true"], capture_output=True).returncode:
+            self.skipTest("bwrap cannot start here")
+        library = manager.Library(repo_path("sandbox-game"), repo_path("sandbox-game").parent,
+                                  repo_path("Sandbox game"), home=self.base, config=self.base / "config")
+        probe = ("import ctypes, os, socket\n"
+                 "libc = ctypes.CDLL(None, use_errno=True)\n"
+                 "def call(*args):\n"
+                 "    ctypes.set_errno(0); libc.syscall(*args); return ctypes.get_errno()\n"
+                 "print(open('/proc/self/status').read().split('Seccomp:')[1].split()[0], flush=True)\n"
+                 "print(call(250, 0, 0, 0), call(101, 0, 0, 0, 0), call(41, 2, 1, 0), call(425, 1, 0), flush=True)\n"
+                 f"os.execvp('bwrap', {[*bwrap, 'echo', 'nested']!r})\n")
+        result = library._run_icon([*bwrap, sys.executable, "-I", "-c", probe], subprocess.DEVNULL,
+                                   seccomp=library.icon_filter)
+        lines = result.stdout.decode().split("\n")
+        self.assertEqual(lines[0], "2", result.stderr)
+        if os.uname().machine == "x86_64":     # keyctl, ptrace, an IP socket, io_uring
+            self.assertEqual(lines[1].split(), [str(n) for n in (errno.EPERM, errno.EPERM, errno.EAFNOSUPPORT,
+                                                                 errno.ENOSYS)])
+        self.assertEqual(lines[2], "nested", result.stderr)
+        if subprocess.run([sys.executable, "-I", "-c", "import gi; gi.require_version('GdkPixbuf', '2.0');"
+                           "from gi.repository import GdkPixbuf"], capture_output=True).returncode:
+            self.skipTest("no GdkPixbuf to decode with")
+        bitmap = struct.pack("<IiiHHIIiiII", 40, 16, 32, 1, 32, 0, 1024, 0, 0, 0, 0) + b"\x20\x60\xa0\xff" * 256 + bytes(64)
+        ico = struct.pack("<HHHBBBBHHII", 0, 1, 1, 16, 16, 0, 0, 1, 32, len(bitmap), 22) + bitmap
+        for name, data in (("icon.png", PNG), ("icon.ico", ico)):
+            with self.subTest(name=name):
+                entry = library.create("game " + name)
+                (Path(entry["directory"]) / name).write_bytes(data)
+                self.assertIsNotNone(library.icon(entry))
+                self.assertTrue(library.valid_icon_png(library.icon(entry).read_bytes()))
 
     def test_oversized_stdout_is_killed_and_bounded(self):
         script = "import sys; sys.stdout.buffer.write(b'x' * (2 * 1024 * 1024))"
