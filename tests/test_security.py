@@ -1539,9 +1539,13 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.assertIn("Bad file descriptor", stray.stderr)
 
     def test_game_can_reopen_its_own_output(self):
-        # `echo ... >/dev/stderr` opens the file behind the descriptor afresh,
-        # and from Nautilus that is the launch log, in no mount: allowed, as
-        # far as the descriptor goes -- written, not read back.
+        # `echo ... >/dev/stderr` opens the file behind the descriptor afresh:
+        # by default the pipe the launch log is written from.
+        text, status = self.to_log("echo out >/dev/stdout; echo err >>/dev/stderr")
+        self.assertEqual((status, text.splitlines()[-2:]), (0, [b"out", b"err"]))
+        # The file itself is in no mount: allowed, as far as the descriptor
+        # goes -- written, not read back.
+        self.env["SANDBOX_LOG_LIMIT"] = "0"
         out, err = self.base / "out.log", self.base / "err.log"
         probe = ('echo out >/dev/stdout; echo err >>/dev/stderr; '
                  'python3 -c "open(\'/dev/stdout\').read()" 2>/dev/null '
@@ -1567,6 +1571,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
     def test_reopened_output_goes_no_further_than_the_descriptor(self):
         # Rights follow how each descriptor was opened: a read-only stdout is
         # not written through /proc/self/fd, a write-only stdin not read.
+        self.env["SANDBOX_LOG_LIMIT"] = "0"         # the file, not a pipe
         kept, secret = self.base / "kept", self.base / "secret"
         kept.write_text("keep\n")
         secret.write_text("secret\n")
@@ -5427,6 +5432,47 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         limits = self.run_guest("ulimit -Hc").stdout.strip()
         self.assertEqual(limits, subprocess.run(["sh", "-c", "ulimit -Hc"], capture_output=True,
                                                 text=True).stdout.strip())
+
+    def to_log(self, script, limit=None, *options):
+        """What a launch leaves in the file its output goes to, and its status."""
+        log = self.base / "log"
+        if limit is not None:
+            self.env["SANDBOX_LOG_LIMIT"] = limit
+        with log.open("ab") as stream:
+            stream.truncate(0)
+            status = subprocess.run([str(repo_path("sandbox-game")), *options, "--headless", str(self.game),
+                                     "/bin/sh", "-c", script], stdin=subprocess.DEVNULL, stdout=stream,
+                                    stderr=stream, env=self.env, timeout=60).returncode
+        return log.read_bytes(), status
+
+    def test_a_game_cannot_fill_or_empty_its_log(self):
+        big = "head -c 5000000 /dev/zero | tr '\\0' x"
+        # The game has a pipe, not the file: nothing to truncate.
+        text, status = self.to_log("echo first; stat -L -c %F /proc/self/fd/1 /proc/self/fd/2; "
+                                   ": > /proc/self/fd/1; echo last >&2; exit 7")
+        self.assertEqual(status, 7)
+        self.assertRegex(text.decode(), r"(?s)first\nfifo\nfifo\n.*last\n$")
+        text, status = self.to_log(f"echo first; {big}; echo; echo why it crashed; exit 3", "1")
+        self.assertEqual(status, 3)
+        self.assertIn(b"first\n", text)
+        self.assertRegex(text, rb"log limit reached")
+        self.assertRegex(text, rb"\[sandbox-game: \d+ bytes left out\]")
+        self.assertTrue(text.endswith(b"\nwhy it crashed\n"))
+        self.assertLess(len(text), 2 * (1 << 20) + 10000)
+        # Just past the limit, nothing is left out.
+        text, _ = self.to_log("head -c 1500000 /dev/zero | tr '\\0' x", "1")
+        self.assertEqual(sum(map(len, re.findall(rb"x{1000,}", text))), 1500000)
+        self.assertNotIn(b"left out", text)
+        text, _ = self.to_log(big, "0")
+        self.assertGreaterEqual(text.count(b"x"), 5000000)
+        # --net keeps pipes of its own beside these.
+        if shutil.which("pasta") and shutil.which("ip"):
+            text, status = self.to_log("echo online; exit 4", "1", "--net")
+            self.assertEqual(status, 4, text)
+            self.assertTrue(text.endswith(b"online\n"), text)
+        text, status = self.to_log("echo no", "many")
+        self.assertEqual(status, 1)
+        self.assertIn(b"invalid SANDBOX_LOG_LIMIT", text)
 
     def test_newer_mount_calls_are_refused_too(self):
         # open_tree_attr is 467 everywhere; bad arguments, so allowed it would
@@ -10311,7 +10357,7 @@ exec {sys.executable} "$@"
             f"PASTA_BIN={str(pasta)!r}; PASTA_PID={str(pidfile)!r}\n"
             "unwork() { :; }; rm_proton_layer() { :; }\n"
             "remove_runtime_sockets() { :; }; end_security_context() { :; }\n"
-            "end_discord_helper() { :; }; remove_discord_sockets() { :; }\n"
+            "end_discord_helper() { :; }; remove_discord_sockets() { :; }; release_output() { :; }\n"
             "cleanup\n")
         # Its PID now belongs to something else: leave it alone.
         victim = subprocess.Popen(["/bin/sleep", "30"])

@@ -1698,7 +1698,8 @@ Examples
 Read on the host: PROTON_DIR, MKXP_DIR, KAWARIKI_DIR, PGMMV_DIR, NWJS_DIR, DOTNET_ROOT, RENPY_SDK_DIR, GODOT_RUNTIME, KRKRSDL3, SANDBOX_TOOLS_DIR,
 SANDBOX_SECCOMP=log, SANDBOX_SECCOMP_POLICY=allowlist, SANDBOX_GPU_CARD=1,
 SANDBOX_GPU_DRI3=1, SANDBOX_SEPARATE_UID=1, SANDBOX_X11_TIMEOUT=SECONDS,
-SANDBOX_DISPLAY_RELAY=0|1|keep-class, SANDBOX_CORE_DUMPS=1, MANGOHUD=1. Sound is playback only
+SANDBOX_DISPLAY_RELAY=0|1|keep-class, SANDBOX_CORE_DUMPS=1,
+SANDBOX_LOG_LIMIT=MIB, MANGOHUD=1. Sound is playback only
 once `install.sh --restrict-audio` has set that up.
 Saved separate_uid, seccomp_policy, seccomp and gpu_dri3 preferences override their
 environment variables (per-game settings, then defaults).
@@ -2714,7 +2715,15 @@ PLAY_START=""; FIFOS=""; BW=""; CHILD=""; NET_FAILED=""
 WL_CONTEXT_HELPER=""; WL_CONTEXT_FD=""
 HOSTS_TMP=""; CLEANED=0
 RUNTIME_SOCKETS=""; SOCKET_BIND=""; DISCORD_SOCKETS=""; HOST_X11_LINK_DIR=""; HOST_X11_SOCK=""
+GAME_OUT=1; GAME_ERR=2; LOG_RELAYS=()       # see "the game's output"
 HOST_X11_ACL=""; XAUTH_TMP=""
+
+# In the launcher, once the game has them: it must be the last to hold them,
+# or the relay would wait for more.
+release_output() {
+    GAME_OUT=1; GAME_ERR=2
+    exec 22>&- 23>&-
+}
 
 remove_runtime_sockets() {
     [ -z "$RUNTIME_SOCKETS" ] || {
@@ -2801,6 +2810,14 @@ cleanup() {
         kill -KILL "$w" 2>/dev/null || true
         wait "$w" 2>/dev/null || true
     fi
+    # What the game said last, before whoever started this reads the log. Not
+    # for ever: something the game left behind could still hold the pipe.
+    release_output
+    n=0
+    for p in ${LOG_RELAYS[@]+"${LOG_RELAYS[@]}"}; do
+        while [ "$n" -lt 40 ] && kill -0 "$p" 2>/dev/null; do sleep 0.05; n=$((n + 1)); done
+    done
+    LOG_RELAYS=()
     for m in "${CLEANUP[@]}"; do
         fusermount3 -u "$m" 2>/dev/null || fusermount -u "$m" 2>/dev/null \
             || fusermount3 -uz "$m" 2>/dev/null || fusermount -uz "$m" 2>/dev/null || true
@@ -5376,6 +5393,73 @@ else
     echo "sandbox-game: warning: no systemd user manager; running without memory, CPU or task limits" >&2
 fi
 
+# ---- the game's output -----------------------------------------------------
+# The file manager and the manager have it all go to lastrun.log, which a game
+# could fill the disk with, or empty: it would hold a descriptor of the file
+# itself. Where output goes to a file, the game writes to a pipe instead, and
+# this copies it: the first 16 MiB, and once the game has ended the last MiB
+# of what came after, where a crash says why. What the launcher itself prints
+# goes to the file as before. A terminal or a pipe is passed on as it is.
+# SANDBOX_LOG_LIMIT=MIB sets another size; 0 hands the game the file.
+LOG_LIMIT="${SANDBOX_LOG_LIMIT:-16}"
+[[ "$LOG_LIMIT" =~ ^[0-9]{1,6}$ ]] || {
+    echo "sandbox-game: invalid SANDBOX_LOG_LIMIT='$LOG_LIMIT' (MiB, 0 for no limit)" >&2; exit 1; }
+read -r -d '' LOG_RELAY <<'EOF' || true
+import os, signal, sys
+for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP):
+    signal.signal(number, signal.SIG_IGN)       # Ctrl-C is the launcher's to act on
+os.closerange(3, 1024)                          # the sandbox's lock among them
+left, tail, dropped = int(sys.argv[1]) << 20, b"", 0
+
+def write(data):
+    try:
+        while data:
+            data = data[os.write(1, data):]
+    except OSError:
+        pass                                    # a full disk: go on reading for the game
+
+while True:
+    try:
+        data = os.read(0, 1 << 16)
+    except OSError:
+        break
+    if not data:
+        break
+    if left:
+        write(data[:left])
+        data, left = data[left:], max(0, left - len(data))
+        if not left:
+            write(b"\n[sandbox-game: log limit reached; the end follows when the game has ended]\n")
+    tail += data
+    if len(tail) > 2 << 20:
+        dropped += len(tail) - (1 << 20)
+        tail = tail[-(1 << 20):]
+if len(tail) > 1 << 20:
+    dropped += len(tail) - (1 << 20)
+    tail = tail[-(1 << 20):]
+if dropped:
+    write(b"[sandbox-game: %d bytes left out]\n" % dropped)
+write(tail)
+EOF
+# (Descriptors 22 and 23: one bash picks could be a number used further down.)
+start_log_relay() {
+    [ "$((10#$LOG_LIMIT))" -gt 0 ] || return 0
+    local same=0
+    [ ! /proc/self/fd/1 -ef /proc/self/fd/2 ] || same=1
+    if [ -f /proc/self/fd/1 ]; then
+        exec 22> >(exec python3 -I -c "$LOG_RELAY" "$((10#$LOG_LIMIT))")
+        LOG_RELAYS+=( "$!" ); GAME_OUT=22
+        [ "$same" = 0 ] || { GAME_ERR="$GAME_OUT"; return 0; }
+    fi
+    if [ -f /proc/self/fd/2 ]; then
+        exec 23> >(exec python3 -I -c "$LOG_RELAY" "$((10#$LOG_LIMIT))" >&2)
+        LOG_RELAYS+=( "$!" ); GAME_ERR=23
+    fi
+}
+# In the subshell that becomes the game: the pipes in place of the files.
+game_output() {
+    exec >&"$GAME_OUT" 2>&"$GAME_ERR" 22>&- 23>&-
+}
 # ---- KVM microVM backend (--microvm) ---------------------------------------
 if [ "$MICROVM" = 1 ]; then
     if [ "$NET" = 1 ]; then
@@ -5555,10 +5639,12 @@ if [ "$MICROVM" = 1 ]; then
             eval "exec ${WL_CONTEXT[0]}<&-"
         fi
     }
+    start_log_relay
     PLAY_START="$(date +%s)"
     if [ "$HEADLESS" = 1 ]; then
-        ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_CMD[@]}" -- "$@" ) &
+        ( trap - INT QUIT; game_output; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_CMD[@]}" -- "$@" ) &
         BW=$!
+        release_output
         wait "$BW" && rc=0 || rc=$?
         BW=""
     elif [ "$GS" = 1 ]; then
@@ -5571,7 +5657,7 @@ if [ "$MICROVM" = 1 ]; then
         MVM_GS+=( gamescope "${GS_ARGS[@]}" )
         [[ " ${GS_ARGS[*]} " == *" --expose-wayland "* ]] || MVM_GS+=( --expose-wayland )
         [ "$HDR" != 1 ] || [[ " ${GS_ARGS[*]} " == *" --hdr-enabled "* ]] || MVM_GS+=( --hdr-enabled )
-        ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_GS[@]}" -- /bin/sh -c '
+        ( trap - INT QUIT; game_output; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_GS[@]}" -- /bin/sh -c '
             set -eu
             # Left over where gamescope has file capabilities: ld.so then
             # ignores the preload that would have dropped it.
@@ -5591,6 +5677,7 @@ if [ "$MICROVM" = 1 ]; then
             exec "$sup" --wayland-socket "$sock" --xwayland --glamor "$@"
         ' _ "${MVM_CMD[@]}" -- "$@" ) &
         BW=$!
+        release_output
         wait "$BW" && rc=0 || rc=$?
         BW=""
     else
@@ -5602,9 +5689,10 @@ if [ "$MICROVM" = 1 ]; then
         if [ "$EXPLICIT_ID" = 1 ] && [ -z "$PROTON" ]; then mvm_relay=0; fi
         MVM_WL_ID=()
         [ "$mvm_relay" != 1 ] || MVM_WL_ID=( --wayland-app-id "sandbox-game-$NAME" )
-        ( trap - INT QUIT; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_CMD[@]}" \
+        ( trap - INT QUIT; game_output; _mvm_close_fds; exec "${SCOPE[@]}" "${MVM_CMD[@]}" \
             --wayland-socket "$WL_HOST" "${MVM_WL_ID[@]}" --xwayland --glamor -- "$@" ) &
         BW=$!
+        release_output
         wait "$BW" && rc=0 || rc=$?
         BW=""
     fi
@@ -6298,8 +6386,7 @@ done
 # read-only, the root for listing only. Taken from the bwrap arguments
 # themselves, so the two cannot drift apart. What it adds is refusal of
 # anything that reaches past the mounts anyway: a file descriptor inherited
-# from outside, reopened through /proc/self/fd -- the file manager hands the
-# game its log file like that -- or a slip in the mount plan.
+# from outside, reopened through /proc/self/fd, or a slip in the mount plan.
 LL_ARGS=( --ls / --ro /run/sandbox-landlock )
 LL_GPU=()                             # the render nodes: the display server's
                                       # domain alone, in the virtualized GPU mode
@@ -6483,6 +6570,7 @@ fi
 if [ "$DISCORD" != off ] && [ -z "$DISCORD_PID" ]; then
     start_discord_helper detect || true
 fi
+start_log_relay
 PLAY_START="$(date +%s)"
 # Both ways of starting the sandbox background it and wait, so a trapped
 # signal interrupts the wait immediately instead of deferring cleanup until
@@ -6496,11 +6584,12 @@ PLAY_START="$(date +%s)"
 if [ -e /proc/self/fd/0 ]; then STDIN_FD=0; else STDIN_FD=""; fi
 if [ "$NET" = 0 ] || [ "$SEPARATE_UID" = systemd ]; then
     if [ -n "$STDIN_FD" ]; then
-        ( trap - INT QUIT; exec "${BWRAP[@]}" "$@" ) <&0 18>&- &
+        ( trap - INT QUIT; game_output; exec "${BWRAP[@]}" "$@" ) <&0 18>&- &
     else
-        ( trap - INT QUIT; exec "${BWRAP[@]}" "$@" ) 18>&- &
+        ( trap - INT QUIT; game_output; exec "${BWRAP[@]}" "$@" ) 18>&- &
     fi
     BW=$!
+    release_output
     wait "$BW" && rc=0 || rc=$?
     BW=""
 else
@@ -6515,11 +6604,12 @@ else
     # only sent once the setup has succeeded.
     FIFOS="$(mktemp -d)"; mkfifo "$FIFOS/info" "$FIFOS/go"
     if [ -n "$STDIN_FD" ]; then
-        ( trap - INT QUIT; exec "${BWRAP[@]}" "$@" ) <&0 18>&- 10>"$FIFOS/info" 11<"$FIFOS/go" &
+        ( trap - INT QUIT; game_output; exec "${BWRAP[@]}" "$@" ) <&0 18>&- 10>"$FIFOS/info" 11<"$FIFOS/go" &
     else
-        ( trap - INT QUIT; exec "${BWRAP[@]}" "$@" ) 18>&- 10>"$FIFOS/info" 11<"$FIFOS/go" &
+        ( trap - INT QUIT; game_output; exec "${BWRAP[@]}" "$@" ) 18>&- 10>"$FIFOS/info" 11<"$FIFOS/go" &
     fi
     BW=$!
+    release_output
     exec 12<"$FIFOS/info" 13>"$FIFOS/go"
     rm -rf "$FIFOS"; FIFOS=""
     CHILD="$(grep -o '"child-pid": *[0-9]*' <&12 | grep -o '[0-9]*$' || true)"

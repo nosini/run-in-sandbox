@@ -64,8 +64,8 @@ work: the runtime discovery ones (`PROTON_DIR`, `MKXP_DIR`, `KAWARIKI_DIR`,
 `NWJS_DIR`, `PGMMV_DIR`, `RENPY_SDK_DIR`, `GODOT_RUNTIME`, `KRKRSDL3`,
 `DOTNET_ROOT`), `SANDBOX_TOOLS_DIR`, `SANDBOX_SECCOMP`,
 `SANDBOX_SECCOMP_POLICY`, `SANDBOX_SEPARATE_UID`, `SANDBOX_GPU_CARD`,
-`SANDBOX_GPU_DRI3`, `SANDBOX_DISPLAY_RELAY`, `SANDBOX_X11_TIMEOUT` and
-`SANDBOX_CORE_DUMPS`, and `MANGOHUD=1` still selects the overlay.
+`SANDBOX_GPU_DRI3`, `SANDBOX_DISPLAY_RELAY`, `SANDBOX_X11_TIMEOUT`,
+`SANDBOX_CORE_DUMPS` and `SANDBOX_LOG_LIMIT`, and `MANGOHUD=1` still selects the overlay.
 
 ## Display access
 
@@ -675,6 +675,15 @@ systemd too.
 
 What `sandbox-attach` brings in runs under the same filter, and in the same
 scope when there is one.
+
+## Game output
+
+When a launch's output goes to a file, as the manager and the file manager do
+with `lastrun.log`, the game writes to a pipe and never holds the file itself, so
+it can neither empty the log nor fill the disk with it. The log keeps the first
+16 MiB and, once the game has ended, the last MiB of what came after that.
+`SANDBOX_LOG_LIMIT` sets the size in MiB; with 0 the game gets the file, with no
+limit. Output to a terminal or a pipe is passed on unchanged.
 
 ## Crashes
 

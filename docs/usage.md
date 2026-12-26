@@ -199,8 +199,9 @@ deeper — past a top level with nothing but junk (installers, uninstallers, cra
 handlers, redistributables) in it — and several candidates get a picker, with
 the junk filtered out.
 
-Full output goes to `~/game-sandboxes/<name>/lastrun.log`, and a failure opens
-the last 80 lines in a window. Warnings from the launcher itself (no
+Output goes to `~/game-sandboxes/<name>/lastrun.log`, [up to a
+limit](isolation.md#game-output), and a failure opens the last 80 lines in a
+window. Warnings from the launcher itself (no
 playback-only sound, limits it cannot set, a display mode it had to change)
 come up as a notification a few seconds into a launch that is going well.
 
