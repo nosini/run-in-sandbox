@@ -307,6 +307,38 @@ class ManagerIconTests(unittest.TestCase):
                 self.assertIsNotNone(library.icon(entry))
                 self.assertTrue(library.valid_icon_png(library.icon(entry).read_bytes()))
 
+    def test_the_readers_core_limit_holds_without_prlimit_and_for_debugged_games(self):
+        if resource.getrlimit(resource.RLIMIT_CORE)[1] == 0:
+            self.skipTest("the core limit is 0 here already, and cannot be raised")
+        library = manager.Library(repo_path("sandbox-game"), repo_path("sandbox-game").parent,
+                                  repo_path("Sandbox game"), home=self.base, config=self.base / "config")
+        probe = ("import resource\n"
+                 "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+                 "print(*resource.getrlimit(resource.RLIMIT_CORE), end='')\n")
+        # Stands in for bwrap, and puts the probe under the filter as that does.
+        fake = self.base / "bwrap"
+        fake.write_text(f'''#!{sys.executable} -I
+import ctypes, os, sys
+program = os.fdopen(int(sys.argv[2]), "rb").read()
+class Prog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_char_p)]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl(38, 1, 0, 0, 0)
+if libc.prctl(22, 2, ctypes.byref(Prog(len(program) // 8, program)), 0, 0):
+    sys.exit(os.strerror(ctypes.get_errno()))
+os.execv(sys.argv[3], sys.argv[3:])
+''')
+        fake.chmod(0o755)
+        which = shutil.which
+        for env, have in (({}, True), ({}, False), ({"SANDBOX_CORE_DUMPS": "1"}, True)):
+            library._icon_filter = None
+            with self.subTest(env=env, prlimit=have), patch.dict(os.environ, env), \
+                    patch.object(manager.shutil, "which",
+                                 side_effect=lambda name: which(name) if have or name != "prlimit" else None):
+                result = library._run_icon([str(fake), sys.executable, "-I", "-c", probe],
+                                           subprocess.DEVNULL, seccomp=library.icon_filter)
+                self.assertEqual(result.stdout.decode(), "1 1", result.stderr)
+
     def test_a_filter_that_takes_too_long_is_tried_once_and_blocks_nothing(self):
         library, entry = self.icon_library()
         free = []

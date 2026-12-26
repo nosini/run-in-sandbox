@@ -858,9 +858,13 @@ class Library:
         """What goes before a command for the kernel not to start the host's
         crash handler, as root, on what it runs: a core limit of one byte (see
         sandbox-game). It cannot be raised to that from 0."""
-        if resource.getrlimit(resource.RLIMIT_CORE)[1] == 0 or not shutil.which("prlimit"):
+        if resource.getrlimit(resource.RLIMIT_CORE)[1] == 0:
             return []
-        return ["prlimit", "--core=1:1", "--"]
+        if shutil.which("prlimit"):
+            return ["prlimit", "--core=1:1", "--"]
+        # The filter only says that it did so, to the reader's own attempt.
+        return [sys.executable, "-I", "-c", "import os, resource, sys; "
+                "resource.setrlimit(resource.RLIMIT_CORE, (1, 1)); os.execvp(sys.argv[1], sys.argv[1:])"]
 
     @staticmethod
     def _run_icon(args, fd, seccomp=None):
