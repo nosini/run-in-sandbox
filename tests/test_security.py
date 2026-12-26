@@ -6202,6 +6202,36 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(ran)
 
+    def test_what_is_said_of_limits_holds_for_swap(self):
+        bindir = self.base / "bin"
+        bindir.mkdir(exist_ok=True)
+        (bindir / "systemd-run").write_text('#!/bin/bash\ncase "$*" in --help) exit 0 ;; '
+                                            '*memory.swap*) printf "%s" "$MISSING"; exit 0 ;; esac\n'
+                                            'while [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+        (bindir / "systemctl").write_text("#!/bin/sh\n")
+        (bindir / "awk").write_text('#!/bin/sh\ncase "$1" in *SwapTotal*) echo "$SWAP"; exit 0 ;; esac\n'
+                                    f'exec {shutil.which("awk")} "$@"\n')
+        for name in ("systemd-run", "systemctl", "awk"):
+            (bindir / name).chmod(0o755)
+        path = self.env["PATH"]
+        manager = "the systemd user manager has no {} controller delegated to it"
+        for missing, swap, listed, reason in (
+                ("", "4096", "80% of memory, half the swap, ", None),
+                ("", "0", "80% of memory, ", None),
+                # There is no swap controller to delegate.
+                ("swap ", "4096", "no swap limit: ", "the kernel does not count swap"),
+                ("memory swap ", "4096", "no memory or swap limit: ", manager.format("memory")),
+                ("memory cpu swap ", "4096", "no memory or cpu or swap limit: ", manager.format("memory or cpu"))):
+            with self.subTest(missing=missing, swap=swap):
+                self.env.update(PATH=f"{bindir}:{path}", MISSING=missing, SWAP=swap)
+                line = next(l for l in self.cli("--check", check=False).stdout.splitlines()
+                            if l.split()[1:2] == ["limits"])
+                self.assertRegex(line, "limits +" + re.escape(listed + (reason or "")) + ("" if reason else "([0-9]|4096)"))
+                said = self.cli("--headless", self.game, "true").stderr
+                self.assertEqual("running without" in said, bool(reason), said)
+                if reason:
+                    self.assertIn(reason, said)
+
     def test_an_isolation_it_does_not_know_starts_nothing(self):
         self.save_prefs("typo", "isolation=micro-vm\n")
         self.save_prefs("fine", "isolation=bwrap\n")

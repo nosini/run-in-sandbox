@@ -1130,6 +1130,17 @@ probe_limits() {
     UNLIMITED="${UNLIMITED% }"
 }
 
+# Why there is no limit on UNLIMITED. That on swap is the memory controller's,
+# so without a limit on swap alone it is the kernel that does not count it.
+unlimited_reason() {
+    local controllers="${UNLIMITED/% swap}"
+    if [ "$UNLIMITED" = swap ]; then
+        echo "the kernel does not count swap for each program (swapaccount=0)"
+    else
+        echo "the systemd user manager has no ${controllers// / or } controller delegated to it"
+    fi
+}
+
 # Proton runs on this system's libraries, not Steam's runtime. A build with a
 # 32-bit Wine of its own (the i386-unix drivers) starts 32-bit Windows
 # programs, as many installers and launchers still are, through the system's
@@ -1313,7 +1324,7 @@ EOF
 # have, and makes the exit status 1; "--" something optional or not
 # available here by design.
 check_host() {
-    local here rt out abi failed=0 nodes=()
+    local here rt out abi limits failed=0 nodes=()
     rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     _check_line() { printf '  %s  %-12s %s\n' "$1" "$2" "$3"; [ "$1" != '!!' ] || failed=1; }
     # Each saved scope may choose another policy. Keep invalid preferences
@@ -1374,11 +1385,12 @@ check_host() {
     if ! probe_limits; then
         _check_line '!!' limits "no systemd user manager: no memory, CPU or task limits"
     elif [ -n "$UNLIMITED" ]; then
-        _check_line '!!' limits "no ${UNLIMITED// / or } limit: not delegated to the user manager (docs/isolation.md: \"Memory, CPU and task limits\")"
-    elif [ "$CPUS" -ge 2 ]; then
-        _check_line ok limits "80% of memory, half the swap, $((CPUS - 1)) of $CPUS cores, 4096 tasks"
+        _check_line '!!' limits "no ${UNLIMITED// / or } limit: $(unlimited_reason) (docs/isolation.md: \"Memory, CPU and task limits\")"
     else
-        _check_line ok limits "80% of memory, half the swap, 4096 tasks"
+        limits="80% of memory, "
+        [[ " ${LIMITS[*]} " != *" MemorySwapMax="* ]] || limits+="half the swap, "
+        [ "$CPUS" -lt 2 ] || limits+="$((CPUS - 1)) of $CPUS cores, "
+        _check_line ok limits "${limits}4096 tasks"
     fi
 
     if pulse_answers "$rt/sandbox-pulse/native"; then
@@ -1609,7 +1621,7 @@ requirement_failures() {
                 if ! probe_limits; then
                     echo "limits: no systemd user manager to set memory, CPU and task limits"
                 elif [ -n "$UNLIMITED" ]; then
-                    echo "limits: no ${UNLIMITED// / or } limit: the controller is not delegated to the user manager" \
+                    echo "limits: no ${UNLIMITED// / or } limit: $(unlimited_reason)" \
                          "(docs/isolation.md: \"Memory, CPU and task limits\")"
                 fi ;;
             audio)
@@ -5633,10 +5645,8 @@ if probe_limits; then
             exit 1; }
         echo "sandbox-game: warning: could not limit what all running games take together" >&2; }
     SCOPE+=( --slice=app-sandboxgames.slice --unit "sandbox-game-$NAME-$$" "${LIMITS[@]}" -- )
-    CONTROLLERS="${UNLIMITED/% swap}"          # that one is the memory controller's
-    [ -z "$UNLIMITED" ] || echo "sandbox-game: warning: running without ${UNLIMITED// / or } limits: the systemd" \
-        "user manager has no ${CONTROLLERS// / or } controller delegated to it" \
-        "(see \"Memory, CPU and task limits\" in docs/isolation.md)" >&2
+    [ -z "$UNLIMITED" ] || echo "sandbox-game: warning: running without ${UNLIMITED// / or } limits:" \
+        "$(unlimited_reason) (see \"Memory, CPU and task limits\" in docs/isolation.md)" >&2
 else
     required limits && { echo "sandbox-game: not starting $NAME: it requires limits, and there is no systemd user manager" >&2
                          exit 1; }
