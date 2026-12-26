@@ -1539,8 +1539,10 @@ check_host() {
             _check_filter "$name" || filter_status=$?
         fi
         [ "$filter_status" != 2 ] || continue  # a configuration error, already reported
-        if [ -n "$name" ] && [ "$own_security" = 0 ] && ! out="$(NAME="$name" cfg_isolation 2>&1 >/dev/null)"; then
-            _check_line '!!' preferences "$name: ${out#sandbox-game: }"
+        if ! out="$(NAME="$name" cfg_isolation 2>&1 >/dev/null)"; then
+            # A game that takes the defaults' has been answered for by them.
+            [ -n "$name" ] && ! file_get "$file" isolation >/dev/null \
+                || _check_line '!!' preferences "${name:-defaults}: ${out#sandbox-game: }"
             continue
         fi
         all="$(NAME="$name" cfg_get require "")"
@@ -2249,7 +2251,8 @@ security_prefs || exit 1
 # The other saved choices are options, which the manager and the file manager
 # pass on. Started some other way the game would run without the stronger
 # isolation chosen for it, which should not go unnoticed.
-case "$(cfg_isolation)" in
+SAVED_ISOLATION="$(cfg_isolation)" || exit 1
+case "$SAVED_ISOLATION" in
     microvm) [ "$MICROVM" = 1 ] \
         || echo "sandbox-game: warning: the preferences run $NAME in a microVM; this launch does not (add --microvm)" >&2 ;;
     vtest) [ "$VENUS" = 1 ] || [ "$MICROVM" = 1 ] \

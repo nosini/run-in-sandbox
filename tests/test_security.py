@@ -6305,6 +6305,20 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertNotIn("invalid isolation", self.launch_marked("fine", "--headless")[0].stderr)
         self.assertRegex(self.cli("--check", check=False).stdout, r"(?m)^\s+!!\s+preferences\s+defaults: .*invalid isolation=venus")
 
+    def test_an_unknown_isolation_in_the_defaults_hides_nothing_else_from_check(self):
+        self.save_prefs(None, "isolation=venus\nrequire=offline\n")
+        self.save_prefs("fine", "isolation=bwrap\nnet=1\n")
+        self.save_prefs("typo", "isolation=bogus\n")
+        self.save_prefs("typo-uid", "isolation=bogus\nseparate_uid=0\n")
+        self.save_prefs("follows", "net=1\n")
+        out = self.cli("--check", check=False).stdout
+        self.assertRegex(out, r"(?m)^\s+(ok|--)\s+seccomp\s+defaults: syscall filter")
+        self.assertRegex(out, r"!!\s+require\s+fine: offline; cannot launch here: offline:")
+        for name, value in (("defaults", "venus"), ("typo", "bogus"), ("typo-uid", "bogus")):
+            self.assertEqual(len(re.findall(rf"!!\s+preferences\s+{name}: invalid isolation={value}", out)), 1, out)
+        # Its isolation is the defaults', whose line says what is wrong.
+        self.assertNotIn("follows", out)
+
     def test_a_launch_without_the_saved_isolation_says_so(self):
         for saved, option in (("isolation=microvm\n", "--microvm"), ("isolation=vtest\n", "--virtual-gpu"),
                               ("virtual_gpu=1\n", "--virtual-gpu")):

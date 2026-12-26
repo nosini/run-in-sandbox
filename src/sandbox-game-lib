@@ -98,7 +98,6 @@ security_prefs() {
         esac
         export "$var=$value"
     done
-    cfg_isolation >/dev/null
 }
 
 # wayland_x11 (split display) refines the display that wayland, gamescope and
