@@ -2217,7 +2217,7 @@ shift
     echo "need a command to run" >&2; exit 1; }
 [ -n "$NAME" ] || { derive_name "$GAMEDIR"; NAME="$R_NAME"; }
 valid_name "$NAME" || {
-    echo "invalid sandbox name: use letters, digits, underscores, dots and hyphens (not ., .. or .locks)" >&2
+    echo "invalid sandbox name: use letters, digits, underscores, dots and hyphens (not ., .., .locks or .trackerignore)" >&2
     exit 1
 }
 # The sandbox name doubles as the key everything else files a game under, so

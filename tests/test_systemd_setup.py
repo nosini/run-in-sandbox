@@ -1554,7 +1554,7 @@ class CaptureTests(unittest.TestCase):
     def test_bound_capture_rejects_an_invalid_name(self):
         home = self.base / "home"
         (home / "game-sandboxes").mkdir(parents=True)
-        for name in ("..", ".locks", "-option", "a/b"):
+        for name in ("..", ".locks", ".trackerignore", "-option", "a/b"):
             source = home / "game-sandboxes" / name / "home"
             source.parent.mkdir(parents=True, exist_ok=True)
             self.assertEqual(self.bound("bwrap", "--bind", str(source), "/home"), "",
@@ -1571,7 +1571,7 @@ class CaptureTests(unittest.TestCase):
             "/": ["game"], "///": ["game"], "/foo/bar///": ["bar"], "foo//": ["foo"],
             "/@": ["game"], "/*": ["game"], "/.": ["game"], "/..": ["game"],
             "/(.)": ["game"], "/(..)": ["game"], "/-": ["game"],
-            "/.locks": ["locks"], "/-weird-": ["weird"], "/Foo  Bar": ["foo-bar"],
+            "/.locks": ["locks"], "/.trackerignore": ["trackerignore"], "/-weird-": ["weird"], "/Foo  Bar": ["foo-bar"],
         }
         for path, expected in cases.items():
             with self.subTest(path=path):

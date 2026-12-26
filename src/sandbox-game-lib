@@ -221,12 +221,14 @@ parse_requirements() {                         # $1 = list
     R_REQUIRE="${out% }"
 }
 
-# .locks is where sandbox-game keeps them, not a sandbox. A leading hyphen
+# .locks is where sandbox-game keeps them, not a sandbox, and .trackerignore a
+# file it puts beside them (see lock_sandbox). A leading hyphen
 # would look like an option to anything handed the name; "." and ".." are not
 # folders of their own.
 valid_name() {
     [[ "$1" =~ ^[a-zA-Z0-9._][a-zA-Z0-9._-]*$ ]] \
-        && [ "$1" != . ] && [ "$1" != .. ] && [ "$1" != .locks ]
+        && [ "$1" != . ] && [ "$1" != .. ] && [ "$1" != .locks ] \
+        && [ "$1" != .trackerignore ]
 }
 
 # Nicer sandbox names for directories whose basename is ugly. Key = on-disk
@@ -258,7 +260,7 @@ derive_name() {
     # A folder named after these sanitizes to one of them; none can be a
     # sandbox of its own.
     [ "$base" != . ] && [ "$base" != .. ] || base=""
-    [ "$base" != .locks ] || base=locks
+    [ "$base" != .locks ] && [ "$base" != .trackerignore ] || base="${base#.}"
     R_NAME="${base:-game}"
 }
 
@@ -1945,7 +1947,7 @@ for p in sorted(rec_dir.glob("*.json")):
         continue
     name = rec.get("name", "")
     if (not isinstance(name, str) or name != p.stem
-            or not name_re.match(name) or name in (".", "..", ".locks")):
+            or not name_re.match(name) or name in (".", "..", ".locks", ".trackerignore")):
         continue
     vmm_pid = rec.get("vmm_pid")
     vmm_start = rec.get("vmm_start")

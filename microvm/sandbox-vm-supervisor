@@ -1406,7 +1406,7 @@ def main():
         fail("no guest command specified (pass -- CMD [ARGS...])", 2)
     if args.name:
         if (not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]*", args.name)
-                or args.name in (".", "..", ".locks")):
+                or args.name in (".", "..", ".locks", ".trackerignore")):
             fail(f"invalid --name: {args.name!r}", 2)
     if args.gpu_shm_mib > 0 and args.skip_gpu_probe:
         fail("--skip-gpu-probe is not permitted when GPU is enabled", 2)

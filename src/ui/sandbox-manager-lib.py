@@ -64,8 +64,8 @@ def safe_resolve(path, strict=False):
 def valid_name(name):
     # A leading hyphen would look like an option to anything handed the
     # name, exactly as sandbox-game-lib's valid_name refuses it; .locks
-    # holds sandbox-game's locks.
-    return bool(NAME.fullmatch(name)) and name not in (".", "..", ".locks")
+    # holds sandbox-game's locks, and .trackerignore is a file of its own.
+    return bool(NAME.fullmatch(name)) and name not in (".", "..", ".locks", ".trackerignore")
 
 
 def read_json(path):
@@ -1038,6 +1038,8 @@ class Library:
             raise ValueError("Invalid sandbox name or runner path")
         stem = re.sub(r"[^a-z0-9._-]+", "-", title.lower()).strip(".-") or "game"
         self.root.mkdir(parents=True, exist_ok=True)
+        # As sandbox-game does: desktop search is to skip what games write here.
+        (self.root / ".trackerignore").touch()
         for index in range(1, 10000):
             name = stem if index == 1 else f"{stem}-{index}"
             capture = self.capture(name)

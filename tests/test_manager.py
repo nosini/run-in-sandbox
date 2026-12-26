@@ -2984,16 +2984,19 @@ python3 -c 'import os,json; print(json.dumps([os.environ.get(k) for k in
 
     def test_the_lock_folder_is_no_sandbox(self):
         entry = self.library.create("game")
+        self.assertTrue((self.library.root / ".trackerignore").is_file())
         (self.library.root / ".locks").mkdir()
         (self.library.root / ".locks" / entry["name"]).write_text("")
         self.assertEqual([e["name"] for e in self.library.entries()], [entry["name"]])
-        with self.assertRaises(ValueError):
-            self.library.capture(".locks")
+        for name in (".locks", ".trackerignore"):
+            with self.assertRaises(ValueError):
+                self.library.capture(name)
 
     def test_valid_name_accepts_exactly_what_the_bash_one_does(self):
         names = ["game", "Game-2", "a.b_c", "0start", "..hidden", "x", "a--b",
                  "game-", "locks", "-game", "-", "", "game name", "game/other",
-                 "game\tother", "@game", "game@", ".", "..", ".locks"]
+                 "game\tother", "@game", "game@", ".", "..", ".locks",
+                 ".trackerignore", "trackerignore"]
         script = '. "$1" && valid_name "$2"'
         for name in names:
             with self.subTest(name=name):
