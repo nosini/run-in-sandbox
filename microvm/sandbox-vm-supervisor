@@ -1795,6 +1795,31 @@ def main():
             policy_net.vmm_sock.close()
             policy_net.vmm_sock = None
 
+        def write_record(attach):
+            if record_path is None:
+                return
+            rec = {
+                "name": args.name,
+                "supervisor_pid": os.getpid(),
+                "supervisor_start": proc_start_time(os.getpid()),
+                "vmm_pid": vmm_proc.pid,
+                "vmm_start": proc_start_time(vmm_proc.pid),
+                "capture_dir": str(Path(args.capture_dir).resolve()) if args.capture_dir else "",
+                "proton": bool(args.proton_dir),
+                "has_tools": has_tools,
+                "attach_sock": attach,
+                "guest_home": args.guest_home,
+            }
+            tmp_rec = record_path.with_suffix(".json.tmp")
+            fd = os.open(str(tmp_rec), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as rf:
+                json.dump(rec, rf)
+            os.replace(tmp_rec, record_path)
+
+        # From here on sandbox-game --stop can end it, also while it boots.
+        # Nothing answers sandbox-attach yet.
+        write_record("")
+
         # Positive startup handshake before authorizing workload execution.
         # Poll in short slices so an early VMM, render-server, or passt exit fails fast.
         ctrl_srv.settimeout(0.1)
@@ -1843,25 +1868,7 @@ def main():
                 fail(f"passt exited early with status {policy_net.passt_proc.returncode}")
 
             f.write(b"PROCEED\n")
-
-            if record_path is not None:
-                rec = {
-                    "name": args.name,
-                    "supervisor_pid": os.getpid(),
-                    "supervisor_start": proc_start_time(os.getpid()),
-                    "vmm_pid": vmm_proc.pid,
-                    "vmm_start": proc_start_time(vmm_proc.pid),
-                    "capture_dir": str(Path(args.capture_dir).resolve()) if args.capture_dir else "",
-                    "proton": bool(args.proton_dir),
-                    "has_tools": has_tools,
-                    "attach_sock": str(attach_sock),
-                    "guest_home": args.guest_home,
-                }
-                tmp_rec = record_path.with_suffix(".json.tmp")
-                fd = os.open(str(tmp_rec), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w") as rf:
-                    json.dump(rec, rf)
-                os.replace(tmp_rec, record_path)
+            write_record(str(attach_sock))
 
             # Wait for guest EXIT code while monitoring VMM, render server, and passt.
             f.close()
@@ -1887,11 +1894,6 @@ def main():
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             try:
                 signal.signal(sig, signal.SIG_IGN)
-            except OSError:
-                pass
-        if record_path is not None:
-            try:
-                record_path.unlink()
             except OSError:
                 pass
         # Signal all child processes first so their grace periods overlap.
@@ -1922,6 +1924,12 @@ def main():
         except OSError:
             pass
         shutil.rmtree(run_tmp, ignore_errors=True)
+        # Last: sandbox-game --stop finds what it may have to kill by it.
+        if record_path is not None:
+            try:
+                record_path.unlink()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

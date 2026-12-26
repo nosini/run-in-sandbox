@@ -738,6 +738,106 @@ class SupervisorHelperTests(unittest.TestCase):
         term.assert_called_once_with(vmm3)
 
 
+class SupervisorLaunchTests(unittest.TestCase):
+    """The supervisor's main(), with a program in place of the VMM."""
+
+    # Waits, answers as the guest does, and takes its time to end.
+    VMM = """
+import signal, socket, sys, time
+def end(*_):
+    time.sleep(1)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, end)
+print("up", flush=True)
+sys.stdin.readline()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall(b"BOOT_READY\\n")
+time.sleep(60)
+"""
+    DRIVER = """
+import subprocess, sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+sup = SourceFileLoader("sup", sys.argv[1]).load_module()
+base, vmm = Path(sys.argv[2]), sys.argv[3]
+is_file = Path.is_file
+Path.is_file = lambda self: self.name == "vmlinuz" or is_file(self)
+sup.compile_vmm_seccomp = lambda *a: None
+def start(*args, **kwargs):
+    (base / "manifest").write_bytes((args[4] / "etc/sandbox-vm-manifest").read_bytes())
+    (base / "binds").write_text(repr(args[5]))
+    return subprocess.Popen([sys.executable, "-c", vmm, str(args[8])], stdin=sys.stdin)
+sup.start_confined_vmm = start
+sys.argv[1:] = ["--gpu-shm-mib", "0", "--skip-gpu-probe", "--name", "bootvm", "--", "/bin/true"]
+sup.main()
+"""
+
+    def launch(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        microvm = self.base / "repo" / "microvm"
+        microvm.mkdir(parents=True)
+        for name in ("sandbox-vm-supervisor", "sandbox-vm-guest-agent"):
+            (microvm / name).write_bytes((ROOT / "microvm" / name).read_bytes())
+        for name in ("sandbox-vm", "sandbox-vm-init", "sandbox-vm-gpu-probe"):
+            (microvm / name).write_text("")
+        (microvm / "sandbox-vm-initramfs").write_text("#!/bin/sh\necho /dev/null\n")
+        (microvm / "sandbox-vm-initramfs").chmod(0o755)
+        runtime = self.base / "rt"
+        runtime.mkdir(mode=0o700)
+        self.record = runtime / "sandbox-vm" / "bootvm.json"
+        env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), HOME=str(self.base),
+                   TMPDIR=str(self.base))
+        proc = subprocess.Popen(
+            [sys.executable, "-W", "ignore", "-c", self.DRIVER,
+             str(microvm / "sandbox-vm-supervisor"), str(self.base), self.VMM],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=env)
+        self.addCleanup(lambda: [f.close() for f in (proc.stdin, proc.stdout, proc.stderr)])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        if proc.stdout.readline() != "up\n":
+            self.fail(proc.communicate(timeout=10)[1])
+        return proc
+
+    def until(self, condition, message):
+        deadline = time.monotonic() + 10
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, message)
+            time.sleep(0.02)
+
+    def test_a_vm_can_be_found_from_its_start_to_its_end(self):
+        proc = self.launch()
+        # While it boots, without a socket to attach to.
+        self.until(self.record.exists, "no launch record while the VM boots")
+        booting = json.loads(self.record.read_text())
+        self.assertEqual((booting["name"], booting["supervisor_pid"], booting["attach_sock"]),
+                         ("bootvm", proc.pid, ""))
+        proc.stdin.write("go\n")
+        proc.stdin.flush()
+        self.until(lambda: json.loads(self.record.read_text())["attach_sock"],
+                   "no attach socket once the guest is up")
+        # And until the VMM has ended, which takes this one a second.
+        def vmm_runs():
+            try:
+                return SUPERVISOR.proc_start_time(booting["vmm_pid"]) == booting["vmm_start"]
+            except FileNotFoundError:
+                return False
+        proc.terminate()
+        seen = 0
+        while vmm_runs():
+            # Gone in the meantime at most together with the VMM.
+            self.assertTrue(self.record.exists() or not vmm_runs(),
+                            "the launch record was gone before the VMM")
+            seen += 1
+            time.sleep(0.02)
+        self.assertGreater(seen, 10)
+        self.assertEqual(proc.wait(timeout=10), 143)
+        self.assertFalse(self.record.exists())
+
+
 class GuestAgentAndAttachTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
