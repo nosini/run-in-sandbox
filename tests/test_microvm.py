@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import signal
 import socket
 import struct
@@ -1118,8 +1119,11 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             chk = subprocess.run([str(SANDBOX_GAME), "--check"], env=env,
                                  capture_output=True, text=True, timeout=15)
             self.assertRegex(chk.stdout, r"(?m)^\s*(ok|--)\s+microvm\s+--microvm ")
-            self.assertRegex(chk.stdout, r"(?m)^\s*ok\s+require\s+mvmgame: audio$")
-            self.assertRegex(chk.stdout, r"(?m)^\s*ok\s+require\s+mvm2: audio$")
+            # Met, but for what a microVM needs of the machine.
+            end = "$" if re.search(r"(?m)^\s*ok\s+microvm ", chk.stdout) \
+                else "; cannot launch here: isolation: --microvm is unavailable$"
+            self.assertRegex(chk.stdout, rf"(?m)^\s*\S+\s+require\s+mvmgame: audio{end}")
+            self.assertRegex(chk.stdout, rf"(?m)^\s*\S+\s+require\s+mvm2: audio{end}")
 
     def test_supervisor_ends_with_its_launcher(self):
         # The one that started it, and one further up: killed, neither says so.

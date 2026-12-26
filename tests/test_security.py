@@ -6060,8 +6060,50 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.save_prefs("vm", "require=microvm,virtual-gpu\nisolation=microvm\n")
         self.save_prefs("novm", "require=microvm\nisolation=vtest\n")
         out = self.cli("--check", check=False).stdout
-        for name, mark in (("off", "ok"), ("on", "!!"), ("vm", "ok"), ("novm", "!!")):
+        # A microVM also needs what this machine may not have.
+        vm = "ok" if re.search(r"(?m)^\s+ok\s+microvm ", out) else "!!"
+        for name, mark in (("off", "ok"), ("on", "!!"), ("vm", vm), ("novm", "!!")):
             self.assertRegex(out, rf"(?m)^\s+{mark}\s+require\s+{name}: ")
+
+    def test_check_judges_every_choice_that_meets_or_breaks_a_requirement(self):
+        def check():
+            out = self.cli("--check", check=False).stdout
+            return {m[2]: (m[1], m[3]) for m in re.finditer(r"(?m)^\s+(\S+)\s+require\s+(\w+): (.*)$", out)}
+        # Against the defaults' requirements, with none of its own.
+        self.save_prefs(None, "require=offline,virtual-gpu,separate-uid\nisolation=vtest\nseparate_uid=\n")
+        self.save_prefs("net", "net=1\n")
+        self.save_prefs("old", "virtual_gpu=0\n")
+        self.save_prefs("other", "mangohud=1\n")
+        self.save_prefs("sticky", "mangohud=1\n")
+        sticky = self.home / "game-sandboxes" / "sticky"
+        sticky.mkdir(parents=True)
+        (sticky / "uid").write_text("")
+        got = check()
+        self.assertIn("offline: this launch has internet", got["net"][1])
+        self.assertIn("virtual-gpu: the game would have the GPU itself", got["old"][1])
+        self.assertNotIn("other", got)
+        self.assertNotIn("separate-uid: the game", got["sticky"][1])
+        self.assertIn("separate-uid: the game", got["defaults"][1])
+        # Pairs no launch accepts.
+        self.save_prefs(None, "")
+        self.save_prefs("pair", "isolation=microvm\nseparate_uid=1\nrequire=microvm,separate-uid\n")
+        self.save_prefs("two", "isolation=vtest\nseparate_uid=systemd\nrequire=virtual-gpu\n")
+        got = check()
+        self.assertIn("a microVM cannot run under a separate uid", got["pair"][1])
+        self.assertIn("does not work under separate_uid=systemd", got["two"][1])
+        self.assertEqual({got["pair"][0], got["two"][0]}, {"!!"})
+
+    def test_check_fails_a_required_allowlist_that_cannot_be_built(self):
+        scripts = self.base / "check-allowlist"
+        scripts.mkdir()
+        for name in ("sandbox-game", "sandbox-game-lib", "sandbox-landlock"):
+            shutil.copy2(repo_path(name), scripts / name)
+        (scripts / "sandbox-seccomp").write_text("#!/bin/sh\necho no libseccomp; exit 1\n")
+        (scripts / "sandbox-seccomp").chmod(0o755)
+        self.save_prefs("strict", "seccomp_policy=allowlist\nrequire=allowlist\n")
+        out = subprocess.run([str(scripts / "sandbox-game"), "--check"], env=self.env,
+                             capture_output=True, text=True, timeout=20).stdout
+        self.assertRegex(out, r"(?m)^\s+!!\s+require\s+strict: .*allowlist: the selected filter cannot be built")
 
     def test_pastas_domain_counts_only_where_selinux_enforces_it(self):
         source = repo_path("sandbox-game").read_text()

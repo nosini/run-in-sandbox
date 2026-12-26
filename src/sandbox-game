@@ -1529,7 +1529,14 @@ check_host() {
         [ "$filter_status" != 2 ] || continue  # a configuration error, already reported
         all="$(NAME="$name" cfg_get require "")"
         [ -n "$all" ] || continue
-        [ -z "$name" ] || [ "$own_security" = 1 ] || file_get "$file" require >/dev/null || file_get "$file" isolation >/dev/null || continue
+        # The defaults' line speaks for a game with nothing of its own here.
+        if [ -n "$name" ] && [ "$own_security" = 0 ] \
+                && [ ! -f "$HOME/game-sandboxes/$name/uid" ] && [ ! -f "$HOME/game-sandboxes/$name/managed-uid" ]; then
+            for key in require isolation virtual_gpu net; do
+                file_get "$file" "$key" >/dev/null && own_security=1
+            done
+            [ "$own_security" = 1 ] || continue
+        fi
         if ! parse_requirements "$all" 2>/dev/null; then
             _check_line '!!' preferences "${name:-defaults}: unknown requirement in '$all'"
         else
@@ -1543,10 +1550,20 @@ check_host() {
                        if [ -f "$HOME/game-sandboxes/$name/uid" ]; then SEPARATE_UID=1
                        elif [ -f "$HOME/game-sandboxes/$name/managed-uid" ]; then SEPARATE_UID=systemd; fi
                    fi
+                   # What a launch refuses whatever is required.
+                   if [ "$MICROVM" = 1 ]; then
+                       [ "${SEPARATE_UID:-${SANDBOX_SEPARATE_UID:-0}}" = 0 ] || echo "isolation: a microVM cannot run under a separate uid"
+                       [ "${#_mvm_missing[@]}" = 0 ] || echo "isolation: --microvm is unavailable"
+                   elif [ "$VENUS" = 1 ]; then
+                       [ "${SEPARATE_UID:-${SANDBOX_SEPARATE_UID:-0}}" != systemd ] || echo "isolation: --virtual-gpu does not work under separate_uid=systemd"
+                       [ "${#_venus_missing[@]}" = 0 ] || echo "isolation: --virtual-gpu is unavailable"
+                   fi
                    requirement_failures $R_REQUIRE)"
-            if [ "$filter_status" != 0 ] && [[ " $R_REQUIRE " == *" seccomp "* ]]; then
-                out+="${out:+$'\n'}seccomp: the selected filter cannot be built"
-            fi
+            for key in seccomp allowlist; do
+                if [ "$filter_status" != 0 ] && [[ " $R_REQUIRE " == *" $key "* ]]; then
+                    out+="${out:+$'\n'}$key: the selected filter cannot be built"
+                fi
+            done
             if [ -z "$out" ]; then
                 _check_line ok require "${name:-defaults}: $R_REQUIRE"
             else
