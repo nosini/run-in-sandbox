@@ -189,7 +189,8 @@ still in the names some links in `/sys/class/hwmon` and `/sys/class/wakeup` poin
 to, and a device connected while a game runs is not covered until the next
 launch. `statfs()` gives a number derived from the filesystem's UUID on btrfs,
 `/proc/self/mountinfo` names the disk's volume and the folder of the sandbox, and
-the sound server tells its clients the real hostname. Names of network cards, USB
+the sound server tells its clients the real hostname, unless it is the one of
+`install.sh --restrict-audio` with systemd 258 or later. Names of network cards, USB
 devices and the mainboard are not hidden either.
 
 A sandbox made by a version without this keeps seeing the
@@ -512,8 +513,7 @@ The setup consists of `~/.config/pipewire/sandbox-pulse.conf`,
 `~/.config/wireplumber/wireplumber.conf.d/60-sandbox-audio.conf`, and
 `deny-restricted-capture.lua` and `sandbox-access.lua` in
 `~/.local/share/wireplumber/scripts/sandbox-game/`, all from `audio/` in this
-repository. Without the server running, games fall back to the desktop's
-sockets, with a warning in the launch log.
+repository.
 
 ## User namespaces
 

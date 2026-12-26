@@ -230,7 +230,7 @@ preferences show which folders that is; a list of its own replaces it. As with
 digits or empty, and only matters with `detect` or `full`: empty means the game
 is matched against the list of detectable games instead. `require` lists the
 [required protections](isolation.md#required-protections), separated by commas;
-`all` means every one, and an empty value none. `separate_uid`, `seccomp_policy`
+`all` means the first six, up to `seccomp`, and an empty value none. `separate_uid`, `seccomp_policy`
 and `seccomp` override `SANDBOX_SEPARATE_UID`, `SANDBOX_SECCOMP_POLICY` and
 `SANDBOX_SECCOMP`, respectively: per-game settings win over defaults, which win
 over the environment. Unset controls remove the key from the selected scope,
@@ -238,7 +238,7 @@ restoring inheritance. A hand-written empty value uses the environment directly.
 Without a uid choice in either preferences or the environment, an existing
 capture keeps its previous backend. With no seccomp choices, the filter is an
 enforced denylist. Log only allows the blocked calls through and cannot satisfy
-`require=seccomp`.
+`require=seccomp` or `require=allowlist`.
 
 ## Command line
 
