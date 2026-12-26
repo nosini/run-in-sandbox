@@ -657,6 +657,10 @@ systemctl --user list-units 'sandbox-game-*'
 systemctl --user status sandbox-game-<name>-<pid>.scope   # memory, CPU and task use
 ```
 
+All running games together get the same amounts of memory, swap and CPU time as one,
+and 8192 tasks: their scopes sit in `app-sandboxgames.slice`, which has limits of
+its own.
+
 The memory and CPU limits need those controllers delegated to the systemd
 user manager, as upstream systemd does and Fedora and Arch leave it. openSUSE
 does not: it empties `Delegate=` in `user@.service` for performance reasons, and

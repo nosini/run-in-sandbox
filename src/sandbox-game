@@ -5389,7 +5389,15 @@ if probe_limits; then
         echo "sandbox-game: not starting $NAME: it requires limits, and ${UNLIMITED// / and } cannot be limited" >&2
         exit 1
     fi
-    SCOPE+=( --unit "sandbox-game-$NAME-$$" "${LIMITS[@]}" -- )
+    # Every game's scope goes in one slice under the same ceilings, or two games
+    # could take 80% of the memory each. It is made when the first one starts,
+    # with nothing installed for it; the settings last until logout. Tasks are
+    # the exception: enough for two games at their own limit.
+    SHARED_LIMITS=()
+    for ((i = 1; i < ${#LIMITS[@]}; i += 2)); do SHARED_LIMITS+=( "${LIMITS[i]/#TasksMax=*/TasksMax=8192}" ); done
+    systemctl --user set-property --runtime app-sandboxgames.slice "${SHARED_LIMITS[@]}" >/dev/null 2>&1 18>&- \
+        || echo "sandbox-game: warning: could not limit what all running games take together" >&2
+    SCOPE+=( --slice=app-sandboxgames.slice --unit "sandbox-game-$NAME-$$" "${LIMITS[@]}" -- )
     CONTROLLERS="${UNLIMITED/% swap}"          # that one is the memory controller's
     [ -z "$UNLIMITED" ] || echo "sandbox-game: warning: running without ${UNLIMITED// / or } limits: the systemd" \
         "user manager has no ${CONTROLLERS// / or } controller delegated to it" \

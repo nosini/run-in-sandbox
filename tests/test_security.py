@@ -1360,6 +1360,7 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
             if scope or proc.poll() is not None:
                 break
             time.sleep(0.1)
+        self.scope = scope
         held = [(scope / f).read_text().split() if scope and (scope / f).exists() else None
                 for f in files]
         self.cli("--stop", "game", check=False)
@@ -1380,6 +1381,16 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
             self.skipTest("no cpu controller delegated to the user manager (as warned)")
         self.assertEqual(cpu_max, [str((cpus - 1) * 100000), "100000"],
                          "no CPU cap, and no warning about it either")
+
+    def test_games_share_one_set_of_limits(self):
+        # Two games at 80% of the memory each would be more than there is.
+        files = ("memory.max", "memory.high", "memory.swap.max", "cpu.max")
+        held, _ = self.limits_of_a_launch("pids.max", "../pids.max", *files, *("../" + f for f in files))
+        self.assertEqual(self.scope.parent.name, "app-sandboxgames.slice")
+        self.assertEqual(held[:2], [["4096"], ["8192"]])
+        if held[2] is None or held[2] == ["max"]:
+            self.skipTest("no memory controller delegated to the user manager")
+        self.assertEqual(held[2:6], held[6:])
 
     def test_a_game_leaves_half_the_swap(self):
         with open("/proc/meminfo") as stream:
