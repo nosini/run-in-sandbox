@@ -362,6 +362,9 @@ selinux_has_type() {
 lock_sandbox() {
     local lock="$LOCKS/$1"
     mkdir -p "$LOCKS" || return 1
+    # Desktop search would open whatever games write here, outside any sandbox.
+    # GNOME's skips a folder with this in it.
+    [ -e "$SANDBOXES/.trackerignore" ] || : 2>/dev/null > "$SANDBOXES/.trackerignore" || true
     # A redirection failure on exec can end a non-interactive shell, so test
     # the file first and open it only where that can no longer surprise us.
     : >>"$lock" 2>/dev/null || {

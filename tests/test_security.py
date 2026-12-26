@@ -5447,6 +5447,11 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
                                 f"touch {folders[0]}/x 2>/dev/null && echo wrote; ls /usr/bin/env")
         self.assertEqual(result.stdout, "/usr/bin/env\n")
 
+    def test_desktop_search_is_told_to_skip_the_captures(self):
+        self.run_guest("true")
+        self.assertTrue((self.home / "game-sandboxes" / ".trackerignore").is_file())
+        self.assertNotIn(".trackerignore", self.cli("--list").stdout)
+
     def etc_keep(self):
         """The top-level names sandbox-game takes from the host's /etc."""
         text = (repo_path("sandbox-game")).read_text()
