@@ -5561,6 +5561,27 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertEqual(status, 1)
         self.assertIn(b"invalid SANDBOX_LOG_LIMIT", text)
 
+    def relay(self):
+        """The program that copies a game's output into the log."""
+        return repo_path("sandbox-game").read_text().split("LOG_RELAY <<'EOF' || true\n", 1)[1].split("\nEOF\n", 1)[0]
+
+    def test_small_writes_past_the_log_limit_cost_little(self):
+        # Wine's debug output is lines, each a write; the relay keeps up with it.
+        # Measured in its own CPU time, which other tests running do not change.
+        lines = [b"%062d\n" % n for n in range(60000)]
+        with (self.base / "log").open("w+b") as log:
+            code = self.relay().replace("os.read(0, 1 << 16)", "os.read(0, 63)")
+            before = resource.getrusage(resource.RUSAGE_CHILDREN)
+            subprocess.run([sys.executable, "-I", "-c", code, "1"], input=b"".join(lines), stdout=log,
+                           check=True, timeout=120)
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            log.seek(0)
+            text = log.read()
+        self.assertTrue(text.endswith(b"".join(lines)[-(1 << 20):]))
+        dropped = int(re.search(rb"(\d+) bytes left out", text)[1])
+        self.assertEqual(dropped, 63 * len(lines) - 2 * (1 << 20))
+        self.assertLess(after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime, 2)
+
     def disk_watch(self, rooms, unit="sandbox-game-game-1.scope", freeze=0):
         """What the watcher runs and says as the free space, in MiB, goes
         through ROOMS; it is ended after the last."""

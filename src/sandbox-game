@@ -5520,9 +5520,10 @@ import os, signal, sys
 for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP):
     signal.signal(number, signal.SIG_IGN)       # Ctrl-C is the launcher's to act on
 os.closerange(3, 1024)                          # the sandbox's lock among them
-left, tail, dropped = int(sys.argv[1]) << 20, b"", 0
+left, tail, dropped = int(sys.argv[1]) << 20, bytearray(), 0
 
 def write(data):
+    data = memoryview(data)
     try:
         while data:
             data = data[os.write(1, data):]
@@ -5544,10 +5545,10 @@ while True:
     tail += data
     if len(tail) > 2 << 20:
         dropped += len(tail) - (1 << 20)
-        tail = tail[-(1 << 20):]
+        del tail[:-(1 << 20)]
 if len(tail) > 1 << 20:
     dropped += len(tail) - (1 << 20)
-    tail = tail[-(1 << 20):]
+    del tail[:-(1 << 20)]
 if dropped:
     write(b"[sandbox-game: %d bytes left out]\n" % dropped)
 write(tail)
