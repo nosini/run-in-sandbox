@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import zlib
 from pathlib import Path
@@ -294,6 +295,22 @@ class ManagerIconTests(unittest.TestCase):
                 (Path(entry["directory"]) / name).write_bytes(data)
                 self.assertIsNotNone(library.icon(entry))
                 self.assertTrue(library.valid_icon_png(library.icon(entry).read_bytes()))
+
+    def test_a_filter_that_takes_too_long_is_tried_once_and_blocks_nothing(self):
+        library, entry = self.icon_library()
+        free = []
+
+        def run(args, **kwargs):
+            # From another thread: the lock is one its holder can take again.
+            other = threading.Thread(target=lambda: free.append(library.lock.acquire(timeout=0.1)))
+            other.start()
+            other.join()
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+        with patch.object(manager.subprocess, "run", side_effect=run):
+            self.assertIsNone(library.icon(entry))
+        self.assertEqual(free, [True])
+        self.assertFalse((library.capture(entry["name"]) / "icon.json").exists())
 
     def test_oversized_stdout_is_killed_and_bounded(self):
         script = "import sys; sys.stdout.buffer.write(b'x' * (2 * 1024 * 1024))"

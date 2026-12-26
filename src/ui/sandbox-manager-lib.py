@@ -203,6 +203,9 @@ class Library:
         # One folder search at a time. It walks the folders without the lock
         # above: a game started meanwhile must not wait for the walk.
         self.search_lock = threading.Lock()
+        # The icon reader's filter is built once, without the lock above either.
+        self.icon_filter_lock = threading.Lock()
+        self._icon_filter = None
         # Running sandbox-get-runtime children, so that quitting can end them.
         self.download_processes, self.downloads_stopped = set(), False
         self.download_lock = threading.Lock()
@@ -835,11 +838,15 @@ class Library:
 
     def icon_filter(self):
         """The syscall filter for the icon reader, as bwrap --seccomp takes it."""
-        with self.lock:
-            if not getattr(self, "_icon_filter", None):
-                result = subprocess.run([str(self.helper("sandbox-seccomp")), "--nested"],
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, timeout=ICON_TIMEOUT)
+        with self.icon_filter_lock:
+            if not self._icon_filter:
+                try:
+                    result = subprocess.run([str(self.helper("sandbox-seccomp")), "--nested"],
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, timeout=ICON_TIMEOUT)
+                except subprocess.TimeoutExpired as error:
+                    # Not the timeout of one icon file, after which icon() tries the next.
+                    raise OSError("building the icon reader's syscall filter took too long") from error
                 if result.returncode or not result.stdout:
                     raise OSError("cannot build the icon reader's syscall filter")
                 self._icon_filter = result.stdout
