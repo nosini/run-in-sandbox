@@ -6280,7 +6280,9 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
                 ("", "0", "80% of memory, ", None),
                 # There is no swap controller to delegate.
                 ("swap ", "4096", "no swap limit: ", "the kernel does not count swap"),
-                ("memory swap ", "4096", "no memory or swap limit: ", manager.format("memory")),
+                ("cpu swap ", "4096", "no cpu or swap limit: ",
+                 manager.format("cpu") + ", and the kernel does not count swap"),
+                ("memory swap ", "4096", "no memory or swap limit: ", manager.format("memory") + " ("),
                 ("memory cpu swap ", "4096", "no memory or cpu or swap limit: ", manager.format("memory or cpu"))):
             with self.subTest(missing=missing, swap=swap):
                 self.env.update(PATH=f"{bindir}:{path}", MISSING=missing, SWAP=swap)

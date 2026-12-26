@@ -1131,13 +1131,15 @@ probe_limits() {
 }
 
 # Why there is no limit on UNLIMITED. That on swap is the memory controller's,
-# so without a limit on swap alone it is the kernel that does not count it.
+# so where that is there it is the kernel that does not count it.
 unlimited_reason() {
-    local without="${UNLIMITED/% swap}"
+    local without="${UNLIMITED/% swap}" swap=""
+    [[ " $UNLIMITED " == *" memory "* || "$UNLIMITED" != *swap ]] \
+        || swap="the kernel does not count swap for each program (swapaccount=0)"
     if [ "$UNLIMITED" = swap ]; then
-        echo "the kernel does not count swap for each program (swapaccount=0)"
+        echo "$swap"
     else
-        echo "the systemd user manager has no ${without// / or } controller delegated to it"
+        echo "the systemd user manager has no ${without// / or } controller delegated to it${swap:+, and $swap}"
     fi
 }
 
