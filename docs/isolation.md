@@ -65,7 +65,8 @@ work: the runtime discovery ones (`PROTON_DIR`, `MKXP_DIR`, `KAWARIKI_DIR`,
 `DOTNET_ROOT`), `SANDBOX_TOOLS_DIR`, `SANDBOX_SECCOMP`,
 `SANDBOX_SECCOMP_POLICY`, `SANDBOX_SEPARATE_UID`, `SANDBOX_GPU_CARD`,
 `SANDBOX_GPU_DRI3`, `SANDBOX_DISPLAY_RELAY`, `SANDBOX_X11_TIMEOUT`,
-`SANDBOX_CORE_DUMPS` and `SANDBOX_LOG_LIMIT`, and `MANGOHUD=1` still selects the overlay.
+`SANDBOX_CORE_DUMPS`, `SANDBOX_LOG_LIMIT` and `SANDBOX_DISK_RESERVE`, and
+`MANGOHUD=1` still selects the overlay.
 
 ## Display access
 
@@ -679,6 +680,19 @@ systemd too.
 
 What `sandbox-attach` brings in runs under the same filter, and in the same
 scope when there is one.
+
+## Disk space
+
+What a game writes has no size limit. While it runs, `sandbox-game` watches the
+free space on the disk that holds `~/game-sandboxes`. With less than 1 GiB left it
+pauses the game, whatever program is filling the disk, and says so in a
+notification; once there is room again the game goes on where it was. Nothing is
+lost, and `sandbox-game --stop` still ends it. Without a systemd user manager
+there is only the notification.
+
+`SANDBOX_DISK_RESERVE` sets another amount in MiB; 0 turns this off. A game
+started with less than twice that amount free starts with a warning, and one
+started with very little is paused once half of it is gone.
 
 ## Game output
 

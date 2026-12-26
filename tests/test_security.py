@@ -5502,6 +5502,49 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertEqual(status, 1)
         self.assertIn(b"invalid SANDBOX_LOG_LIMIT", text)
 
+    def disk_watch(self, rooms, unit="sandbox-game-game-1.scope", freeze=0):
+        """What the watcher runs and says as the free space, in MiB, goes
+        through ROOMS; it is ended after the last."""
+        code = repo_path("sandbox-game").read_text().split("DISK_WATCH <<'EOF' || true\n", 1)[1].split("\nEOF\n", 1)[0]
+        log = self.base / "watch.log"
+        log.write_text("")
+        for name in ("systemctl", "notify-send"):
+            stub = self.base / "bin" / name
+            stub.parent.mkdir(exist_ok=True)
+            stub.write_text(f'#!/bin/sh\necho "{name} $*" >> {str(log)!r}\n'
+                            f'[ "$2" != freeze ] || exit {freeze}\n')
+            stub.chmod(0o755)
+        fake = ("import os, signal, time, types\n"
+                f"rooms = iter({[rooms[0], *rooms]!r})\n"
+                "def statvfs(folder):\n"
+                "    left = next(rooms, None)\n"
+                "    if left is None: os.kill(os.getpid(), signal.SIGTERM)\n"
+                "    return types.SimpleNamespace(f_bavail=left, f_frsize=1 << 20)\n"
+                "os.statvfs, time.sleep = statvfs, lambda seconds: None\n")
+        result = subprocess.run([sys.executable, "-I", "-c", fake + code, "/captures/game", "game", unit,
+                                 "1024", str(os.getpid())], capture_output=True, text=True, timeout=30,
+                                env={**self.env, "PATH": f"{self.base / 'bin'}:/usr/bin:/bin"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return re.findall(r"(?m)^systemctl --user (.*)", log.read_text()), log.read_text().count("notify-send"), result.stderr
+
+    def test_a_full_disk_pauses_the_game_until_there_is_room(self):
+        unit = "sandbox-game-game-1.scope"
+        calls, told, said = self.disk_watch([9000, 1100, 1000, 900, 1100, 1600, 3000])
+        self.assertEqual(calls, [f"freeze {unit}", f"thaw {unit}"])
+        self.assertEqual(told, 2)
+        self.assertIn("1000 MiB left for /captures/game", said)
+        # Ended while paused, it lets the game go on, or that could not end.
+        self.assertEqual(self.disk_watch([9000, 10])[0], [f"freeze {unit}", f"thaw {unit}"])
+        # Started with little room, a game is not paused at once.
+        self.assertEqual(self.disk_watch([600, 500, 400])[0], [])
+        self.assertEqual(self.disk_watch([600, 290])[0], [f"freeze {unit}", f"thaw {unit}"])
+        # No scope, or one that cannot be frozen: a warning, said once.
+        for options in ({"unit": ""}, {"freeze": 1}):
+            calls, told, said = self.disk_watch([9000, 10, 9, 8], **options)
+            self.assertNotIn(f"thaw {unit}", calls)
+            self.assertEqual(told, 1)
+            self.assertNotIn("paused", said)
+
     def test_newer_mount_calls_are_refused_too(self):
         # open_tree_attr is 467 everywhere; bad arguments, so allowed it would
         # say EBADF or EINVAL. A kernel without it says ENOSYS by itself.
