@@ -6,6 +6,7 @@ recorders for display policy checks, without opening a game window.
 """
 import contextlib
 import ctypes
+import errno
 import glob
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -188,6 +189,43 @@ else:
           i386(359, AF_ALG, SEQPACKET, 0),
           i386(359, socket.AF_UNIX, socket.SOCK_STREAM, 0, via_socketcall=True),
           i386(359, AF_ALG, SEQPACKET, 0, via_socketcall=True))
+"""
+
+
+PROTOCOL_PROBE = r"""
+import ctypes, json, os, socket
+libc = ctypes.CDLL(None, use_errno=True)
+SOCKET = {"x86_64": 41, "aarch64": 198}[os.uname().machine]
+SETSOCKOPT = {"x86_64": 54, "aarch64": 208}[os.uname().machine]
+
+
+def call(nr, *args):
+    ctypes.set_errno(0)
+    result = libc.syscall(nr, *map(ctypes.c_long, args))
+    if result > 0:
+        os.close(result)
+    return ctypes.get_errno() if result < 0 else 0
+
+
+INET, INET6, NETLINK = 2, 10, 16
+STREAM, DGRAM, RAW, SEQPACKET, CLOEXEC = 1, 2, 3, 5, 0o2000000
+got = {name: call(SOCKET, *args) for name, args in {
+    "tcp": (INET, STREAM, 0), "tcp6": (INET6, STREAM, 6), "udp": (INET, DGRAM, 17),
+    "udp6": (INET6, DGRAM, 0), "cloexec": (INET, STREAM | CLOEXEC, 6), "ping": (INET, DGRAM, 1),
+    "route": (NETLINK, RAW, 0), "uevent": (NETLINK, RAW, 15),
+    "sctp": (INET, STREAM, 132), "sctp6": (INET6, STREAM, 132), "mptcp": (INET, STREAM, 262),
+    "smc": (INET, STREAM, 256), "l2tp": (INET, DGRAM, 115), "udplite": (INET, DGRAM, 136),
+    "seqpacket": (INET, SEQPACKET, 0), "seqpacket-cloexec": (INET6, SEQPACKET | CLOEXEC, 0),
+    "high": (INET, STREAM, 1 << 32 | 132),
+    "xfrm": (NETLINK, RAW, 6), "iscsi": (NETLINK, RAW, 8), "netfilter": (NETLINK, RAW, 12),
+    "generic": (NETLINK, RAW, 16), "crypto": (NETLINK, RAW, 21)}.items()}
+tcp = socket.socket()
+name = ctypes.create_string_buffer(b"tls")
+for label, level in (("tls", 6), ("tls-high", 1 << 32 | 6)):
+    got[label] = call(SETSOCKOPT, tcp.fileno(), level, 31, ctypes.addressof(name), 3)
+tcp.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+got["nodelay"] = 0
+print(json.dumps(got))
 """
 
 
@@ -1401,6 +1439,26 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
             fd, alg, via_socketcall, alg_via_socketcall = map(int, lines[2].split())
             self.assertGreaterEqual(fd, 0)
             self.assertEqual((alg, via_socketcall, alg_via_socketcall), (-97, -97, -97))
+
+    def test_only_ordinary_socket_protocols(self):
+        # Within the families above: the protocols games speak, and none of
+        # those whose code the kernel would load just because a game asked.
+        if not load_seccomp().socketcall_closable():
+            self.skipTest("this system's 32-bit glibc makes sockets through "
+                          "socketcall, so sockets are not filtered")
+        (self.game / "probe.py").write_text(PROTOCOL_PROBE)
+        for policy in ("denylist", "allowlist"):
+            self.env["SANDBOX_SECCOMP_POLICY"] = policy
+            with self.subTest(policy=policy):
+                got = json.loads(self.run_guest("python3 /game/probe.py").stdout)
+                for name in ("tcp", "tcp6", "udp", "udp6", "cloexec", "route", "uevent", "nodelay"):
+                    self.assertEqual(got.pop(name), 0, name)
+                # Ping sockets are open to the groups in ping_group_range.
+                self.assertNotEqual(got.pop("ping"), errno.EPROTONOSUPPORT)
+                for name in ("tls", "tls-high"):
+                    self.assertEqual(got.pop(name), errno.ENOPROTOOPT, name)
+                self.assertEqual(got, dict.fromkeys(got, errno.EPROTONOSUPPORT))
+                self.assertIn("sctp", got)
 
     def test_socket_families_are_filtered_only_where_socketcall_can_close(self):
         seccomp = load_seccomp()
@@ -5795,7 +5853,7 @@ print(json.dumps({{
         # that; for packet sockets the filter refuses the family as well.
         self.assertIn(seen["packet"], ("EAFNOSUPPORT", "EPERM", "EACCES"),
                       "raw packet socket allowed")
-        self.assertIn(seen["raw_ip"], ("EPERM", "EACCES"), "raw IP socket allowed")
+        self.assertIn(seen["raw_ip"], ("EPERM", "EACCES", "EPROTONOSUPPORT"), "raw IP socket allowed")
         for change in ("link_add", "addr_add", "link_down"):
             self.assertNotEqual(seen[change], 0, f"the game could {change.replace('_', ' ')}")
         if online:

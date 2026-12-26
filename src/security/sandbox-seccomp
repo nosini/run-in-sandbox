@@ -35,6 +35,16 @@
 # nonetheless loads on demand for anyone who asks, and have been a steady
 # source of exploitable bugs; they fail with EAFNOSUPPORT, as they would on a
 # kernel built without them.
+#
+# Within those families, only the protocols games speak: TCP, UDP and ping over
+# IP, and routing and device events over netlink. The kernel loads the code for
+# the others on demand just the same -- SCTP, SMC, L2TP, iSCSI's and the crypto
+# API's netlink -- and needs no network for it, so an offline game could ask
+# too. They fail with EPROTONOSUPPORT, which programs that try MPTCP first take
+# as the sign to use TCP. Add-ons to a TCP connection (TCP_ULP: kernel TLS,
+# espintcp and others) can be attached by anyone once something has loaded them;
+# they are refused as if there were none.
+#
 # On i386, socket() can also arrive through socketcall(), whose arguments sit
 # behind a pointer seccomp cannot follow, and 64-bit code can reach it with one
 # int 0x80. So the families are only filtered where socketcall can be refused
@@ -63,12 +73,18 @@ import sys
 import tempfile
 
 EPERM, ENOSYS, EAFNOSUPPORT = errno.EPERM, errno.ENOSYS, errno.EAFNOSUPPORT
+EPROTONOSUPPORT = errno.EPROTONOSUPPORT
 ACT_ALLOW, ACT_LOG = 0x7FFF0000, 0x7FFC0000
 CMP_EQ, CMP_GE, CMP_MASKED_EQ = 4, 5, 7
 AF_UNIX, AF_INET, AF_INET6, AF_NETLINK = 1, 2, 10, 16
 SOCKET_FAMILIES = (AF_UNIX, AF_INET, AF_INET6, AF_NETLINK)
 VENUS_SOCKET_FAMILIES = (AF_UNIX, AF_NETLINK)
 SYS_SOCKET, SYS_SOCKETPAIR = 1, 8       # socketcall()'s first argument
+IP_PROTOCOLS = (0, 1, 6, 17, 58)        # the type's default, ICMP, TCP, UDP, ICMPv6
+NETLINK_PROTOCOLS = (0, 15)             # NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT
+SOCK_TYPE_MASK, SOCK_SEQPACKET = 0xF, 5
+SOL_TCP, TCP_ULP = 6, 31
+INT = 0xFFFFFFFF        # the part of an int argument the kernel looks at
 CLONE_NEWUSER = 0x10000000
 UFFD_USER_MODE_ONLY = 1
 ARCH_X86_64, ARCH_X86 = 0xC000003E, 0x40000003
@@ -266,6 +282,22 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES):
                 rule(act(EAFNOSUPPORT), name, ArgCmp(0, CMP_EQ, family, 0))
         rule(act(EAFNOSUPPORT), name,
              ArgCmp(0, CMP_GE, max(socket_families) + 1, 0))
+    for family, protocols in ((AF_INET, IP_PROTOCOLS), (AF_INET6, IP_PROTOCOLS),
+                              (AF_NETLINK, NETLINK_PROTOCOLS)):
+        if family not in socket_families:
+            continue
+        of_family = ArgCmp(0, CMP_EQ, family, 0)
+        for protocol in range(max(protocols)):
+            if protocol not in protocols:
+                rule(act(EPROTONOSUPPORT), "socket", of_family,
+                     ArgCmp(2, CMP_EQ, protocol, 0))
+        rule(act(EPROTONOSUPPORT), "socket", of_family,
+             ArgCmp(2, CMP_GE, max(protocols) + 1, 0))
+        if family != AF_NETLINK:        # SCTP again, as a type's default protocol
+            rule(act(EPROTONOSUPPORT), "socket", of_family,
+                 ArgCmp(1, CMP_MASKED_EQ, SOCK_TYPE_MASK, SOCK_SEQPACKET))
+    rule(act(errno.ENOPROTOOPT), "setsockopt", ArgCmp(1, CMP_MASKED_EQ, INT, SOL_TCP),
+         ArgCmp(2, CMP_MASKED_EQ, INT, TCP_ULP))
     # Only i386 has socketcall. libseccomp already refuses these two calls
     # through it whenever socket() and socketpair() have rules; saying so here
     # keeps that from resting on a detail of the library. The same errno, or

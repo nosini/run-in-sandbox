@@ -475,6 +475,13 @@ Debian, Arch) makes every socket through `socketcall()`, and they are not.
 A 32-bit program shipping an old glibc of its own cannot open any socket
 where the filter is on, its display included.
 
+Where the families are filtered, so are the protocols within them, for the same
+reason: over IP only TCP, UDP and ping, over netlink only routing and device
+events. SCTP, MPTCP, SMC, L2TP and the other netlink protocols fail with
+`EPROTONOSUPPORT`, which programs that try MPTCP first take as the sign to use
+TCP. Kernel TLS and other add-ons to a TCP connection (`TCP_ULP`) are refused
+too; 32-bit code can still ask for those through `socketcall()`.
+
 ### When a game breaks
 
 If a game breaks and the filter is a suspect, choose **Seccomp mode → Log
