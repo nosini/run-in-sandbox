@@ -6441,7 +6441,24 @@ if [ "$OUTER_DISPLAY" = 1 ]; then
         --unix-connect-where-writable --no-abstract-scope \
         ${INNER_REQUIRE[@]+"${INNER_REQUIRE[@]}"} --attach /run/sandbox-attach -- "$@"
 else
-    set -- /run/sandbox-landlock "${LL_ARGS[@]}" --attach /run/sandbox-attach -- "$@"
+    # Mounted read-only, a folder shared with the game still lets it connect to
+    # a socket some program keeps in there, so that takes a rule of its own
+    # here too: where the game may write -- its runtime folder with the display
+    # and sound sockets among that -- and what is named. A folder inside the
+    # home folder is not covered: Landlock adds up the rules on the way to a
+    # file, and the home is the game's to write in.
+    SOCKET_RULES=()
+    if [ "$(( ${#EXTRA_RO[@]} + ${#RO_FOLDER_ARGS[@]} ))" -gt 0 ]; then
+        SOCKET_RULES=( --unix-connect-where-writable )
+        [ "$HOST_X11" = 0 ] || SOCKET_RULES+=( --unix-connect /run/sandbox-host-x11 )
+        [ "$VENUS" = 0 ] || SOCKET_RULES+=( --unix-connect /run/sandbox-venus/venus.sock )
+        # A socket handed over by itself is there to be connected to.
+        for ((i = 0; i + 2 < ${#EXTRA_RO[@]}; i += 3)); do
+            [ ! -S "${EXTRA_RO[i+1]}" ] || SOCKET_RULES+=( --unix-connect "${EXTRA_RO[i+2]}" )
+        done
+    fi
+    set -- /run/sandbox-landlock "${LL_ARGS[@]}" ${SOCKET_RULES[@]+"${SOCKET_RULES[@]}"} \
+        --attach /run/sandbox-attach -- "$@"
 fi
 
 # Always a child rather than exec: the trap has to get a turn after the game

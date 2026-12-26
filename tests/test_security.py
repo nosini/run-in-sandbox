@@ -8257,6 +8257,35 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
                                  capture_output=True, text=True, timeout=15).stdout.split()
         self.assertEqual(granted, ["connected", "connected", "Permission_denied"])
 
+    def test_sockets_in_shared_folders_stay_out_of_reach(self):
+        # Read-only does not keep anyone from connecting to a socket.
+        shared = Path(tempfile.mkdtemp(prefix="sandbox-game-shared-", dir="/var/tmp"))
+        self.addCleanup(shutil.rmtree, shared)
+        servers = []
+        for name in ("agent", "wanted"):
+            srv = socket.socket(socket.AF_UNIX)
+            srv.bind(str(shared / name))
+            srv.listen()
+            self.addCleanup(srv.close)
+            servers.append(str(shared / name))
+        (self.game / "try.py").write_text(
+            "import os, socket, sys\n"
+            "own = os.path.expanduser('~/own')\n"
+            "srv = socket.socket(socket.AF_UNIX); srv.bind(own); srv.listen()\n"
+            "for p in sys.argv[1:] + [own]:\n"
+            "    try: socket.socket(socket.AF_UNIX).connect(p); print('connected')\n"
+            "    except OSError as e: print(e.strerror.replace(' ', '_'))\n"
+            "os.unlink(own)\n")
+        if subprocess.run([str(repo_path("sandbox-landlock")), "--has-unix-connect"]).returncode != 0:
+            self.skipTest("this kernel's Landlock cannot restrict connecting to sockets")
+        # One handed over by itself is there to be used.
+        got = self.cli("--headless", "--ro-folder", shared, "--ro", servers[1], "/run/wanted", self.game,
+                       "/usr/bin/python3", "/game/try.py", servers[0], "/run/wanted").stdout.split()
+        self.assertEqual(got, ["Permission_denied", "connected", "connected"])
+        # The desktop's X server, through the relay's folder.
+        args = self.recorded_args("--host-x11", "--ro-folder", shared)
+        self.assertIn(("--unix-connect", "/run/sandbox-host-x11"), list(zip(args, args[1:])))
+
     def test_inner_landlock_domain_keeps_out_of_its_parent(self):
         # The layer below gamescope: from inside it, gamescope's descriptors
         # are out of reach -- neither pidfd_getfd nor /proc/PID/fd. The parent

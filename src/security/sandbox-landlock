@@ -1150,7 +1150,8 @@ def main():
         handled |= RESOLVE_UNIX
     elif unix_mode is not None:
         print("sandbox-landlock: warning: this kernel's Landlock cannot restrict connecting to"
-              " sockets; under gamescope the game can reach the desktop's compositor",
+              " sockets; the game can reach the desktop's compositor under gamescope,"
+              " and programs' sockets in folders shared with it",
               file=sys.stderr)
     rw_access = (handled & ~RESOLVE_UNIX) if unix_mode == "explicit" else handled
     access = {"--rw": rw_access, "--ro": RO & handled, "--ls": READ_DIR,

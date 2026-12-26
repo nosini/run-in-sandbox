@@ -42,9 +42,11 @@ These rules apply to the path both as written and with symbolic links
 followed. A listed folder that is missing at launch, such as one on a drive
 that is not plugged in, stops the launch with a message.
 
-The same reasoning applies to what the listed folders contain: a socket or
-named pipe in one stays usable from inside the sandbox. Folders of game files
-hold none.
+The same reasoning applies to what the listed folders contain. Where the kernel's
+Landlock can restrict it, a game cannot connect to a socket in a listed folder
+outside the home folder. In one inside the home folder, or on an older kernel, a
+socket stays usable from inside the sandbox, as a named pipe does anywhere.
+Folders of game files hold neither.
 
 Under [a uid of its own](advanced-isolation.md#a-uid-of-its-own) a folder also
 has to be readable by others, as a game library usually is. Under its systemd
