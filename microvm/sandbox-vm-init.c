@@ -43,6 +43,7 @@ static inline long sc6(long n, long a1, long a2, long a3, long a4, long a5, long
 #define SYS_execve      59
 #define SYS_exit        60
 #define SYS_wait4       61
+#define SYS_kill        62
 #define SYS_chdir       80
 #define SYS_mkdir       83
 #define SYS_chmod       90
@@ -1056,6 +1057,19 @@ void _start(void) {
         }
     } else {
         exit_code = 0;
+    }
+
+    /* Whatever is left of the game, which could otherwise go on for as long
+     * as the sync below takes, and draw that out by writing. Every process is
+     * PID 1's child by the time it is gone; its files are closed then. */
+    sc6(SYS_kill, -1, 9 /* SIGKILL */, 0, 0, 0, 0);
+    for (int waits = 0; waits < 200; ) {
+        long r = sc6(SYS_wait4, -1, 0, 1 /* WNOHANG */, 0, 0, 0);
+        if (r < 0) break;
+        if (r > 0) continue;
+        struct timespec_min ts = { 0, 10000000L };
+        sc6(SYS_nanosleep, (long)&ts, 0, 0, 0, 0, 0);
+        waits++;
     }
 
     if (ctrl_fd >= 0) {

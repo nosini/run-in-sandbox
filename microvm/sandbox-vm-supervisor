@@ -44,6 +44,7 @@ PULSE_VSOCK_PORT = 5002
 DISCORD_VSOCK_PORT = 5003
 ATTACH_VSOCK_PORT = 5004
 WINE_STARTER_SOCKET = "/tmp/xdg-runtime/.wine-starter"      # in the guest
+GAME_ENDED_FILE = "/tmp/xdg-runtime/.game-ended"
 HANDSHAKE_TIMEOUT_S = 20.0
 
 NS_GET_USERNS = 0xB701
@@ -1138,20 +1139,24 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
         "    rc=$?",
     ]
     if use_proton:
+        # Without the file, a Windows program ended the starter: the game may
+        # still run, and what is left ends with the VM.
+        ended = f"[ -e {GAME_ENDED_FILE} ] && " if use_attach else ""
         lines += [
             '    WS=""',
             '    for c in /proton/files/bin/wineserver /proton/dist/bin/wineserver; do',
             '        if [ -x "$c" ]; then WS="$c"; break; fi',
             '    done',
             f'    PFX="${{STEAM_COMPAT_DATA_PATH:-{prefix_mount}}}/pfx"',
-            '    if [ -n "$WS" ] && [ -d "$PFX" ]; then',
+            f'    if {ended}[ -n "$WS" ] && [ -d "$PFX" ]; then',
             '        WINEPREFIX="$PFX" "$WS" -w 2>/dev/null || true',
             '    fi',
         ]
+    # The agent goes last: its port is free for the game to take from then on.
     lines += [
-        '    if [ -n "$AGENT_PID" ]; then kill "$AGENT_PID" 2>/dev/null || true; wait "$AGENT_PID" 2>/dev/null || true; fi',
         '    if [ -n "$SOM_X11_PID" ]; then kill "$SOM_X11_PID" 2>/dev/null || true; wait "$SOM_X11_PID" 2>/dev/null || true; fi',
         '    if [ -n "$SOM_WL_PID" ]; then kill "$SOM_WL_PID" 2>/dev/null || true; wait "$SOM_WL_PID" 2>/dev/null || true; fi',
+        '    if [ -n "$AGENT_PID" ]; then kill "$AGENT_PID" 2>/dev/null || true; wait "$AGENT_PID" 2>/dev/null || true; fi',
         '    exit "$rc"',
         "}",
         "trap cleanup EXIT INT TERM",
@@ -1211,7 +1216,7 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
                           "--discord-port", str(DISCORD_VSOCK_PORT)]
         if use_attach:
             agent_cmd += ["--attach-port", str(ATTACH_VSOCK_PORT),
-                          "--wine-starter", WINE_STARTER_SOCKET]
+                          "--wine-starter", WINE_STARTER_SOCKET, "--end-session"]
         lines += [
             "rm -f /tmp/xdg-runtime/.agent-ready",
             f"{shlex.join(agent_cmd)} &",
@@ -1227,7 +1232,8 @@ def write_guest_wrapper(path, use_sommelier, use_xwayland, use_glamor, use_proto
             "fi",
         ]
     if use_agent:
-        starter = f"--wine-starter {WINE_STARTER_SOCKET} " if use_attach else ""
+        starter = (f"--wine-starter {WINE_STARTER_SOCKET} --ended-file {GAME_ENDED_FILE} "
+                   if use_attach else "")
         lines += [
             f'python3 -I /helpers/sandbox-vm-guest-agent --scope-exec {starter}-- "$@"',
         ]

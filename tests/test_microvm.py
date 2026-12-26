@@ -472,7 +472,7 @@ class SupervisorHelperTests(unittest.TestCase):
             self.assertIn('kill "$AGENT_PID"', txt)
             starter = "--wine-starter /tmp/xdg-runtime/.wine-starter"
             self.assertIn(f"--attach-port 5004 {starter} ", txt)
-            self.assertIn(f'python3 -I /helpers/sandbox-vm-guest-agent --scope-exec {starter} -- "$@"', txt)
+            self.assertIn(f"python3 -I /helpers/sandbox-vm-guest-agent --scope-exec {starter} ", txt)
 
     def test_attach_service_answers_the_host_alone(self):
         import threading
@@ -1190,15 +1190,102 @@ print("agent", *reaches({agent.pid}), "game", *reaches({game_pid}))
 
         self.assertIn("agent False False game True True", ask(True))
         self.assertIn("game True True", ask(False))
-
-        # The agent's port is free once it ends: the game goes with it.
-        agent.kill()
-        agent.wait()
+        # This was started without what ends the session (see below).
+        os.kill(game_pid, signal.SIGKILL)
         self.assertEqual(game.wait(timeout=10), 128 + signal.SIGKILL)
-        deadline = time.monotonic() + 5
-        while Path(f"/proc/{game_pid}").exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertFalse(Path(f"/proc/{game_pid}").exists())
+
+    def _session(self, command):
+        """guest-run.sh for a Proton game, with paths that work here. Its
+        wineserver -w lasts until the file "wine-ended" is there. Returns its
+        process, the folder it runs in and what finds the agent and starter."""
+        base = Path(tempfile.mkdtemp(dir=self.base))
+        (base / "prefix/pfx").mkdir(parents=True)
+        wineserver = base / "wineserver"
+        wineserver.write_text(f"#!/bin/sh\n: > {base}/waiting\nuntil [ -e {base}/wine-ended ]; do sleep 0.05; done\n")
+        wineserver.chmod(0o755)
+        wrapper = base / "guest-run.sh"
+        SUPERVISOR.write_guest_wrapper(wrapper, use_sommelier=False, use_xwayland=False,
+                                       use_glamor=False, use_proton=True, use_attach=True)
+        text = wrapper.read_text()
+        for there, here in (("/helpers/sandbox-vm-guest-agent", AGENT_BIN),
+                            ("--attach-port 5004", f"--attach-unix-socket {base}/s"),
+                            ("/tmp/xdg-runtime", base / "rt"),
+                            ("/proton/files/bin/wineserver", wineserver)):
+            self.assertIn(there, text)
+            text = text.replace(there, str(here))
+        wrapper.write_text(text)
+        session = subprocess.Popen(
+            [str(wrapper), "/bin/sh", "-c", command], cwd=base, stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+            env={**os.environ, "STEAM_COMPAT_DATA_PATH": str(base / "prefix")})
+
+        def end():
+            # In a VM its PID 1 does this once guest-run.sh has ended.
+            try:
+                os.killpg(session.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            session.wait()
+        self.addCleanup(end)
+
+        def find(option):
+            """The one that does the work, and not what may watch over it."""
+            found = {}
+            for stat in Path("/proc").glob("[0-9]*/stat"):
+                try:
+                    words = (stat.parent / "cmdline").read_bytes().split(b"\0")
+                    if option.encode() in words and f"{base}/rt/.wine-starter".encode() in words:
+                        found[int(stat.parent.name)] = int(stat.read_text().rsplit(")", 1)[1].split()[1])
+                except OSError:
+                    pass
+            pids = [pid for pid in found if pid not in found.values()]
+            self.assertEqual(len(pids), 1, found)
+            return pids[0]
+        return session, base, find
+
+    def _wait_for(self, path):
+        deadline = time.monotonic() + 10
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(path.exists(), f"no {path.name}")
+
+    def test_the_session_ends_with_the_agent_whose_port_is_then_free(self):
+        for phase in ("the game runs", "its starter is stopped", "the game ended and wine did not",
+                      "what watches the agent is killed"):
+            with self.subTest(phase):
+                command = ": > started; exec sleep 60"
+                if phase == "the game ended and wine did not":
+                    command = "exit 0"
+                session, base, find = self._session(command)
+                self._wait_for(base / ("waiting" if command == "exit 0" else "started"))
+                if phase == "its starter is stopped":
+                    # As a Windows program, which the game can take over, may do.
+                    os.kill(find("--scope-exec"), signal.SIGSTOP)
+                victim = find("--attach-unix-socket")
+                if phase == "what watches the agent is killed":
+                    victim = int(Path(f"/proc/{victim}/stat").read_text().rsplit(")", 1)[1].split()[1])
+                    self.assertNotEqual(victim, session.pid)
+                os.kill(victim, signal.SIGKILL)
+                self.assertEqual(session.wait(timeout=10), -signal.SIGKILL)
+
+    def test_the_session_waits_for_wine_unless_the_starter_was_killed(self):
+        for sig in (signal.SIGKILL, signal.SIGUSR1):
+            with self.subTest(sig):
+                session, base, find = self._session(": > started; exec sleep 60")
+                self._wait_for(base / "started")
+                os.kill(find("--scope-exec"), sig)
+                self.assertEqual(session.wait(timeout=10), 128 + sig)
+        # A game that ended by itself leaves Wine time to save its registry,
+        # even one that was killed.
+        for command, status in (("exit 7", 7), ("kill -KILL $$", 128 + signal.SIGKILL)):
+            with self.subTest(command):
+                session, base, find = self._session(command)
+                self._wait_for(base / "waiting")
+                time.sleep(0.3)
+                self.assertIsNone(session.poll())
+                find("--attach-unix-socket")
+                (base / "wine-ended").touch()
+                self.assertEqual(session.wait(timeout=10), status)
 
     def test_starter_for_windows_programs_exits_as_the_game_did(self):
         for command, status in (("exit 7", 7), ("kill -TERM $$", 128 + signal.SIGTERM)):
