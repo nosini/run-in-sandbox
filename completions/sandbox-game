@@ -211,7 +211,8 @@ _sandbox_game()
             # A comma-separated list: complete the word after the last comma.
             local done=${value%"${value##*,}"} cand
             COMPREPLY=()
-            for cand in landlock scoped private-display limits audio seccomp all; do
+            for cand in landlock scoped private-display limits audio seccomp all offline pasta-domain \
+                allowlist separate-uid virtual-gpu microvm; do
                 [[ $cand == "${value##*,}"* ]] && COMPREPLY+=("$prefix$done$cand")
             done
             compopt -o nospace 2>/dev/null

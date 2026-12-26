@@ -146,7 +146,16 @@ cfg_isolation() {
 #   limits           memory, CPU and task limits are in force
 #   audio            sound is playback only, or there is none
 #   seccomp          the syscall filter refuses, rather than logs
-REQUIREMENTS="landlock scoped private-display limits audio seccomp"
+# These a game can be held to however it is run, and "all" stands for them. The
+# others ask for a choice, some of which rule each other out:
+#   offline          it has no network
+#   pasta-domain     what connects it to the internet runs in its SELinux domain
+#   allowlist        the filter refuses every call it does not name
+#   separate-uid     it does not run as you
+#   virtual-gpu      it cannot open the GPU's device nodes
+#   microvm          it runs on a kernel of its own
+REQUIREMENTS_ALL="landlock scoped private-display limits audio seccomp"
+REQUIREMENTS="$REQUIREMENTS_ALL offline pasta-domain allowlist separate-uid virtual-gpu microvm"
 
 # The running PipeWire's version. The daemon is asked first, so a newer client
 # package cannot pass for it: pw-cli reports the core's version, pactl names
@@ -189,7 +198,7 @@ pipewire_at_least() {                  # $1 = version, $2 = minimum
     return 0
 }
 
-# A list of them -- commas or blanks, "all" for all -- in R_REQUIRE, space
+# A list of them -- commas or blanks, "all" for the first six -- in R_REQUIRE, space
 # separated and in the order above. Fails, naming it, on one it does not know.
 # shellcheck disable=SC2034  # an output, read by whoever sourced this
 parse_requirements() {                         # $1 = list
@@ -198,7 +207,7 @@ parse_requirements() {                         # $1 = list
     norm="${1//[[:space:],]/ }"
     read -r -a words <<<"$norm"
     for word in ${words[@]+"${words[@]}"}; do
-        if [ "$word" = all ]; then seen=" $REQUIREMENTS "; continue; fi
+        if [ "$word" = all ]; then seen+="$REQUIREMENTS_ALL "; continue; fi
         [[ " $REQUIREMENTS " == *" $word "* ]] || {
             echo "unknown protection requirement '$word' (known: $REQUIREMENTS, all)" >&2; return 1; }
         seen+="$word "
@@ -1593,7 +1602,8 @@ if "gamescope_resolution" in values or "gamescope_fullscreen" in values:
     assert not values["gamescope_resolution"] or re.fullmatch(r"[0-9]+x[0-9]+", values["gamescope_resolution"])
     assert values["gamescope_fullscreen"] in {"0", "1"}
 # Protections the game may not start without; sandbox-game checks each one.
-assert all(word in {"landlock", "scoped", "private-display", "limits", "audio", "seccomp"}
+assert all(word in {"landlock", "scoped", "private-display", "limits", "audio", "seccomp", "offline",
+                    "pasta-domain", "allowlist", "separate-uid", "virtual-gpu", "microvm"}
            for word in values.get("require", "").split(",") if word)
 # The manager's editor; the Nautilus window keeps whatever the file has.
 assert all(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*=\S*", word)

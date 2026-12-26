@@ -2799,6 +2799,9 @@ has_windows_exe() {
     def test_required_protections_are_saved_inherited_and_validated(self):
         entry = self.library.create("game")
         name = entry["name"]
+        names = "offline,pasta-domain,allowlist,separate-uid,virtual-gpu,microvm"
+        self.library.save_preferences(name, {"scope": "game", "require": names})
+        self.assertEqual(self.library.scope_settings(name)["require"], names)
         self.library.save_preferences(name, {"scope": "game", "require": "landlock,limits"})
         self.assertEqual(self.library.scope_settings(name)["require"], "landlock,limits")
         # Nothing required and nothing to turn off: no key.

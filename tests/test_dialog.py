@@ -1531,8 +1531,21 @@ class RequiredProtectionTests(unittest.TestCase):
         # Written by hand: "all", and blanks as well as commas.
         state = Preferences({"engine": "proton", "values": {"require": "all"}})
         self.assertEqual(state.result()["require"], "landlock,scoped,private-display,limits,audio,seccomp")
+        state = Preferences({"engine": "proton", "values": {"require": "microvm,all"}})
+        self.assertTrue(state.result()["require"].endswith(",seccomp,microvm"))
         state = Preferences({"engine": "proton", "values": {"require": "limits audio"}})
         self.assertEqual(state.result()["require"], "limits,audio")
+
+    def test_a_required_isolation_must_be_the_chosen_one(self):
+        for require, contradicts, fits in (
+                ("microvm", {"isolation": "vtest"}, {"isolation": "microvm"}),
+                ("virtual-gpu", {"isolation": "bwrap"}, {"isolation": "vtest"}),
+                ("allowlist", {"isolation": "microvm"}, {"isolation": "bwrap"}),
+                ("separate-uid", {"isolation": "microvm"}, {"isolation": "bwrap"}),
+                ("offline", {"net": "1"}, {"net": "0"})):
+            with self.subTest(require=require):
+                self.assertRegex(Preferences({"values": {"require": require, **contradicts}}).error(), "required")
+                self.assertIsNone(Preferences({"values": {"require": require, **fits}}).error())
 
     def test_a_private_display_requirement_contradicts_a_desktop_display(self):
         state = Preferences({"engine": "proton", "values": {"require": "private-display", "wayland": "1"}})

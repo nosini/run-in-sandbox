@@ -5763,6 +5763,35 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertEqual(subprocess.run(["findmnt", "-rn", "-o", "TARGET"], capture_output=True,
                                         text=True).stdout.count(str(self.base)), 0)
 
+    def test_a_chosen_isolation_can_be_required(self):
+        allow = {**self.env, "SANDBOX_SECCOMP_POLICY": "allowlist"}
+        for options, env, needle in (
+                (["--require=offline", "--net"], None, "offline: this launch has internet"),
+                (["--require=allowlist"], None, "allowlist: the denylist is selected"),
+                (["--require=allowlist"], {**allow, "SANDBOX_SECCOMP": "log"}, "allowlist: SANDBOX_SECCOMP=log"),
+                (["--require=separate-uid"], None, "separate-uid: the game would run as you"),
+                (["--require=virtual-gpu"], None, "virtual-gpu: the game would have the GPU"),
+                (["--require=microvm"], None, "microvm: this launch is not in a microVM")):
+            with self.subTest(options=options):
+                result, ran = self.launch_marked("req", "--headless", *options, env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(needle, result.stderr)
+                self.assertFalse(ran)
+        result, ran = self.launch_marked("req", "--headless", "--require=offline,allowlist,pasta-domain", env=allow)
+        self.assertTrue(ran, result.stderr)
+        # "all" asks for none of these: they would rule each other out.
+        out = subprocess.run(["bash", "-c", f'. {repo_path("sandbox-game-lib")}; parse_requirements "microvm all"; '
+                              'echo "$R_REQUIRE"'], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out, "landlock scoped private-display limits audio seccomp microvm\n")
+        # --check judges each game by its own saved choices.
+        self.save_prefs("off", "require=offline\nnet=0\n")
+        self.save_prefs("on", "require=offline\nnet=1\n")
+        self.save_prefs("vm", "require=microvm,virtual-gpu\nisolation=microvm\n")
+        self.save_prefs("novm", "require=microvm\nisolation=vtest\n")
+        out = self.cli("--check", check=False).stdout
+        for name, mark in (("off", "ok"), ("on", "!!"), ("vm", "ok"), ("novm", "!!")):
+            self.assertRegex(out, rf"(?m)^\s+{mark}\s+require\s+{name}: ")
+
     def test_a_launch_without_the_saved_isolation_says_so(self):
         for saved, option in (("isolation=microvm\n", "--microvm"), ("isolation=vtest\n", "--virtual-gpu"),
                               ("virtual_gpu=1\n", "--virtual-gpu")):

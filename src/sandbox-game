@@ -157,8 +157,9 @@
 #               that edits /etc/hosts through it gets on.
 #   --require LIST  refuse to start unless these protections hold, where the
 #               launch would otherwise go on with a warning: landlock, scoped,
-#               private-display, limits, audio, seccomp, or all (see
-#               REQUIREMENTS in sandbox-game-lib). Added to what the game's
+#               private-display, limits, audio, seccomp, or all for these;
+#               offline, pasta-domain, allowlist, separate-uid, virtual-gpu or
+#               microvm (see REQUIREMENTS in sandbox-game-lib). Added to what the game's
 #               preferences require (require=); only a change there relaxes those.
 #
 
@@ -1513,7 +1514,15 @@ check_host() {
         else
             # Only stdout lists unmet protections. Helpers' warnings remain on
             # stderr and do not turn a satisfied requirement into a refusal.
-            out="$(NAME="$name"; MICROVM=0; [ "$(cfg_isolation)" != microvm ] || MICROVM=1; security_prefs && requirement_failures $R_REQUIRE)"
+            out="$(NAME="$name"; MICROVM=0; VENUS=0; NET="$(cfg_get net 0)"
+                   case "$(cfg_isolation)" in microvm) MICROVM=1 ;; vtest) VENUS=1 ;; esac
+                   security_prefs || exit
+                   # As a launch does: a sandbox keeps the uid it has had.
+                   if [ -n "$name" ] && [ -z "${SANDBOX_SEPARATE_UID:-}" ]; then
+                       if [ -f "$HOME/game-sandboxes/$name/uid" ]; then SEPARATE_UID=1
+                       elif [ -f "$HOME/game-sandboxes/$name/managed-uid" ]; then SEPARATE_UID=systemd; fi
+                   fi
+                   requirement_failures $R_REQUIRE)"
             if [ "$filter_status" != 0 ] && [[ " $R_REQUIRE " == *" seccomp "* ]]; then
                 out+="${out:+$'\n'}seccomp: the selected filter cannot be built"
             fi
@@ -1587,6 +1596,29 @@ requirement_failures() {
             seccomp)
                 [ "${SANDBOX_SECCOMP:-}" != log ] \
                     || echo "seccomp: SANDBOX_SECCOMP=log lets every call the filter blocks through" ;;
+            offline)
+                [ "${NET:-0}" != 1 ] || echo "offline: this launch has internet access (--net, or net=1)" ;;
+            pasta-domain)
+                [ "${NET:-0}" != 1 ] || selinux_has_type sandbox_pasta_exec_t \
+                    || echo "pasta-domain: pasta has no SELinux domain here (sudo ./install.sh --selinux adds it, where SELinux is on)" ;;
+            allowlist)
+                if [ "${MICROVM:-0}" = 1 ]; then
+                    echo "allowlist: in a microVM the game's calls go to a kernel of its own, without this filter"
+                elif [ "${SANDBOX_SECCOMP_POLICY:-}" != allowlist ]; then
+                    echo "allowlist: the denylist is selected (seccomp_policy=allowlist or SANDBOX_SECCOMP_POLICY=allowlist)"
+                elif [ "${SANDBOX_SECCOMP:-}" = log ]; then
+                    echo "allowlist: SANDBOX_SECCOMP=log lets every call it would refuse through"
+                fi ;;
+            separate-uid)
+                case "${SEPARATE_UID:-${SANDBOX_SEPARATE_UID:-0}}" in
+                    1|systemd) ;;
+                    *) echo "separate-uid: the game would run as you (separate_uid=1 or systemd, or SANDBOX_SEPARATE_UID)" ;;
+                esac ;;
+            virtual-gpu)
+                [ "${VENUS:-0}" = 1 ] || [ "${MICROVM:-0}" = 1 ] \
+                    || echo "virtual-gpu: the game would have the GPU itself (--virtual-gpu or --microvm, or isolation=vtest or microvm)" ;;
+            microvm)
+                [ "${MICROVM:-0}" = 1 ] || echo "microvm: this launch is not in a microVM (--microvm, or isolation=microvm)" ;;
         esac
     done
 }
@@ -1659,7 +1691,8 @@ Access
 Protections
   --require LIST        refuse to start unless these hold, on top of the saved
                         require=: landlock, scoped, private-display, limits,
-                        audio, seccomp, or all
+                        audio, seccomp, or all for these; offline, pasta-domain,
+                        allowlist, separate-uid, virtual-gpu, microvm
 
 Other
   --name NAME           sandbox name, else derived from GAMEDIR
@@ -5093,6 +5126,7 @@ if [ "$NET" = 1 ]; then
                 && ! chcon -t "$PASTA_TYPE" "$PASTA_BIN$suffix" 2>/dev/null; then
             echo "sandbox-game: note: could not label $PASTA_BIN$suffix $PASTA_TYPE;" \
                 "its pasta runs unconfined" >&2
+            ! required pasta-domain || { echo "sandbox-game: not starting $NAME: it requires pasta-domain" >&2; exit 1; }
         fi
     done
     [ -f "$PASTA_SRC.avx2" ] || rm -f -- "$PASTA_BIN.avx2"

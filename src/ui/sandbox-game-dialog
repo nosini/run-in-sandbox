@@ -157,7 +157,8 @@ def security_choices(key, default_label, value):
 
 def requirements_value(text):
     asked = re.split(r"[\s,]+", text)
-    return ",".join(key for key, _ in REQUIREMENTS if "all" in asked or key in asked)
+    return ",".join(key for key, _ in REQUIREMENTS
+                    if key in asked or "all" in asked and key in REQUIREMENTS_ALL)
 
 
 class Appearance:
@@ -389,7 +390,15 @@ REQUIREMENTS = (
     ("limits", "Memory, CPU and task limits: the game will not start without them"),
     ("audio", "Playback-only sound or none: the game will not start without it"),
     ("seccomp", "Syscall filter enforced, not logging: the game will not start without it"),
+    ("offline", "No network: the game will not start with internet access"),
+    ("pasta-domain", "Internet through pasta in its SELinux domain, or no network"),
+    ("allowlist", "Seccomp allowlist (not possible in a microVM)"),
+    ("separate-uid", "Separate uid (not possible in a microVM)"),
+    ("virtual-gpu", "Virtualized GPU or microVM"),
+    ("microvm", "MicroVM"),
 )
+# What "all" stands for: the ones that ask for no choice of their own.
+REQUIREMENTS_ALL = tuple(key for key, _ in REQUIREMENTS[:6])
 
 
 class Preferences:
@@ -774,6 +783,17 @@ class Preferences:
                     return vm_memory_error(self.values.get("vm_memory", ""))
                 if vm_cpus_error(self.values.get("vm_cpus", "")):
                     return vm_cpus_error(self.values.get("vm_cpus", ""))
+        required = self.values["require"].split(",")
+        if "microvm" in required and iso != "microvm":
+            return "A microVM is required, which the chosen isolation does not give."
+        if "virtual-gpu" in required and iso not in ("vtest", "microvm"):
+            return "A virtualized GPU is required, which the chosen isolation does not give."
+        if "allowlist" in required and iso == "microvm":
+            return "The seccomp allowlist is required, which does not apply in a microVM."
+        if "separate-uid" in required and iso == "microvm":
+            return "A separate uid is required, which the microVM backend does not support."
+        if "offline" in required and self.values.get("net") == "1":
+            return "No network is required, but Internet is on."
         if "private-display" in self.values["require"].split(",") and self.display in (
                 "host-x11", "wayland", "wayland-x11"):
             return "A private display is required, which the chosen display does not give."
