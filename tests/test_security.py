@@ -8774,9 +8774,10 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         args = self.recorded_args("--ro", servers[1], "/run/wanted")
         inner = args[args.index("--unix-connect-where-writable") - 2:]
         self.assertEqual(inner[:2], ["--unix-connect", "/run/wanted"])
-        # The desktop's X server, through the relay's folder.
+        # The desktop's X server, through the relay's folder, and no other there.
         args = self.recorded_args("--host-x11", "--ro-folder", shared)
-        self.assertIn(("--unix-connect", "/run/sandbox-host-x11"), list(zip(args, args[1:])))
+        self.assertEqual([b for a, b in zip(args, args[1:]) if a == "--unix-connect"],
+                         ["/run/sandbox-host-x11/X123"])
 
     def test_inner_landlock_domain_keeps_out_of_its_parent(self):
         # The layer below gamescope: from inside it, gamescope's descriptors

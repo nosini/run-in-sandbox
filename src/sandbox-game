@@ -6828,7 +6828,8 @@ else
     SOCKET_RULES=()
     if [ "$(( ${#EXTRA_RO[@]} + ${#RO_FOLDER_ARGS[@]} ))" -gt 0 ]; then
         SOCKET_RULES=( --unix-connect-where-writable )
-        [ "$HOST_X11" = 0 ] || SOCKET_RULES+=( --unix-connect /run/sandbox-host-x11 )
+        # The one display the relay is for, not the others in that folder.
+        [ "$HOST_X11" = 0 ] || SOCKET_RULES+=( --unix-connect "/run/sandbox-host-x11${HOST_X11_NAME:+/$HOST_X11_NAME}" )
         [ "$VENUS" = 0 ] || SOCKET_RULES+=( --unix-connect /run/sandbox-venus/venus.sock )
         SOCKET_RULES+=( ${EXTRA_RO_SOCKETS[@]+"${EXTRA_RO_SOCKETS[@]}"} )
     fi
