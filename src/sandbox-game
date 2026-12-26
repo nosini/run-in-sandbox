@@ -5418,10 +5418,13 @@ for link in json.loads(out):
             continue
         scope = a.get("scope")
         # Host-scope addresses are loopback's own; refusing them would break
-        # nothing but the sandbox's own localhost.
-        if scope == "host" or loopback or scope not in ("global", "site", "link"):
+        # nothing but the sandbox's own localhost. Another one on it, as some
+        # services are given, is this machine's like any other.
+        if scope not in ("global", "site", "link"):
             continue
         own = ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}")
+        if own.ip.is_loopback:
+            continue
         host_addresses[own.version].append(str(own.ip))
         if link.get("link_type") == "ether" and not lan and scope != "link":
             block[own.version].append(str(own.network))
@@ -5429,7 +5432,7 @@ for link in json.loads(out):
                 block[6].append(str(own.network.supernet(new_prefix=48)))
         # Only a global IPv6 address means the host has IPv6 to carry: every
         # IPv4-only host still has fe80:: link-local addresses.
-        if own.version == 6 and scope == "global":
+        if own.version == 6 and scope == "global" and not loopback:
             has_v6 = True
 # An address's own prefix can be narrower than its network: a DHCPv6 address
 # is a /128, its /64 arrives as a route. So the networks a card reaches

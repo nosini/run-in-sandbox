@@ -499,6 +499,13 @@ class SupervisorHelperTests(unittest.TestCase):
                 {"local": "192.168.1.50", "prefixlen": 24, "scope": "global"},
                 {"local": "2001:db8::50", "prefixlen": 64, "scope": "global"},
             ],
+        }, {
+            "ifname": "lo",
+            "link_type": "loopback",
+            "addr_info": [
+                {"local": "127.0.0.1", "prefixlen": 8, "scope": "host"},
+                {"local": "203.0.113.9", "prefixlen": 32, "scope": "global"},
+            ],
         }])
 
         def fake_run(cmd, **kwargs):
@@ -517,6 +524,8 @@ class SupervisorHelperTests(unittest.TestCase):
             self.assertIn("rule add priority 90 to 169.254.1.1 ipproto udp dport 53 lookup main", v4)
             self.assertIn("rule add priority 90 to 169.254.1.1 ipproto tcp dport 53 lookup main", v4)
             self.assertIn("rule add priority 94 to 192.168.1.50 prohibit", v4)
+            self.assertIn("rule add priority 94 to 203.0.113.9 prohibit", v4)
+            self.assertNotIn("rule add priority 94 to 127.0.0.1 prohibit", v4)
             self.assertIn("rule add priority 95 to 192.168.1.10/32 ipproto tcp dport 443 lookup main", v4)
             self.assertIn("rule add priority 100 to 192.168.0.0/16 prohibit", v4)
             v6 = batches[6]

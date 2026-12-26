@@ -405,6 +405,15 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
         self.assertIn("rule add priority 94 to 169.254.10.5 prohibit", rules4)
         self.assertNotIn("rule add priority 94 to 127.0.0.1 prohibit", rules4)
         self.assertFalse(out["ipv6"], "link-local IPv6 alone must keep pasta on -4")
+        # One given to loopback for a service is this machine's too, but no
+        # sign of a way out over IPv6.
+        loopback["addr_info"] += [{"local": "203.0.113.9", "prefixlen": 32, "scope": "global"},
+                                  {"local": "127.0.0.2", "prefixlen": 8, "scope": "global"},
+                                  {"local": "2001:db8:9::9", "prefixlen": 128, "scope": "global"}]
+        out = run(links, "1")
+        self.assertIn("rule add priority 94 to 203.0.113.9 prohibit", out["rules"]["4"])
+        self.assertNotIn("rule add priority 94 to 127.0.0.2 prohibit", out["rules"]["4"])
+        self.assertFalse(out["ipv6"])
         self.assertNotIn("6", out["rules"])
 
         # A global IPv6 address also makes its site and link-local peers
@@ -414,7 +423,7 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
             {"local": "fec0::5", "prefixlen": 64, "scope": "site"}]
         out = run(links, "1")
         rules6 = out["rules"]["6"]
-        for address in ("2001:db8::5", "fec0::5", "fe80::5"):
+        for address in ("2001:db8::5", "fec0::5", "fe80::5", "2001:db8:9::9"):
             self.assertIn(f"rule add priority 94 to {address} prohibit", rules6)
         self.assertNotIn("rule add priority 94 to ::1 prohibit", rules6)
         self.assertTrue(out["ipv6"])
