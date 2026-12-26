@@ -1,6 +1,7 @@
 """Preference policy and GTK signal tests; GUI tests need a display server."""
 import io
 import itertools
+import json
 import os
 import runpy
 import subprocess
@@ -89,7 +90,8 @@ class PreferencePolicyTests(unittest.TestCase):
         state.mark_saved({"scope": "clear"})
         state.set_scope("game")
         self.assertEqual(state.result()["net"], "1")
-        self.assertEqual(state.result()["require"], "seccomp")
+        self.assertEqual(state.values["require"], "seccomp")
+        self.assertNotIn("require", state.result())
 
     def test_refresh_defaults_keeps_a_games_own_edited_or_saved_requirements(self):
         defaults = {"require": "landlock", "seccomp": "enforce"}
@@ -1526,7 +1528,7 @@ class RequiredProtectionTests(unittest.TestCase):
     def test_result_always_carries_the_requirements_in_canonical_order(self):
         state = Preferences({"engine": "proton", "values": {}})
         self.assertEqual(state.result()["require"], "")
-        state = Preferences({"engine": "proton", "values": {"require": "seccomp,bogus,landlock"}})
+        state = Preferences({"engine": "proton", "values": {"require": "seccomp,landlock"}})
         self.assertEqual(state.result()["require"], "landlock,seccomp")
         # Written by hand: "all", and blanks as well as commas.
         state = Preferences({"engine": "proton", "values": {"require": "all"}})
@@ -1535,6 +1537,47 @@ class RequiredProtectionTests(unittest.TestCase):
         self.assertTrue(state.result()["require"].endswith(",seccomp,microvm"))
         state = Preferences({"engine": "proton", "values": {"require": "limits audio"}})
         self.assertEqual(state.result()["require"], "limits,audio")
+
+    def test_an_unknown_requirement_is_not_dropped_unseen(self):
+        # No launch accepts it, and it may have stood for something.
+        state = Preferences({"security": {"game": {"require": "landlock,offlien"}, "all": {}}})
+        self.assertIn("offlien", state.error())
+        state.set_scope("all")
+        self.assertIsNone(state.error())
+        state.set_scope("game")
+        self.assertIn("offlien", state.error())
+        state.values["require"] = "landlock"           # as a switch leaves it
+        self.assertIsNone(state.error())
+        # One in the defaults is theirs to correct, not this game's.
+        state = Preferences({"security": {"game": {}, "all": {"require": "offlien"}}})
+        self.assertIsNone(state.error())
+        self.assertNotIn("require", state.result())
+        state.set_scope("all")
+        self.assertIn("offlien", state.error())
+
+    def test_saving_a_game_leaves_it_following_the_defaults_requirements(self):
+        defaults = {"require": "limits,landlock"}
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "sandbox-game"
+            (config / "games").mkdir(parents=True)
+            (config / "defaults").write_text("require=limits,landlock\n")
+            game = config / "games" / "foo"
+            def save(own, change):
+                state = Preferences({"engine": "native", "values": {**defaults, **own},
+                                     "security": {"game": own, "all": defaults}})
+                state.values.update(change)
+                subprocess.run(["bash", "-c", '. "$1"; NAME=foo; prefs_save "$2"', "test", str(repo_path("sandbox-game-lib")),
+                                json.dumps({"scope": "game", **state.result()})],
+                               env={**os.environ, "HOME": tmp, "XDG_CONFIG_HOME": tmp}, check=True, timeout=20)
+                return dict(line.split("=", 1) for line in game.read_text().splitlines() if "=" in line and line[0] != "#")
+            game.write_text("mangohud=0\n")
+            saved = save({"mangohud": "0"}, {"mangohud": "1"})
+            self.assertEqual(saved["mangohud"], "1")
+            self.assertNotIn("require", saved)
+            # Changed here, or its own already, it stays the game's.
+            self.assertEqual(save({"mangohud": "1"}, {"require": "landlock"})["require"], "landlock")
+            game.write_text("require=landlock,limits\n")
+            self.assertEqual(save({"require": "landlock,limits"}, {})["require"], "landlock,limits")
 
     def test_a_required_isolation_must_be_the_chosen_one(self):
         for require, contradicts, fits in (
