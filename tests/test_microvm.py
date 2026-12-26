@@ -862,6 +862,28 @@ class GuestAgentAndAttachTests(unittest.TestCase):
                     client.wait(timeout=10)
                 self.assertIs(req["wine"], wine)
 
+    def test_attach_follows_no_link_to_another_socket(self):
+        self._write_record("testvm")
+        other = self.base / "other.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+            srv.bind(str(other))
+            srv.listen(4)
+            srv.settimeout(2)
+            self.sock.unlink()
+            self.sock.symlink_to(other)
+            client = subprocess.Popen(
+                [str(SANDBOX_ATTACH), "--name", "testvm", "--exec", "--", "/bin/true"],
+                stdin=subprocess.DEVNULL, env=self._env(), stderr=subprocess.PIPE, text=True)
+            try:
+                with self.assertRaises(TimeoutError):
+                    srv.accept()[0].close()
+                self.assertNotEqual(client.wait(timeout=10), 0)
+                self.assertIn("is not a socket", client.stderr.read())
+            finally:
+                client.kill()
+                client.wait()
+                client.stderr.close()
+
     def test_attach_pty_shell_and_oversized_frame_rejection(self):
         self._write_record("testvm")
         master, slave = pty.openpty()

@@ -673,7 +673,7 @@ EOF
 # Under the systemd backend that namespace denies setgroups, and nsenter
 # cannot drop our groups there: sandbox-uid goes in the way it came.
 read -r -d '' VM_CLIENT <<'EOF' || true
-import errno, fcntl, json, os, selectors, signal, socket, struct, sys, termios, threading, time, tty
+import errno, fcntl, json, os, selectors, signal, socket, stat, struct, sys, termios, threading, time, tty
 
 FRAME_HDR = struct.Struct("!BI")
 MAX_FRAME = 256 * 1024
@@ -737,13 +737,30 @@ def write_all(fd, data):
     return True
 
 
+def connect(sock):
+    """Connect SOCK to the socket at PATH. The VMM can write to the folder it
+    is in: put there, a link would lead to a socket of another sandbox's or
+    of the desktop's, which is this user's to connect to."""
+    folder = os.open(os.path.dirname(path), os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(os.path.basename(path), os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
+    finally:
+        os.close(folder)
+    try:
+        if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+            sys.exit(f"sandbox-attach: {path} is not a socket")
+        sock.connect(f"/proc/self/fd/{fd}")
+    finally:
+        os.close(fd)
+
+
 conn = None
 last_err = None
 deadline = time.monotonic() + 2.5
 while time.monotonic() < deadline:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        s.connect(path)
+        connect(s)
         conn = s
         break
     except OSError as e:
