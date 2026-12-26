@@ -6313,6 +6313,11 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertRegex(out, r"(ok|!!)\s+require\s+defaults: landlock")
         self.assertRegex(out, r"!!\s+require\s+needs-sound: audio; cannot launch here: audio: no playback-only")
         self.assertNotIn("inherits", out)
+        # Nor for what the defaults' line says already.
+        self.save_prefs(None, "require=audio\n")
+        out = self.cli("--check", check=False).stdout
+        self.assertRegex(out, r"!!\s+require\s+defaults: audio; cannot launch here")
+        self.assertNotIn("inherits", out)
 
     def test_check_uses_each_scopes_seccomp_mode_over_environment(self):
         self.env["SANDBOX_SECCOMP"] = "log"

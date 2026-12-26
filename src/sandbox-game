@@ -1133,11 +1133,11 @@ probe_limits() {
 # Why there is no limit on UNLIMITED. That on swap is the memory controller's,
 # so without a limit on swap alone it is the kernel that does not count it.
 unlimited_reason() {
-    local controllers="${UNLIMITED/% swap}"
+    local without="${UNLIMITED/% swap}"
     if [ "$UNLIMITED" = swap ]; then
         echo "the kernel does not count swap for each program (swapaccount=0)"
     else
-        echo "the systemd user manager has no ${controllers// / or } controller delegated to it"
+        echo "the systemd user manager has no ${without// / or } controller delegated to it"
     fi
 }
 
@@ -1525,7 +1525,7 @@ check_host() {
     # Saved requirements, by game, as a launch would take them -- a game's own
     # file over the defaults -- and what of each this machine cannot meet.
     # What a launch's display or sound would contradict is said at launch.
-    local name file all key own_security filter_status
+    local name file all key own_security filter_status inherited unmet_defaults=""
     for file in "$CFGDIR/defaults" "$CFGDIR"/games/*; do
         [ -f "$file" ] || continue
         if [ "$file" = "$CFGDIR/defaults" ]; then name=""; else name="${file##*/}"; fi
@@ -1545,13 +1545,17 @@ check_host() {
         fi
         all="$(NAME="$name" cfg_get require "")"
         [ -n "$all" ] || continue
-        # The defaults' line speaks for a game with nothing of its own here.
+        # The defaults' line speaks for a game with nothing of its own here, and
+        # for one whose own network or isolation changes nothing about it.
+        inherited=0
         if [ -n "$name" ] && [ "$own_security" = 0 ] \
                 && [ ! -f "$HOME/game-sandboxes/$name/uid" ] && [ ! -f "$HOME/game-sandboxes/$name/managed-uid" ]; then
-            for key in require isolation virtual_gpu net; do
-                file_get "$file" "$key" >/dev/null && own_security=1
-            done
-            [ "$own_security" = 1 ] || continue
+            if ! file_get "$file" require >/dev/null; then
+                for key in isolation virtual_gpu net; do
+                    file_get "$file" "$key" >/dev/null && inherited=1
+                done
+                [ "$inherited" = 1 ] || continue
+            fi
         fi
         if ! parse_requirements "$all" 2>/dev/null; then
             _check_line '!!' preferences "${name:-defaults}: unknown requirement in '$all'"
@@ -1580,7 +1584,10 @@ check_host() {
                     out+="${out:+$'\n'}$key: the selected filter cannot be built"
                 fi
             done
-            if [ -z "$out" ]; then
+            [ -n "$name" ] || unmet_defaults="$out"
+            if [ "$inherited" = 1 ] && { [ -z "$out" ] || [ "$out" = "$unmet_defaults" ]; }; then
+                continue
+            elif [ -z "$out" ]; then
                 _check_line ok require "${name:-defaults}: $R_REQUIRE"
             else
                 _check_line '!!' require "${name:-defaults}: $R_REQUIRE; cannot launch here: ${out//$'\n'/; }"
