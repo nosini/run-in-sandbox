@@ -112,9 +112,11 @@ def build_host_net_policy(dns_addr, whole_lan, allowed_json, refused_json="[]"):
     block = {
         4: ["0.0.0.0/8"] + ([] if lan else [
             "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12",
-            "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32",
+            "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
         ]),
-        6: [] if lan else ["fc00::/7", "fe80::/10", "ff00::/8"],
+        6: ["::ffff:0:0/96", "::ffff:0:0:0/96"] + ([] if lan else [
+            "fc00::/7", "fe80::/10", "ff00::/8", "fec0::/10", "64:ff9b:1::/48",
+        ]),
     }
     host_addresses = {4: [], 6: []}
     has_v6 = False
@@ -154,6 +156,18 @@ def build_host_net_policy(dns_addr, whole_lan, allowed_json, refused_json="[]"):
                 block[ver].append(str(net))
     for net in json.loads(refused_json or "[]"):
         block[ipaddress.ip_network(net).version].append(net)
+
+    # The IPv6 addresses that lead to an IPv4 one: NAT64's and 6to4's.
+    def in_ipv6(net):
+        net = ipaddress.ip_network(net)
+        bits = int(net.network_address)
+        return [str(ipaddress.ip_network(((0x64ff9b << 96) + bits, 96 + net.prefixlen))),
+                str(ipaddress.ip_network(((0x2002 << 112) + (bits << 80), 16 + net.prefixlen)))]
+
+    for net in [*block[4], "127.0.0.0/8"]:
+        block[6] += in_ipv6(net)
+    for address in host_addresses[4]:
+        host_addresses[6] += in_ipv6(address)
 
     dns_host = None
     try:

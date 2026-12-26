@@ -531,7 +531,11 @@ class SupervisorHelperTests(unittest.TestCase):
             v6 = batches[6]
             self.assertIn("rule add priority 94 to 2001:db8::50 prohibit", v6)
             self.assertIn("rule add priority 95 to 2001:db8::10/128 ipproto udp dport 5353 lookup main", v6)
-            self.assertIn("rule add priority 100 to fc00::/7 prohibit", v6)
+            for net in ("fc00::/7", "fec0::/10", "64:ff9b:1::/48", "64:ff9b::c0a8:0/112", "2002:c0a8::/32",
+                        "64:ff9b::7f00:0/104", "::ffff:0:0/96", "::ffff:0:0:0/96"):
+                self.assertIn(f"rule add priority 100 to {net} prohibit", v6)
+            self.assertIn("rule add priority 94 to 64:ff9b::c0a8:132/128 prohibit", v6)
+            self.assertIn("rule add priority 100 to 240.0.0.0/4 prohibit", v4)
             # The home's other networks, on public addresses.
             self.assertIn("rule add priority 100 to 2001:db8::/48 prohibit", v6)
 
@@ -542,6 +546,8 @@ class SupervisorHelperTests(unittest.TestCase):
             )
             self.assertIn("rule add priority 100 to 203.0.113.7/32 prohibit", batches_lan[4])
             self.assertNotIn("rule add priority 100 to 2001:db8::/48 prohibit", batches_lan[6])
+            self.assertIn("rule add priority 100 to 64:ff9b::cb00:7107/128 prohibit", batches_lan[6])
+            self.assertNotIn("rule add priority 100 to 64:ff9b:1::/48 prohibit", batches_lan[6])
             self.assertIn("rule add priority 94 to 192.168.1.50 prohibit", batches_lan[4])
             self.assertIn("rule add priority 94 to 2001:db8::50 prohibit", batches_lan[6])
 

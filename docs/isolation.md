@@ -226,12 +226,15 @@ LAN](#letting-a-game-reach-the-lan):
   from outside, through ordinary sockets of the user's; no port on this machine is
   forwarded in, and nothing comes in from outside.
 - Routing rules refuse IPv4's private, shared and link-local space, IPv6's
-  private (`fc00::/7`) and link-local space, multicast and broadcast, every
+  private (`fc00::/7`) and link-local space, multicast and broadcast, ranges
+  nobody has on the internet (`240.0.0.0/4`, `fec0::/10`), every
   address this machine has, and the whole network behind each network card, IPv6
   prefixes included: each card's own networks and those it has a route to
   directly. Around each card's public IPv6 address the whole `/48` is refused,
   the most a provider hands out to one home, so that other networks of the home
-  (VLANs) are covered too. So neither the LAN, the router at its LAN address nor
+  (VLANs) are covered too. A refused IPv4 address is refused as well by the
+  IPv6 addresses that lead to it through NAT64 (`64:ff9b::/96`; the local
+  `64:ff9b:1::/48` entirely) and 6to4. So neither the LAN, the router at its LAN address nor
   a service listening on this machine is reachable; the router's public address
   needs [naming](#refusing-more-addresses). The game cannot lift the rules: they sit in
   a namespace it has no privileges over. Tunnels (a VPN, a proxy in tun mode such

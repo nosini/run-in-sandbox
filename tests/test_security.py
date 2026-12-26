@@ -354,21 +354,33 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
                            for v in ("-4", "-6")}
                 if whole_lan == "0":
                     self.assertLessEqual({"198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4",
-                                          "255.255.255.255/32"}, refused["-4"])
+                                          "240.0.0.0/4"}, refused["-4"])
                     self.assertLessEqual({"2001:db8:2::/64", "2001:db8:3::/64", "fc00::/7",
-                                          "ff00::/8"}, refused["-6"])
+                                          "ff00::/8", "fec0::/10", "64:ff9b:1::/48",
+                                          # The LAN's and a multicast address, by NAT64 and 6to4.
+                                          "64:ff9b::c0a8:0/112", "2002:c0a8::/32",
+                                          "64:ff9b::e000:0/100"}, refused["-6"])
                 # Not the internet behind a router or a tunnel.
                 self.assertFalse({"1.1.1.1/32", "198.18.0.0/15"} & refused["-4"])
                 self.assertFalse({"2001:db8:4::/64", "fdfe:dcba:9876::/64"} & refused["-6"])
                 # What the preferences name (lan_block=) stays refused with --lan.
                 self.assertIn("203.0.113.77/32", refused["-4"])
+                # So does every IPv6 address that leads to one of these.
+                self.assertLessEqual({"64:ff9b::cb00:714d/128", "2002:cb00:714d::/48", "64:ff9b::7f00:0/104",
+                                      "2002:7f00::/24", "::ffff:0:0/96", "::ffff:0:0:0/96"}, refused["-6"])
+                for address in ("64:ff9b::c000:205/128", "2002:c000:205::/48"):     # 192.0.2.5
+                    self.assertIn(f"rule add priority 94 to {address} prohibit", batches["-6"])
+                self.assertFalse({"64:ff9b::/96", "2002::/16", "64:ff9b::c612:0/111"} & refused["-6"])
                 if whole_lan == "0":
                     # The /48 around each card's address: the home's other
                     # networks. Not around a tunnel's, nor a link-local one.
-                    self.assertEqual({r for r in refused["-6"] if r.endswith("/48")},
+                    self.assertEqual({r for r in refused["-6"] if r.startswith("2001:") and r.endswith("/48")},
                                      {"2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:3::/48"})
                 if whole_lan == "1":
-                    self.assertEqual(refused, {"-4": {"0.0.0.0/8", "203.0.113.77/32"}, "-6": set()})
+                    self.assertEqual(refused["-4"], {"0.0.0.0/8", "203.0.113.77/32"})
+                    self.assertEqual(refused["-6"], {
+                        "::ffff:0:0/96", "::ffff:0:0:0/96", "64:ff9b::/104", "2002::/24", "64:ff9b::7f00:0/104",
+                        "2002:7f00::/24", "64:ff9b::cb00:714d/128", "2002:cb00:714d::/48"})
 
 
     def test_host_link_and_site_addresses_stay_refused_under_lan(self):

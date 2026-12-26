@@ -5399,11 +5399,15 @@ ip = shutil.which("ip") or next(p for p in ("/usr/sbin/ip", "/sbin/ip")
 # Multicast and broadcast too, which go out to the LAN for discovery.
 # --lan keeps only this machine's own addresses refused, and those the
 # preferences name (lan_block=).
+# 240.0.0.0/4 was never given out, so whoever uses it does so at home; fec0::/10
+# is what IPv6 had before fc00::/7, and 64:ff9b:1::/48 a home's own NAT64.
+# 198.18.0.0/15 stays: proxies hand out addresses in it for ordinary sites.
 lan = whole_lan == "1"
 block = {4: ["0.0.0.0/8"] + ([] if lan else [
              "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12",
-             "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32"]),
-         6: [] if lan else ["fc00::/7", "fe80::/10", "ff00::/8"]}
+             "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4"]),
+         6: ["::ffff:0:0/96", "::ffff:0:0:0/96"] + ([] if lan else [
+             "fc00::/7", "fe80::/10", "ff00::/8", "fec0::/10", "64:ff9b:1::/48"])}
 host_addresses = {4: [], 6: []}
 has_v6 = False
 ether = set()
@@ -5450,6 +5454,17 @@ for ver in (4, 6) if not lan else ():
             block[ver].append(str(net))
 for net in json.loads(refused):
     block[ipaddress.ip_network(net).version].append(net)
+# An IPv4 address has IPv6 ones that lead to it as well, where a router
+# translates (NAT64) or tunnels (6to4): what is refused is so by those too.
+def in_ipv6(net):
+    net = ipaddress.ip_network(net)
+    bits = int(net.network_address)
+    return [str(ipaddress.ip_network(((0x64ff9b << 96) + bits, 96 + net.prefixlen))),
+            str(ipaddress.ip_network(((0x2002 << 112) + (bits << 80), 16 + net.prefixlen)))]
+for net in [*block[4], "127.0.0.0/8"]:
+    block[6] += in_ipv6(net)
+for address in host_addresses[4]:
+    host_addresses[6] += in_ipv6(address)
 
 # pasta sends what reaches its --dns-forward address to the first IPv4
 # nameserver of the resolv.conf it starts with, unless --dns-host names one.
