@@ -143,6 +143,10 @@ and Wine find GPUs, CPUs, input and sensors), as under Flatpak. Not the
 cgroup tree in `/sys/fs/cgroup`, which names every app and service running on
 the desktop, nor the loaded kernel modules, kernel or firmware.
 
+`/usr` is the host's, read-only, less what lists the installed versions: the
+package database (`/usr/lib/sysimage`), the kernels with their symbols and
+modules (`/usr/lib/modules`) and `/usr/src` are empty.
+
 `/etc` is the sandbox's own, read-only, holding only what games and their
 runtimes read from the host's: the dynamic loader's configuration,
 `alternatives`, `os-release`, the time zone, fonts, CA certificates and the TLS

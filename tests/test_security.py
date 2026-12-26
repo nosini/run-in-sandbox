@@ -5423,6 +5423,15 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
                              "c.syscall(467, -1, None, 0, None, 0); print(ctypes.get_errno())'")
         self.assertEqual(int(got.stdout), errno.ENOSYS)
 
+    def test_installed_versions_are_not_listed(self):
+        folders = [f for f in ("/usr/lib/sysimage", "/usr/lib/modules", "/usr/src")
+                   if os.path.isdir(f) and not os.path.islink(f)]
+        if not folders:
+            self.skipTest("none of those folders here")
+        result = self.run_guest(f"ls -A {' '.join(folders)} | grep -v ':$' | grep . || true; "
+                                f"touch {folders[0]}/x 2>/dev/null && echo wrote; ls /usr/bin/env")
+        self.assertEqual(result.stdout, "/usr/bin/env\n")
+
     def etc_keep(self):
         """The top-level names sandbox-game takes from the host's /etc."""
         text = (repo_path("sandbox-game")).read_text()

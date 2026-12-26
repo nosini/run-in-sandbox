@@ -6160,6 +6160,13 @@ for d in block bus class dev devices; do
     SYS_ARGS+=( --ro-bind-try "/sys/$d" "/sys/$d" )
 done
 
+# What of /usr no game reads, but tells it exactly which versions are installed
+# here: the package database, and each kernel's image, symbols and modules.
+USR_ARGS=( --ro-bind /usr /usr )
+for d in /usr/lib/sysimage /usr/lib/modules /usr/src; do
+    if [ -d "$d" ] && [ ! -L "$d" ]; then USR_ARGS+=( --tmpfs "$d" --remount-ro "$d" ); fi
+done
+
 # --disable-userns shuts the door the kernel is most often attacked through:
 # without it the game could make a user namespace of its own, and with it every
 # capability that namespace confers. It needs --unshare-user outright, where
@@ -6183,7 +6190,7 @@ BWRAP=( "${SCOPE[@]}" ${VENUS_LAUNCH[@]+"${VENUS_LAUNCH[@]}"} env -i "${UID_ENV[
     --unshare-all --unshare-user --disable-userns --seccomp 9
     --die-with-parent --new-session
     "${BASE_ENV[@]}"
-    --ro-bind /usr /usr
+    "${USR_ARGS[@]}"
     "${ETC_ARGS[@]}"
     "${SYS_ARGS[@]}"
     --symlink usr/lib   /lib
