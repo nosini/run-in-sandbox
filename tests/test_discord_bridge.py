@@ -546,6 +546,13 @@ class SanitizeActivityTests(unittest.TestCase):
             "party": {"id": "party-1"},
         })
 
+    def test_images_by_web_address_are_dropped(self):
+        # Discord's servers would fetch them: a way out for an offline game.
+        self.assertEqual(bridge.sanitize_activity({"assets": {
+            "large_image": "https://evil.example/?data", "large_text": "Level 3: caves",
+            "small_image": "mp:external/abc/https/evil.example/x.png"}}),
+            {"assets": {"large_text": "Level 3: caves"}})
+
     def test_fully_stripped_nested_objects_are_left_out(self):
         self.assertEqual(bridge.sanitize_activity({
             "state": "menu",

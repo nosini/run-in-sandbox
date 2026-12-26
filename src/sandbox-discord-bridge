@@ -123,8 +123,15 @@ def sanitize_activity(activity):
         assets = {}
         for key in ("large_image", "large_text", "small_image", "small_text"):
             asset = value.get(key)
-            if isinstance(asset, str) and len(asset) <= 256:
-                assets[key] = asset
+            if not isinstance(asset, str) or len(asset) > 256:
+                continue
+            # The name of an image the game's maker uploaded to Discord. A web
+            # address works too, and Discord's servers then fetch it: a way out
+            # for a game without network, to any server it likes. Those and
+            # Discord's own form for them (mp:...) have a colon, names do not.
+            if key.endswith("_image") and ":" in asset:
+                continue
+            assets[key] = asset
         if assets:
             cleaned["assets"] = assets
     value = activity.get("party")

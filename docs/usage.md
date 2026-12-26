@@ -465,7 +465,8 @@ a game cannot ask for access to the account. The game sees a connection with
 a fixed anonymous user in place of the account: no account ID, name or avatar
 reaches the game. Of an activity, only plain text, timestamps, image keys and
 party size pass; buttons and links are dropped, so a game cannot put clickable
-links on a profile. Activity updates are limited to five in 20 seconds,
+links on a profile. An image given as a web address is dropped as well, since
+Discord would fetch it, and with it whatever an offline game put in the address. Activity updates are limited to five in 20 seconds,
 connections to ten in a minute, and application IDs to four in one launch.
 Windows games under Proton talk to Discord through a Windows pipe instead, and
 need a bridge program inside the Windows prefix for this mode, such as
