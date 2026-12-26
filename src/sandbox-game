@@ -2879,11 +2879,17 @@ cleanup() {
         wait "$w" 2>/dev/null || true
     fi
     # What the game said last, before whoever started this reads the log. Not
-    # for ever: something the game left behind could still hold the pipe.
+    # for ever: something the game left behind could still hold the pipe. Then
+    # the relay is told to write what it has, and none is left to write into
+    # the log of the next launch.
     release_output
     n=0
     for p in ${LOG_RELAYS[@]+"${LOG_RELAYS[@]}"}; do
         while [ "$n" -lt 40 ] && kill -0 "$p" 2>/dev/null; do sleep 0.05; n=$((n + 1)); done
+        ! kill -USR1 "$p" 2>/dev/null || {
+            for m in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$p" 2>/dev/null || break; sleep 0.05; done
+            kill -KILL "$p" 2>/dev/null || true
+        }
     done
     LOG_RELAYS=()
     for m in "${CLEANUP[@]}"; do
@@ -5516,10 +5522,15 @@ LOG_LIMIT="${SANDBOX_LOG_LIMIT:-16}"
 [[ "$LOG_LIMIT" =~ ^[0-9]{1,6}$ ]] || {
     echo "sandbox-game: invalid SANDBOX_LOG_LIMIT='$LOG_LIMIT' (MiB, 0 for no limit)" >&2; exit 1; }
 read -r -d '' LOG_RELAY <<'EOF' || true
-import os, signal, sys
-for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP):
-    signal.signal(number, signal.SIG_IGN)       # Ctrl-C is the launcher's to act on
-os.closerange(3, 1024)                          # the sandbox's lock among them
+import os, select, signal, sys
+for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM):
+    signal.signal(number, signal.SIG_IGN)       # the launcher's to act on; this ends with the game
+os.closerange(3, os.sysconf("SC_OPEN_MAX"))     # the sandbox's lock among them
+# SIGUSR1 is the launcher's: write what there is, something still holds the pipe.
+told, tell = os.pipe()
+os.set_blocking(tell, False)
+signal.set_wakeup_fd(tell)
+signal.signal(signal.SIGUSR1, lambda *_: None)
 left, tail, dropped = int(sys.argv[1]) << 20, bytearray(), 0
 
 def write(data):
@@ -5532,6 +5543,8 @@ def write(data):
 
 while True:
     try:
+        if told in select.select([0, told], [], [])[0]:
+            break
         data = os.read(0, 1 << 16)
     except OSError:
         break

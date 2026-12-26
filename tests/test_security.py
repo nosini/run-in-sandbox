@@ -5582,6 +5582,43 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertEqual(dropped, 63 * len(lines) - 2 * (1 << 20))
         self.assertLess(after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime, 2)
 
+    def test_the_log_relay_writes_the_end_when_told(self):
+        # It outlives a SIGTERM to the whole group, as the game still ends, and
+        # writes what it has kept when the launcher says so.
+        with (self.base / "log").open("w+b") as log:
+            relay = subprocess.Popen([sys.executable, "-I", "-c", self.relay(), "1"],
+                                     stdin=subprocess.PIPE, stdout=log)
+            self.addCleanup(relay.kill)
+            relay.stdin.write(b"x" * (1 << 20) + b"why it crashed")
+            relay.stdin.flush()
+            deadline = time.monotonic() + 10
+            while b"limit reached" not in (self.base / "log").read_bytes() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            relay.send_signal(signal.SIGTERM)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                relay.wait(0.3)
+            relay.send_signal(signal.SIGUSR1)
+            self.assertEqual(relay.wait(10), 0)
+            relay.stdin.close()
+        self.assertTrue((self.base / "log").read_bytes().endswith(b"why it crashed"))
+
+    def test_nothing_holds_the_log_after_a_launch(self):
+        # A process of the launcher's own that keeps the pipe open past the
+        # game: here one bwrap starts, before it becomes the sandbox.
+        bwrap = shutil.which("bwrap")
+        stub = self.base / "bin" / "bwrap"
+        stub.parent.mkdir(exist_ok=True)
+        stub.write_text(f'#!/bin/sh\n[ "$1" = --help ] || sleep 20 &\nexec {bwrap} "$@"\n')
+        stub.chmod(0o755)
+        self.env["PATH"] = f"{stub.parent}:{self.env['PATH']}"
+        started = time.monotonic()
+        text, status = self.to_log("head -c 1500000 /dev/zero | tr '\\0' x; echo why; exit 5", "1")
+        self.assertEqual(status, 5)
+        self.assertTrue(text.endswith(b"why\n"), text[-200:])
+        self.assertLess(time.monotonic() - started, 15)
+        time.sleep(0.5)
+        self.assertEqual((self.base / "log").read_bytes(), text)
+
     def disk_watch(self, rooms, unit="sandbox-game-game-1.scope", freeze=0):
         """What the watcher runs and says as the free space, in MiB, goes
         through ROOMS; it is ended after the last."""
