@@ -8699,7 +8699,11 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         import glob
         patterns = ("/sys/class/drm/card*-*/edid", "/sys/bus/thunderbolt/devices/*/unique_id",
                     "/sys/bus/scsi/devices/*/vpd_pg80", "/sys/bus/scsi/devices/*/vpd_pg83",
-                    "/sys/block/*/dm/uuid", "/sys/class/block/*/uevent", "/sys/class/input/input*/uevent",
+                    "/sys/bus/scsi/devices/*/vpd_pg89", "/sys/class/ata_device/dev*/id",
+                    "/sys/class/input/*/phys", "/sys/class/power_supply/*/uevent",
+                    "/sys/class/net/*/brforward", "/sys/class/net/*/bonding_slave/perm_hwaddr",
+                    "/sys/class/net/*/bonding/ad_partner_mac", "/proc/config.gz",
+                    "/sys/block/*/dm/uuid", "/sys/block/*/dm/name", "/sys/class/block/*/uevent", "/sys/class/input/input*/uevent",
                     "/sys/bus/hid/devices/*/uevent", "/sys/class/leds/*/trigger", "/proc/keys",
                     "/proc/bus/input/devices", "/sys/class/net/*/bridge/bridge_id")
         present = {os.path.realpath(f) for p in patterns for f in glob.glob(p)

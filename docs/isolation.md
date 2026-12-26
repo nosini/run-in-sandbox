@@ -178,7 +178,8 @@ ID is fresh every launch. MAC addresses, disk, NVMe, USB and battery serials,
 the Bluetooth addresses of controllers and other wireless devices, monitor EDIDs
 (which carry the monitor's serial number), Thunderbolt device IDs, partition
 UUIDs, LUKS and LVM volume UUIDs, the kernel command line (which tends to name
-the root filesystem by UUID) and the loaded module list read as empty. Batteries
+the root filesystem by UUID), the loaded module list and the kernel's
+configuration read as empty. Batteries
 of wireless devices are left out, since those are named after the address, while
 a laptop's own stays visible. The filesystem does not answer when asked for its
 UUID or label.

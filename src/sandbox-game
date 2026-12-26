@@ -5083,27 +5083,34 @@ ID_ARGS+=( --ro-bind-data 8 /proc/sys/kernel/random/boot_id )
 # Each covered with an empty file. Only what any user can read is worth
 # hiding; the rest (DMI serials, most VPD pages) is root-only already. Among
 # what is not: a monitor's EDID carries its serial number, SCSI and SATA
-# disks give theirs in VPD pages 0x80 and 0x83, and device-mapper names a
-# LUKS or LVM volume by its UUID. Wine and SDL take a monitor's details from
+# disks give theirs in VPD pages 0x80, 0x83 and 0x89 and in what the ATA
+# driver read from them, and device-mapper names a LUKS or LVM volume by its
+# UUID. Wine and SDL take a monitor's details from
 # the display server, not from here. A real file, not /dev/null: /sys is
 # mounted nodev, where a device node will not open.
 # The kernel command line too, which tends to name the root filesystem by
-# UUID, and /proc/modules, the driver list /sys/module is hidden for.
+# UUID, /proc/modules, the driver list /sys/module is hidden for, and
+# /proc/config.gz, the kernel configuration /usr/lib/modules is hidden for.
 # The same values turn up in files about something else: a Bluetooth address
 # in the list of input devices, in the device events of a controller, mouse or
-# headset and in the triggers offered for a keyboard's LEDs; a partition's UUID
-# in its device event; a card's MAC address in the bridge it is part of; the
-# host name in the sound driver's status. The GPU's device events stay: Mesa
+# headset and in the triggers offered for a keyboard's LEDs, and the address of
+# this machine's own adapter in where such a device is connected; a partition's
+# UUID in its device event; a battery's serial number in its own; a card's MAC
+# address in the bridge or the bond it is part of, and those of the network
+# behind a bridge in the list it keeps; the host name in the sound driver's
+# status. The GPU's device events stay: Mesa
 # reads those.
 : > "$CAP/.empty"
 ID_FILES=()
-for f in /proc/cmdline /proc/modules /proc/keys /proc/bus/input/devices /proc/asound/oss/sndstat \
+for f in /proc/cmdline /proc/modules /proc/config.gz /proc/keys /proc/bus/input/devices /proc/asound/oss/sndstat \
          /sys/class/net/*/bridge/bridge_id /sys/class/net/*/bridge/root_id \
+         /sys/class/net/*/brforward /sys/class/net/*/bonding_slave/perm_hwaddr \
+         /sys/class/net/*/bonding/ad_partner_mac /sys/class/power_supply/*/uevent \
          /sys/class/block/*/uevent /sys/class/input/input*/uevent \
          /sys/bus/hid/devices/*/uevent /sys/class/leds/*/trigger \
          /sys/class/net/*/address /sys/class/ieee80211/*/macaddress \
          /sys/class/ieee80211/*/addresses /sys/class/bluetooth/*/address \
-         /sys/class/input/*/uniq \
+         /sys/class/input/*/uniq /sys/class/input/*/phys \
          /sys/block/*/wwid /sys/block/*/eui /sys/block/*/nguid /sys/block/*/uuid \
          /sys/block/*/serial /sys/block/*/device/serial /sys/block/*/device/wwid \
          /sys/class/nvme/*/serial /sys/class/nvme/*/subsysnqn \
@@ -5113,7 +5120,8 @@ for f in /proc/cmdline /proc/modules /proc/keys /proc/bus/input/devices /proc/as
          /sys/class/drm/card*/device/unique_id /sys/class/drm/card*/device/serial_number \
          /sys/class/drm/card*-*/edid /sys/bus/thunderbolt/devices/*/unique_id \
          /sys/bus/scsi/devices/*/vpd_pg80 /sys/bus/scsi/devices/*/vpd_pg83 \
-         /sys/block/*/dm/uuid \
+         /sys/bus/scsi/devices/*/vpd_pg89 /sys/class/ata_device/dev*/id \
+         /sys/block/*/dm/uuid /sys/block/*/dm/name \
          /sys/class/dmi/id/product_uuid /sys/class/dmi/id/*_serial; do
     [ -f "$f" ] && [ -r "$f" ] || continue
     ID_FILES+=( "$f" )
