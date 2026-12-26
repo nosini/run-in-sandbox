@@ -332,7 +332,7 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
                     mock.patch.object(sys, "argv", ["helper", "123", "169.254.1.1", "pidfile",
                                                     "pasta", "02:00:00:00:00:01", whole_lan,
                                                     json.dumps(allowed),
-                                                    json.dumps(["203.0.113.77/32"])]), \
+                                                    json.dumps(["203.0.113.77/32"]), ""]), \
                     mock.patch("shutil.which", return_value="ip"), \
                     mock.patch("os.open", return_value=31), \
                     mock.patch("fcntl.ioctl", return_value=32), \
@@ -384,7 +384,7 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0)
             out = io.StringIO()
             with mock.patch.object(sys, "argv", ["helper", "", "169.254.1.1", "", "pasta",
-                                                 "02:00:00:00:00:01", lan, "[]", "[]"]), \
+                                                 "02:00:00:00:00:01", lan, "[]", "[]", ""]), \
                     mock.patch("shutil.which", return_value="ip"), \
                     mock.patch("subprocess.run", side_effect=fake), \
                     contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
@@ -441,7 +441,7 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
             out = io.StringIO()
             with self.subTest(resolv=resolv), \
                     mock.patch.object(sys, "argv", ["helper", "", "169.254.1.1", "", "pasta",
-                                                    "02:00:00:00:00:01", "0", "[]", "[]"]), \
+                                                    "02:00:00:00:00:01", "0", "[]", "[]", ""]), \
                     mock.patch("shutil.which", return_value="ip"), \
                     mock.patch("builtins.open", side_effect=fake_open), \
                     mock.patch("subprocess.run", side_effect=run), \
@@ -6017,6 +6017,54 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         for name, mark in (("off", "ok"), ("on", "!!"), ("vm", "ok"), ("novm", "!!")):
             self.assertRegex(out, rf"(?m)^\s+{mark}\s+require\s+{name}: ")
 
+    def test_pastas_domain_counts_only_where_selinux_enforces_it(self):
+        source = repo_path("sandbox-game").read_text()
+        function = "requirement_failures() {" + source.split("\nrequirement_failures() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        for type_known, enforcing, says in ((1, 1, ""), (1, 0, "SELinux is permissive"), (0, 1, "no SELinux domain")):
+            with self.subTest(type_known=type_known, enforcing=enforcing):
+                out = subprocess.run(["bash", "-c", "helper() { echo /bin/true; }; NET=1\n"
+                                      f"selinux_has_type() {{ [ {type_known} = 1 ]; }}\n"
+                                      f"selinux_enforcing() {{ [ {enforcing} = 1 ]; }}\n"
+                                      + function + "requirement_failures pasta-domain"],
+                                     capture_output=True, text=True, check=True).stdout
+                self.assertIn(says, out)
+                self.assertEqual(bool(says), bool(out))
+
+    def test_a_required_domain_is_asked_for_by_name(self):
+        # exec fails then where pasta cannot have it; left to the policy it
+        # would start without.
+        helper = repo_path("sandbox-game").read_text().split("NET_HELPER <<'EOF'", 1)[1]
+        helper = helper.split("\n", 1)[1].split("\nEOF", 1)[0]
+        real_open = open
+        for domain in ("sandbox_pasta_t", ""):
+            asked = []
+            def fake_open(path, mode="r", *args, **kwargs):
+                if path == "/proc/self/attr/current":
+                    return io.StringIO("unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023\0")
+                if path == "/proc/self/attr/exec":
+                    f = mock.MagicMock()
+                    f.__enter__.return_value.write = asked.append
+                    return f
+                return real_open(path, mode, *args, **kwargs)
+            def run(args, **kwargs):
+                if args[0] == "pasta":
+                    kwargs["preexec_fn"]()
+                return subprocess.CompletedProcess(args, 0, stdout="[]")
+            with self.subTest(domain=domain), \
+                    mock.patch.object(sys, "argv", ["helper", "123", "169.254.1.1", "pidfile", "pasta",
+                                                    "02:00:00:00:00:01", "0", "[]", "[]", domain]), \
+                    mock.patch("shutil.which", return_value="ip"), \
+                    mock.patch("os.open", return_value=31), \
+                    mock.patch("fcntl.ioctl", return_value=32), \
+                    mock.patch("os.fstat", return_value=os.stat("/proc/self/ns/user")), \
+                    mock.patch("os.close"), \
+                    mock.patch("ctypes.CDLL", return_value=mock.Mock(setns=mock.Mock(return_value=0))), \
+                    mock.patch("builtins.open", side_effect=fake_open), \
+                    mock.patch("subprocess.run", side_effect=run):
+                exec(compile(helper, "NET_HELPER", "exec"), {})
+                self.assertEqual(asked, ["unconfined_u:unconfined_r:sandbox_pasta_t:s0-s0:c0.c1023"]
+                                 if domain else [])
+
     def test_a_launch_without_the_saved_isolation_says_so(self):
         for saved, option in (("isolation=microvm\n", "--microvm"), ("isolation=vtest\n", "--virtual-gpu"),
                               ("virtual_gpu=1\n", "--virtual-gpu")):
@@ -6459,7 +6507,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
                     continue
             return found
         proc = subprocess.Popen([str(repo_path("sandbox-game")), "--headless", "--net",
-                                 "--name", "domain-game", self.game, "sleep", "60"],
+                                 "--require=pasta-domain", "--name", "domain-game", self.game, "sleep", "60"],
                                 env=self.env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, text=True)
         self.addCleanup(proc.stderr.close)

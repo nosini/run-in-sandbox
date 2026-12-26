@@ -1811,6 +1811,12 @@ def managed_network(net):
                 if os.getppid() != keeper_pid:
                     os._exit(0)
                 reset_exec_signals()
+                if net.get("domain"):       # see become_pasta in sandbox-game
+                    with open("/proc/self/attr/current") as f:
+                        context = f.read().strip("\0\n").split(":")
+                    context[2] = net["domain"]
+                    with open("/proc/self/attr/exec", "w") as f:
+                        f.write(":".join(context))
                 os.execv(net["pasta"], [
                     net["pasta"], "--quiet", "--foreground", "--config-net", "--netns-only",
                     "--netns", target, "--no-netns-quit",

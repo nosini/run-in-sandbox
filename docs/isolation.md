@@ -763,7 +763,7 @@ them, and `--require LIST` adds to them for one launch:
 | `audio` | record, or load sound server modules | `./install.sh --restrict-audio`; no sound at all also qualifies, as under a uid of its own or while that server is not running |
 | `seccomp` | make the calls the filter blocks | not `SANDBOX_SECCOMP=log` |
 | `offline` | reach any network | no `--net` |
-| `pasta-domain` | get past `pasta`, which connects it to the internet, into the user's session | `sudo ./install.sh --selinux`, or no `--net` |
+| `pasta-domain` | get past `pasta`, which connects it to the internet, into the user's session | `sudo ./install.sh --selinux` and SELinux enforcing, or no `--net` |
 | `allowlist` | make any call the [allowlist](seccomp-allowlist.md) does not name | `seccomp_policy=allowlist`; not with `--microvm` |
 | `separate-uid` | act as the user | `separate_uid=1` or `systemd`; not with `--microvm` |
 | `virtual-gpu` | open the GPU's device nodes | `--virtual-gpu` or `--microvm` |

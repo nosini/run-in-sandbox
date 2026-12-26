@@ -357,6 +357,10 @@ selinux_has_type() {
     [ -w /sys/fs/selinux/context ] \
         && printf '%s' "system_u:object_r:$1:s0" 2>/dev/null > /sys/fs/selinux/context
 }
+# Permissive, it only logs what its policy refuses.
+selinux_enforcing() {
+    [ "$(cat /sys/fs/selinux/enforce 2>/dev/null)" = 1 ]
+}
 
 # One prefix/overlay may only have one owner, including during startup before
 # bwrap exists, and nothing may launch it while --delete, --reset-install or
@@ -1461,7 +1465,9 @@ check_host() {
     else
         _check_line -- network "--net unavailable: needs pasta (passt) and ip (iproute2)"
     fi
-    if selinux_has_type sandbox_pasta_exec_t; then
+    if selinux_has_type sandbox_pasta_exec_t && ! selinux_enforcing; then
+        _check_line -- pasta-domain "SELinux is permissive: nothing holds pasta for --net to its domain (sudo setenforce 1)"
+    elif selinux_has_type sandbox_pasta_exec_t; then
         _check_line ok pasta-domain "pasta for --net runs confined (SELinux domain sandbox_pasta_t)"
     elif [ -w /sys/fs/selinux/context ]; then
         _check_line -- pasta-domain "pasta for --net runs unconfined: sudo ./install.sh --selinux confines it"
@@ -1599,8 +1605,13 @@ requirement_failures() {
             offline)
                 [ "${NET:-0}" != 1 ] || echo "offline: this launch has internet access (--net, or net=1)" ;;
             pasta-domain)
-                [ "${NET:-0}" != 1 ] || selinux_has_type sandbox_pasta_exec_t \
-                    || echo "pasta-domain: pasta has no SELinux domain here (sudo ./install.sh --selinux adds it, where SELinux is on)" ;;
+                if [ "${NET:-0}" = 1 ]; then
+                    if ! selinux_has_type sandbox_pasta_exec_t; then
+                        echo "pasta-domain: pasta has no SELinux domain here (sudo ./install.sh --selinux adds it, where SELinux is on)"
+                    elif ! selinux_enforcing; then
+                        echo "pasta-domain: SELinux is permissive, so nothing holds pasta to its domain (sudo setenforce 1)"
+                    fi
+                fi ;;
             allowlist)
                 if [ "${MICROVM:-0}" = 1 ]; then
                     echo "allowlist: in a microVM the game's calls go to a kernel of its own, without this filter"
@@ -5173,6 +5184,9 @@ if [ "$NET" = 1 ]; then
     PASTA_SRC="$(realpath -- "$(command -v pasta)")"
     PASTA_BIN="$RT/sandbox-game/$NAME-pasta"
     PASTA_TYPE=""; selinux_has_type sandbox_pasta_exec_t && PASTA_TYPE=sandbox_pasta_exec_t
+    # Required, it is asked for by name when pasta starts, which fails unless
+    # pasta gets it; the policy's own transition would let it run without.
+    PASTA_DOMAIN=""; ! required pasta-domain || PASTA_DOMAIN=sandbox_pasta_t
     [ -d "$RT/sandbox-game" ] || mkdir -m 0700 "$RT/sandbox-game"
     for suffix in "" .avx2; do
         [ -f "$PASTA_SRC$suffix" ] || continue
@@ -5324,7 +5338,7 @@ read -r -d '' NET_HELPER <<'EOF' || true
 import ctypes, fcntl, ipaddress, json, os, shutil, subprocess, sys
 NS_GET_USERNS, NS_GET_PARENT = 0xB701, 0xB702
 CLONE_NEWUSER, CLONE_NEWNET = 0x10000000, 0x40000000
-pid, dns, pidfile, pasta, mac, whole_lan, allowed, refused = sys.argv[1:]
+pid, dns, pidfile, pasta, mac, whole_lan, allowed, refused, domain = sys.argv[1:]
 ip = shutil.which("ip") or next(p for p in ("/usr/sbin/ip", "/sbin/ip")
                                 if os.access(p, os.X_OK))
 # Private, shared and link-local space, IPv6's private fc00::/7 included,
@@ -5440,7 +5454,7 @@ for ver, nets in block.items():
 # No game yet under the systemd backend: sandbox-uid makes the game's network
 # namespace itself, before bwrap, and starts pasta and applies these there.
 if not pid:
-    print(json.dumps({"pasta": pasta, "dns": dns_args, "mac": mac, "ipv6": has_v6,
+    print(json.dumps({"pasta": pasta, "domain": domain, "dns": dns_args, "mac": mac, "ipv6": has_v6,
                       "rules": {str(ver): rules for ver, rules in batches.items()}}))
     sys.exit()
 
@@ -5464,6 +5478,14 @@ def enter(*namespaces):
             if libc.setns(fd, kind) != 0:
                 raise OSError(ctypes.get_errno(), "setns")
     return go
+def become_pasta():
+    enter((user_fd, CLONE_NEWUSER))()
+    if domain:                          # the SELinux one exec has to end up in
+        with open("/proc/self/attr/current") as f:
+            context = f.read().strip("\0\n").split(":")
+        context[2] = domain
+        with open("/proc/self/attr/exec", "w") as f:
+            f.write(":".join(context))
 
 # pasta starts out in that user namespace, where it may configure the network
 # namespace, but stays in our network namespace itself: its sockets there are
@@ -5483,7 +5505,7 @@ pasta_run = subprocess.run([pasta, "--quiet", "--config-net", "--netns-only",
                             *dns_args, "--ns-mac-addr", mac] + ([] if has_v6 else ["-4"]),
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.PIPE,
-                           preexec_fn=enter((user_fd, CLONE_NEWUSER)), pass_fds=(user_fd,))
+                           preexec_fn=become_pasta, pass_fds=(user_fd,))
 sys.stderr.buffer.write(pasta_run.stderr or b"")
 pasta_run.check_returncode()
 for ver, rules in batches.items():
@@ -5817,6 +5839,7 @@ if [ "$MICROVM" = 1 ]; then
             --net-mac "$MAC"
             --net-pasta-bin "$PASTA_BIN"
             --net-pasta-pidfile "$PASTA_PID"
+            --net-pasta-domain "$PASTA_DOMAIN"
             --net-dns-addr "$DNS_ADDR"
             --net-allow-lan "$LAN_RULES"
             --net-block-lan "$LAN_BLOCK"
@@ -6073,7 +6096,7 @@ elif [ "$SEPARATE_UID" = systemd ]; then
     MANAGED_NET=()
     if [ "$NET" = 1 ]; then
         NET_SPEC="$(python3 -I -c "$NET_HELPER" "" "$DNS_ADDR" "" "$PASTA_BIN" "$MAC" \
-                    "$LAN_ALL" "$LAN_RULES" "$LAN_BLOCK" 18>&-)" || {
+                    "$LAN_ALL" "$LAN_RULES" "$LAN_BLOCK" "$PASTA_DOMAIN" 18>&-)" || {
             echo "could not work out the sandbox's network rules; not starting the game" >&2; exit 1; }
         MANAGED_NET=( --net "$NET_SPEC" )
         for ((i = 0; i < ${#NET_ARGS[@]}; i++)); do
@@ -6922,7 +6945,7 @@ else
     CHILD="$(grep -o '"child-pid": *[0-9]*' <&12 | grep -o '[0-9]*$' || true)"
     exec 12<&-
     if [ -n "$CHILD" ] && python3 -I -c "$NET_HELPER" "$CHILD" "$DNS_ADDR" "$PASTA_PID" "$PASTA_BIN" \
-                                    "$MAC" "$LAN_ALL" "$LAN_RULES" "$LAN_BLOCK" 18>&-; then
+                                    "$MAC" "$LAN_ALL" "$LAN_RULES" "$LAN_BLOCK" "$PASTA_DOMAIN" 18>&-; then
         # Verify $BW (bwrap or server.py) is still alive and not a zombie
         # before unblocking $CHILD: if the render server died during network
         # setup, server.py may have exited while $CHILD still holds fd 11.

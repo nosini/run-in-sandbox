@@ -222,7 +222,7 @@ class HostPolicyNet:
     """Host-side policy netns (pasta + ip-rules) running passt --fd outside VMM netns."""
 
     def __init__(self, run_tmp, pasta_bin, pasta_pidfile, dns_addr, whole_lan, allowed_json,
-                 refused_json="[]"):
+                 refused_json="[]", pasta_domain=""):
         self.passt_proc = None
         self.owns_pidfile = not bool(pasta_pidfile)
         self.pasta_pidfile = Path(pasta_pidfile) if pasta_pidfile else (run_tmp / "pasta.pid")
@@ -334,6 +334,15 @@ class HostPolicyNet:
                             raise OSError(ctypes.get_errno(), "setns")
                 return go
 
+            def become_pasta():
+                enter((user_fd, CLONE_NEWUSER))()
+                if pasta_domain:            # see become_pasta in sandbox-game
+                    with open("/proc/self/attr/current") as f:
+                        context = f.read().strip("\0\n").split(":")
+                    context[2] = pasta_domain
+                    with open("/proc/self/attr/exec", "w") as f:
+                        f.write(":".join(context))
+
             try:
                 pasta_cmd = [
                     pasta_bin, "--quiet", "--config-net", "--netns-only",
@@ -348,7 +357,7 @@ class HostPolicyNet:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
-                    preexec_fn=enter((user_fd, CLONE_NEWUSER)),
+                    preexec_fn=become_pasta,
                     pass_fds=(user_fd,),
                 )
                 if pasta_run.stderr:
@@ -1328,6 +1337,8 @@ def main():
                    help="Path to per-game pasta binary for host policy netns")
     p.add_argument("--net-pasta-pidfile", default="",
                    help="PID file for per-game pasta process")
+    p.add_argument("--net-pasta-domain", default="",
+                   help="SELinux domain pasta has to run in, or the VM does not start")
     p.add_argument("--net-dns-addr", default="169.254.1.1",
                    help="DNS forwarder address inside policy netns and guest /etc/resolv.conf")
     p.add_argument("--net-lan", action="store_true",
@@ -1620,7 +1631,7 @@ def main():
             policy_net = HostPolicyNet(
                 run_tmp, args.net_pasta_bin, args.net_pasta_pidfile,
                 args.net_dns_addr, args.net_lan, args.net_allow_lan,
-                args.net_block_lan,
+                args.net_block_lan, args.net_pasta_domain,
             )
             manifest += [
                 f"net_ip4={GUEST_NET_IP4}",

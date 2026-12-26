@@ -886,6 +886,15 @@ class ManagedNetworkTests(unittest.TestCase):
             "--dns-forward", "10.0.2.3", "--ns-mac-addr", "52:54:00:12:34:56",
             "-4"])
 
+    def test_a_required_domain_is_asked_for_by_name(self):
+        self.net["domain"] = "sandbox_pasta_t"
+        asked = mock.mock_open(read_data="unconfined_u:unconfined_r:unconfined_t:s0\0")
+        with mock.patch("builtins.open", asked):
+            did = self.drive([0, 0], {9: [b"1"]})
+        asked.assert_called_with("/proc/self/attr/exec", "w")
+        asked().write.assert_called_once_with("unconfined_u:unconfined_r:sandbox_pasta_t:s0")
+        did.execv.assert_called_once()
+
     def test_the_keeper_relays_pasta_stderr_and_ends_it_on_a_signal(self):
         did = self.drive([0, 777], {9: [b"1"], 13: [b"pasta speaks\n", b""],
                                     15: [bytes([signal.SIGTERM])]},
