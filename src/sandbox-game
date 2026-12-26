@@ -2848,6 +2848,10 @@ rm_proton_layer() {
 cleanup() {
     [ "$CLEANED" = 0 ] || return 0
     CLEANED=1
+    # Seen through to the end, whatever Ctrl-C or --stop still comes: half of
+    # it would leave folders mounted and helpers running. Nothing below waits
+    # for ever.
+    trap '' INT TERM HUP
     local m p exe n w
     # The blocked child of --net's two-step start, first of all: while it
     # waits on the go pipe it has not yet armed --die-with-parent, so killing
@@ -2963,7 +2967,8 @@ trap cleanup EXIT
 # scope around it.
 # shellcheck disable=SC2317  # called from the signal traps below
 on_signal() {                         # $1 = signal, $2 = status if re-raise fails
-    trap - INT TERM HUP EXIT
+    trap '' INT TERM HUP
+    trap - EXIT
     cleanup
     trap - "$1"
     kill -s "$1" "$$"

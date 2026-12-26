@@ -5582,6 +5582,31 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertEqual(dropped, 63 * len(lines) - 2 * (1 << 20))
         self.assertLess(after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime, 2)
 
+    def test_a_signal_during_the_cleanup_does_not_cut_it_short(self):
+        # The launcher's own traps and the start of its cleanup, with a slow step
+        # in place of the rest. A second Ctrl-C, or one just as the game ended.
+        source = repo_path("sandbox-game").read_text()
+        cleanup = "cleanup() {" + source.split("\ncleanup() {", 1)[1].split("    local m p exe n w\n", 1)[0] + (
+            "    echo cleaning; sleep 0.6; echo cleaned\n}\n")
+        traps = source.split("\ntrap cleanup EXIT\n", 1)[1].split("trap 'on_signal HUP 129' HUP\n", 1)[0]
+        code = (f"set -euo pipefail\nCLEANED=0\n{cleanup}trap cleanup EXIT\n{traps}trap 'on_signal HUP 129' HUP\n"
+                "echo ready\n")
+        wait = "sleep 2 & wait $!\n"
+        end = "cleanup; trap - EXIT INT TERM HUP; exit 3\n"
+        for name, rest, signals, status in (
+                ("twice", wait + end, (signal.SIGINT, signal.SIGTERM), -signal.SIGINT),
+                ("same", wait + end, (signal.SIGTERM, signal.SIGTERM), -signal.SIGTERM),
+                ("ended", end, (None, signal.SIGINT), 3)):
+            with self.subTest(name), subprocess.Popen(["bash", "-c", code + rest], stdout=subprocess.PIPE,
+                                                      text=True) as launcher:
+                self.assertEqual(launcher.stdout.readline(), "ready\n")
+                if signals[0]:
+                    launcher.send_signal(signals[0])
+                self.assertEqual(launcher.stdout.readline(), "cleaning\n")
+                launcher.send_signal(signals[1])
+                self.assertEqual(launcher.stdout.readline(), "cleaned\n")
+                self.assertEqual(launcher.wait(10), status)
+
     def test_a_read_only_standard_output_loses_no_errors(self):
         # Both the same file, one of them open for reading only.
         log = self.base / "log"
