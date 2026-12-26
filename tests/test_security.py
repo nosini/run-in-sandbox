@@ -6153,6 +6153,27 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
                 self.assertEqual(asked, ["unconfined_u:unconfined_r:sandbox_pasta_t:s0-s0:c0.c1023"]
                                  if domain else [])
 
+    def test_required_limits_include_the_one_for_all_games_together(self):
+        # A user manager that can set every limit, but not the shared one.
+        bindir = self.base / "bin"
+        bindir.mkdir(exist_ok=True)
+        (bindir / "systemd-run").write_text('#!/bin/bash\ncase "$*" in --help|*memory.swap*) exit 0 ;; esac\n'
+                                            'while [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+        (bindir / "systemctl").write_text('#!/bin/sh\ncase "$*" in *set-property*) exit "$SHARED" ;; esac\n')
+        for name in ("systemd-run", "systemctl"):
+            (bindir / name).chmod(0o755)
+        refusal = "it requires limits, and what all running games take together could not be limited"
+        for shared, options, refused in (("0", ["--require=limits"], False), ("1", ["--require=limits"], True),
+                                         ("1", [], False)):
+            with self.subTest(shared=shared, options=options):
+                env = {**self.env, "PATH": f"{bindir}:{self.env['PATH']}", "SHARED": shared}
+                result, ran = self.launch_marked("lim", "--headless", *options, env=env)
+                self.assertEqual(refusal in result.stderr, refused, result.stderr)
+                self.assertNotIn("requires protections that cannot be had", result.stderr)
+                if refused:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(ran)
+
     def test_an_isolation_it_does_not_know_starts_nothing(self):
         self.save_prefs("typo", "isolation=micro-vm\n")
         self.save_prefs("fine", "isolation=bwrap\n")
@@ -6162,7 +6183,7 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertFalse(ran)
         check = self.cli("--check", check=False).stdout
         self.assertRegex(check, r"(?m)^\s+!!\s+preferences\s+typo: invalid isolation=micro-vm")
-        self.assertNotIn("fine", check)
+        self.assertNotIn(" fine: ", check)
         # In the defaults it is every game's that chooses none itself.
         self.save_prefs(None, "isolation=venus\n")
         self.assertIn("invalid isolation=venus", self.launch_marked("other", "--headless")[0].stderr)
@@ -11423,6 +11444,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
             (["--x11-backend"], "--x11-backend needs gamescope or satellite"),
             (["--x11-exe"], "--x11-exe needs an executable name"),
             (["--require"], "--require needs a list"),
+            (["--require="], "--require needs a list"),
             (["--nwjs-version"], "--nwjs-version needs a version"),
         )
         for args, message in cases:

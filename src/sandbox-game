@@ -1939,7 +1939,8 @@ while [ "$#" -gt 0 ]; do
         --require)   need_args "$#" 2 "--require needs a list"
                      if [ -z "$2" ]; then echo "--require needs a list" >&2; exit 1; fi
                      REQUIRE_CLI+="$2 "; shift 2 ;;
-        --require=*) REQUIRE_CLI+="${1#--require=} "; shift ;;
+        --require=*) if [ -z "${1#--require=}" ]; then echo "--require needs a list" >&2; exit 1; fi
+                     REQUIRE_CLI+="${1#--require=} "; shift ;;
         --discord)   need_args "$#" 2 "--discord needs off, detect or full"
                      need_value "$2" "--discord needs off, detect or full"
                      DISCORD="$2"; shift 2 ;;
@@ -5593,8 +5594,11 @@ if probe_limits; then
     # the exception: enough for two games at their own limit.
     SHARED_LIMITS=()
     for ((i = 1; i < ${#LIMITS[@]}; i += 2)); do SHARED_LIMITS+=( "${LIMITS[i]/#TasksMax=*/TasksMax=8192}" ); done
-    systemctl --user set-property --runtime app-sandboxgames.slice "${SHARED_LIMITS[@]}" >/dev/null 2>&1 18>&- \
-        || echo "sandbox-game: warning: could not limit what all running games take together" >&2
+    systemctl --user set-property --runtime app-sandboxgames.slice "${SHARED_LIMITS[@]}" >/dev/null 2>&1 18>&- || {
+        ! required limits || {
+            echo "sandbox-game: not starting $NAME: it requires limits, and what all running games take together could not be limited" >&2
+            exit 1; }
+        echo "sandbox-game: warning: could not limit what all running games take together" >&2; }
     SCOPE+=( --slice=app-sandboxgames.slice --unit "sandbox-game-$NAME-$$" "${LIMITS[@]}" -- )
     CONTROLLERS="${UNLIMITED/% swap}"          # that one is the memory controller's
     [ -z "$UNLIMITED" ] || echo "sandbox-game: warning: running without ${UNLIMITED// / or } limits: the systemd" \
