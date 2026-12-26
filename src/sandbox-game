@@ -6740,6 +6740,12 @@ BWRAP+=( --ro-bind "$LANDLOCK" /run/sandbox-landlock --perms 0700 --dir /run/san
 if [ "$X11_BACKEND" = satellite ] || [ "$GPU_DRI3" = 1 ]; then
     BWRAP+=( --perms 0700 --dir /run/sandbox-x11 )
 fi
+# A socket handed over by itself is there to be connected to. Read-only as it
+# is mounted, the rules of the game's domain have to name it.
+EXTRA_RO_SOCKETS=()
+for ((i = 0; i + 2 < ${#EXTRA_RO[@]}; i += 3)); do
+    [ ! -S "${EXTRA_RO[i+1]}" ] || EXTRA_RO_SOCKETS+=( --unix-connect "${EXTRA_RO[i+2]}" )
+done
 if [ "$OUTER_DISPLAY" = 1 ]; then
     # The private display server in the outer domain, the game inside it:
     # Landlock then keeps the game from connecting to the desktop's socket,
@@ -6809,6 +6815,7 @@ if [ "$OUTER_DISPLAY" = 1 ]; then
     set -- /run/sandbox-landlock "${LL_ARGS[@]}" ${LL_GPU[@]+"${LL_GPU[@]}"} \
         --rw /run/sandbox-attach "${GS_START[@]}" \
         "${INNER_DISPLAY_ENV[@]}" /run/sandbox-landlock "${LL_ARGS[@]}" "${INNER_DISPLAY_RULES[@]}" \
+        ${EXTRA_RO_SOCKETS[@]+"${EXTRA_RO_SOCKETS[@]}"} \
         --unix-connect-where-writable --no-abstract-scope \
         ${INNER_REQUIRE[@]+"${INNER_REQUIRE[@]}"} --attach /run/sandbox-attach -- "$@"
 else
@@ -6823,10 +6830,7 @@ else
         SOCKET_RULES=( --unix-connect-where-writable )
         [ "$HOST_X11" = 0 ] || SOCKET_RULES+=( --unix-connect /run/sandbox-host-x11 )
         [ "$VENUS" = 0 ] || SOCKET_RULES+=( --unix-connect /run/sandbox-venus/venus.sock )
-        # A socket handed over by itself is there to be connected to.
-        for ((i = 0; i + 2 < ${#EXTRA_RO[@]}; i += 3)); do
-            [ ! -S "${EXTRA_RO[i+1]}" ] || SOCKET_RULES+=( --unix-connect "${EXTRA_RO[i+2]}" )
-        done
+        SOCKET_RULES+=( ${EXTRA_RO_SOCKETS[@]+"${EXTRA_RO_SOCKETS[@]}"} )
     fi
     set -- /run/sandbox-landlock "${LL_ARGS[@]}" ${SOCKET_RULES[@]+"${SOCKET_RULES[@]}"} \
         --attach /run/sandbox-attach -- "$@"

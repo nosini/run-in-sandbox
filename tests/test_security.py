@@ -8770,6 +8770,10 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         got = self.cli("--headless", "--ro-folder", shared, "--ro", servers[1], "/run/wanted", self.game,
                        "/usr/bin/python3", "/game/try.py", servers[0], "/run/wanted").stdout.split()
         self.assertEqual(got, ["Permission_denied", "connected", "connected"])
+        # In gamescope the game has a domain of its own, inside the display's.
+        args = self.recorded_args("--ro", servers[1], "/run/wanted")
+        inner = args[args.index("--unix-connect-where-writable") - 2:]
+        self.assertEqual(inner[:2], ["--unix-connect", "/run/wanted"])
         # The desktop's X server, through the relay's folder.
         args = self.recorded_args("--host-x11", "--ro-folder", shared)
         self.assertIn(("--unix-connect", "/run/sandbox-host-x11"), list(zip(args, args[1:])))
