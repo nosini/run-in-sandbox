@@ -1534,6 +1534,14 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(self.bound(
             "bwrap", "--bind", "--", str(real), "--bind", str(real), "/x"), "real")
 
+    def test_a_microvms_host_process_is_not_taken_for_a_sandbox(self):
+        # It binds the home too, for the guest: found here, sandbox-attach would
+        # look for its socket inside the host process instead of the guest's.
+        home = self.base / "home" / "game-sandboxes" / "real" / "home"
+        home.mkdir(parents=True)
+        self.assertEqual(self.bound("bwrap", "--bind", str(home), "/run/vm/rw/home"), "")
+        self.assertEqual(self.bound("bwrap", "--bind", str(home), "/home/me"), "real")
+
     def test_bound_capture_rejects_an_invalid_name(self):
         home = self.base / "home"
         (home / "game-sandboxes").mkdir(parents=True)

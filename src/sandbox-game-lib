@@ -1846,7 +1846,10 @@ bound_capture() {                     # "$@" = the bwrap's command line
             *)
                 n=0 ;;
         esac
-        if [ "$a" = --bind ] && [ $((i + 1)) -lt "${#args[@]}" ]; then
+        # A microVM's host process has the home bound as well, for the guest,
+        # under /run/vm. It is no sandbox to enter: running_microvms finds those.
+        if [ "$a" = --bind ] && [ $((i + 1)) -lt "${#args[@]}" ] \
+            && [[ "${args[i+2]-}" != /run/vm/* ]]; then
             for top in "$HOME/game-sandboxes" "$SANDBOXES_REAL"; do
                 [[ "${args[i+1]}" == "$top/"*/home ]] || continue
                 BOUND="${args[i+1]#"$top/"}"; BOUND="${BOUND%/home}"
