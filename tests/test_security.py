@@ -312,6 +312,9 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
                          {"dst": "192.0.2.5", "dev": "eth1", "table": "local",
                           "type": "local"}],
                   "-6": [{"dst": "2001:db8:3::/64", "dev": "eth1"},
+                         # A network of the home's this machine has no address in yet.
+                         {"dst": "2001:db8:5:1::/64", "dev": "eth1"},
+                         {"dst": "fe80::/64", "dev": "eth1"}, {"dst": "ff00::/8", "dev": "eth1"},
                          {"dst": "fd10:0:7::/48", "gateway": "fe80::1", "dev": "eth1"},
                          {"dst": "2001:db8:4::/64", "gateway": "fe80::1", "dev": "eth1"},
                          {"dst": "fdfe:dcba:9876::/64", "dev": "tun0"},
@@ -375,7 +378,8 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
                     # The /48 around each card's address: the home's other
                     # networks. Not around a tunnel's, nor a link-local one.
                     self.assertEqual({r for r in refused["-6"] if r.startswith("2001:") and r.endswith("/48")},
-                                     {"2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:3::/48"})
+                                     {"2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:3::/48", "2001:db8:5::/48"})
+                    self.assertNotIn("fe80::/48", refused["-6"])
                 if whole_lan == "1":
                     self.assertEqual(refused["-4"], {"0.0.0.0/8", "203.0.113.77/32"})
                     self.assertEqual(refused["-6"], {

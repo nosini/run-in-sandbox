@@ -511,6 +511,8 @@ class SupervisorHelperTests(unittest.TestCase):
         def fake_run(cmd, **kwargs):
             if "addr" in cmd:
                 return mock.Mock(stdout=fake_addrs)
+            if "-6" in cmd:
+                return mock.Mock(stdout=json.dumps([{"dst": "2001:db8:5:1::/64", "dev": "eth0"}]))
             return mock.Mock(stdout="[]")
 
         with mock.patch.object(SUPERVISOR.shutil, "which", return_value="/usr/sbin/ip"), \
@@ -538,6 +540,7 @@ class SupervisorHelperTests(unittest.TestCase):
             self.assertIn("rule add priority 100 to 240.0.0.0/4 prohibit", v4)
             # The home's other networks, on public addresses.
             self.assertIn("rule add priority 100 to 2001:db8::/48 prohibit", v6)
+            self.assertIn("rule add priority 100 to 2001:db8:5::/48 prohibit", v6)
 
             # Even with whole_lan=True, host IPs remain prohibited at priority 94.
             _ip2, _v6, _dns2, batches_lan = SUPERVISOR.build_host_net_policy(

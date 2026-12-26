@@ -230,7 +230,7 @@ LAN](#letting-a-game-reach-the-lan):
   nobody has on the internet (`240.0.0.0/4`, `fec0::/10`), every
   address this machine has, and the whole network behind each network card, IPv6
   prefixes included: each card's own networks and those it has a route to
-  directly. Around each card's public IPv6 address the whole `/48` is refused,
+  directly. Around each public IPv6 address or network of a card the whole `/48` is refused,
   the most a provider hands out to one home, so that other networks of the home
   (VLANs) are covered too. A refused IPv4 address is refused as well by the
   IPv6 addresses that lead to it through NAT64 (`64:ff9b::/96`; the local
@@ -277,8 +277,10 @@ Everything else on the LAN stays refused, including other ports on the same
 machine. **The whole LAN too**, or `--lan`, lifts the refusal for all of it.
 Off by default, and like the list it only applies with the internet on.
 
-Neither reaches this machine itself, even by name. Its interface addresses
-stay blocked even when an allowed address or network includes them.
+Neither reaches this machine itself, even by name. The addresses it has when
+the game starts stay blocked even when an allowed address or network includes
+them. With `--lan`, a temporary IPv6 address it takes on later is not among
+them; restarting the game adds it.
 
 ### Refusing more addresses
 

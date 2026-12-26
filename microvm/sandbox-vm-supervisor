@@ -154,6 +154,8 @@ def build_host_net_policy(dns_addr, whole_lan, allowed_json, refused_json="[]"):
             net = ipaddress.ip_network(r["dst"], strict=False)
             if net.prefixlen and "gateway" not in r:
                 block[ver].append(str(net))
+                if ver == 6 and net.prefixlen > 48 and not (net.is_link_local or net.is_multicast):
+                    block[6].append(str(net.supernet(new_prefix=48)))
     for net in json.loads(refused_json or "[]"):
         block[ipaddress.ip_network(net).version].append(net)
 
