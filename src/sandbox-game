@@ -1527,6 +1527,10 @@ check_host() {
             _check_filter "$name" || filter_status=$?
         fi
         [ "$filter_status" != 2 ] || continue  # a configuration error, already reported
+        if [ -n "$name" ] && [ "$own_security" = 0 ] && ! out="$(NAME="$name" cfg_isolation 2>&1 >/dev/null)"; then
+            _check_line '!!' preferences "$name: ${out#sandbox-game: }"
+            continue
+        fi
         all="$(NAME="$name" cfg_get require "")"
         [ -n "$all" ] || continue
         # The defaults' line speaks for a game with nothing of its own here.

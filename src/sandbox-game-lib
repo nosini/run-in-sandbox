@@ -98,6 +98,7 @@ security_prefs() {
         esac
         export "$var=$value"
     done
+    cfg_isolation >/dev/null
 }
 
 # wayland_x11 (split display) refines the display that wayland, gamescope and
@@ -119,12 +120,16 @@ cfg_wayland_x11() {
 # Canonical isolation backend (bwrap, vtest, microvm) with scoped legacy
 # virtual_gpu=1 compatibility: per-game settings override defaults completely,
 # so a per-game isolation=microvm never activates a default virtual_gpu=1 too.
+# Fails on a value it does not know, which may have meant a stronger one.
 cfg_isolation() {
     local f v
     for f in "$CFGDIR/games/$NAME" "$CFGDIR/defaults"; do
         if v="$(file_get "$f" isolation)"; then
             case "$v" in
                 bwrap|vtest|microvm) printf '%s\n' "$v"; return ;;
+                "") ;;
+                *) echo "sandbox-game: invalid isolation=$v preference for ${NAME:-defaults} (use bwrap, vtest or microvm)" >&2
+                   return 1 ;;
             esac
         fi
         if v="$(file_get "$f" virtual_gpu)"; then
@@ -1450,7 +1455,7 @@ pref_flags() {
     [ "$host_x11" != 1 ] && [ "$(cfg_get hdr 0)" = 1 ] && FLAG+=( --hdr )
     # Not dropped for host X11 the way HDR is: sandbox-game refuses the pair,
     # rather than a game asked to be kept from the GPU getting it after all.
-    isolation="$(cfg_isolation)"
+    isolation="$(cfg_isolation 2>/dev/null)" || true   # the launch says what is wrong with it
     case "$isolation" in
         vtest) FLAG+=( --virtual-gpu ) ;;
         microvm)

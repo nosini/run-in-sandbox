@@ -6153,6 +6153,22 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
                 self.assertEqual(asked, ["unconfined_u:unconfined_r:sandbox_pasta_t:s0-s0:c0.c1023"]
                                  if domain else [])
 
+    def test_an_isolation_it_does_not_know_starts_nothing(self):
+        self.save_prefs("typo", "isolation=micro-vm\n")
+        self.save_prefs("fine", "isolation=bwrap\n")
+        result, ran = self.launch_marked("typo", "--headless")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid isolation=micro-vm preference for typo", result.stderr)
+        self.assertFalse(ran)
+        check = self.cli("--check", check=False).stdout
+        self.assertRegex(check, r"(?m)^\s+!!\s+preferences\s+typo: invalid isolation=micro-vm")
+        self.assertNotIn("fine", check)
+        # In the defaults it is every game's that chooses none itself.
+        self.save_prefs(None, "isolation=venus\n")
+        self.assertIn("invalid isolation=venus", self.launch_marked("other", "--headless")[0].stderr)
+        self.assertNotIn("invalid isolation", self.launch_marked("fine", "--headless")[0].stderr)
+        self.assertRegex(self.cli("--check", check=False).stdout, r"(?m)^\s+!!\s+preferences\s+defaults: .*invalid isolation=venus")
+
     def test_a_launch_without_the_saved_isolation_says_so(self):
         for saved, option in (("isolation=microvm\n", "--microvm"), ("isolation=vtest\n", "--virtual-gpu"),
                               ("virtual_gpu=1\n", "--virtual-gpu")):
