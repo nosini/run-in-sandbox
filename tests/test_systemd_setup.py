@@ -2112,12 +2112,11 @@ class AudioPolicyTests(unittest.TestCase):
                      'PrivateUsers=yes'):
             self.assertIn(line, body.splitlines())
 
-    def test_sandbox_pulse_comes_back_with_a_pipewire_that_crashed(self):
+    def test_sandbox_pulse_comes_back_with_what_it_was_stopped_with(self):
         install = (ROOT / 'audio/sandbox-pulse.service').read_text().split('[Install]', 1)[1]
         wanted = [word for line in install.splitlines() if line.startswith('WantedBy=')
                   for word in line.split('=', 1)[1].split()]
-        self.assertIn('pipewire.service', wanted)
-        self.assertIn('default.target', wanted)
+        self.assertEqual(sorted(wanted), ['default.target', 'pipewire.service', 'wireplumber.service'])
 
     def test_sandbox_pulse_cannot_reach_other_processes(self):
         # Its own command line, with a probe where PipeWire would be.

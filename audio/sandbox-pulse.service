@@ -59,6 +59,6 @@ SystemCallErrorNumber=EPERM
 UMask=0077
 
 [Install]
-# A PipeWire that crashes takes WirePlumber down, and that one this server.
-# Wanted by PipeWire, it comes back with them.
-WantedBy=default.target pipewire.service
+# A PipeWire that crashes takes WirePlumber down, and that one this server, as
+# does a WirePlumber that is stopped. Wanted by both, it comes back with them.
+WantedBy=default.target pipewire.service wireplumber.service
