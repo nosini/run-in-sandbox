@@ -144,13 +144,11 @@ def build_host_net_policy(dns_addr, whole_lan, allowed_json, refused_json="[]"):
             if not a.get("prefixlen"):
                 continue
             scope = a.get("scope")
-            if scope not in ("global", "site", "link"):
-                continue
             own = ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}")
             if own.ip.is_loopback:
                 continue
             host_addresses[own.version].append(str(own.ip))
-            if link.get("link_type") == "ether" and not lan and scope != "link":
+            if link.get("link_type") == "ether" and not lan and scope not in ("link", "host"):
                 block[own.version].append(str(own.network))
                 # The home's other networks on public IPv6 addresses.
                 if own.version == 6 and own.network.prefixlen > 48:

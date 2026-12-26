@@ -424,10 +424,13 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
         # One given to loopback for a service is this machine's too, but no
         # sign of a way out over IPv6.
         loopback["addr_info"] += [{"local": "203.0.113.9", "prefixlen": 32, "scope": "global"},
+                                  {"local": "203.0.113.10", "prefixlen": 32, "scope": "host"},
+                                  {"local": "203.0.113.11", "prefixlen": 32, "scope": "200"},
                                   {"local": "127.0.0.2", "prefixlen": 8, "scope": "global"},
                                   {"local": "2001:db8:9::9", "prefixlen": 128, "scope": "global"}]
         out = run(links, "1")
-        self.assertIn("rule add priority 94 to 203.0.113.9 prohibit", out["rules"]["4"])
+        for address in ("203.0.113.9", "203.0.113.10", "203.0.113.11"):
+            self.assertIn(f"rule add priority 94 to {address} prohibit", out["rules"]["4"])
         self.assertNotIn("rule add priority 94 to 127.0.0.2 prohibit", out["rules"]["4"])
         self.assertFalse(out["ipv6"])
         self.assertNotIn("6", out["rules"])

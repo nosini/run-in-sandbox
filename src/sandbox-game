@@ -5456,16 +5456,14 @@ for link in json.loads(out):
         if not a.get("prefixlen"):
             continue
         scope = a.get("scope")
-        # Host-scope addresses are loopback's own; refusing them would break
-        # nothing but the sandbox's own localhost. Another one on it, as some
-        # services are given, is this machine's like any other.
-        if scope not in ("global", "site", "link"):
-            continue
         own = ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}")
+        # Refusing loopback's own would break nothing but the sandbox's own
+        # localhost. Another one on it, as some services are given, is this
+        # machine's like any other, whatever its scope.
         if own.ip.is_loopback:
             continue
         host_addresses[own.version].append(str(own.ip))
-        if link.get("link_type") == "ether" and not lan and scope != "link":
+        if link.get("link_type") == "ether" and not lan and scope not in ("link", "host"):
             block[own.version].append(str(own.network))
             if own.version == 6 and own.network.prefixlen > 48:
                 block[6].append(str(own.network.supernet(new_prefix=48)))

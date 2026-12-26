@@ -568,6 +568,7 @@ class SupervisorHelperTests(unittest.TestCase):
             "addr_info": [
                 {"local": "192.168.1.50", "prefixlen": 24, "scope": "global"},
                 {"local": "2001:db8::50", "prefixlen": 64, "scope": "global"},
+                {"local": "198.51.100.7", "prefixlen": 24, "scope": "host"},
             ],
         }, {
             "ifname": "lo",
@@ -575,6 +576,7 @@ class SupervisorHelperTests(unittest.TestCase):
             "addr_info": [
                 {"local": "127.0.0.1", "prefixlen": 8, "scope": "host"},
                 {"local": "203.0.113.9", "prefixlen": 32, "scope": "global"},
+                {"local": "203.0.113.10", "prefixlen": 32, "scope": "host"},
             ],
         }])
 
@@ -597,6 +599,10 @@ class SupervisorHelperTests(unittest.TestCase):
             self.assertIn("rule add priority 90 to 169.254.1.1 ipproto tcp dport 53 lookup main", v4)
             self.assertIn("rule add priority 94 to 192.168.1.50 prohibit", v4)
             self.assertIn("rule add priority 94 to 203.0.113.9 prohibit", v4)
+            # Given with "scope host", and so not to be reached from elsewhere.
+            self.assertIn("rule add priority 94 to 203.0.113.10 prohibit", v4)
+            self.assertIn("rule add priority 94 to 198.51.100.7 prohibit", v4)
+            self.assertNotIn("198.51.100.0/24", "\n".join(v4))
             self.assertNotIn("rule add priority 94 to 127.0.0.1 prohibit", v4)
             self.assertIn("rule add priority 95 to 192.168.1.10/32 ipproto tcp dport 443 lookup main", v4)
             self.assertIn("rule add priority 100 to 192.168.0.0/16 prohibit", v4)
