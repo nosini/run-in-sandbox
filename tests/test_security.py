@@ -4601,11 +4601,39 @@ main().catch((error) => { console.error(error); process.exit(1); });
         # No sound is no recording either.
         self.cli("--headless", "--require=audio", self.game, "/bin/true")
         self.assertRegex(self.cli("--check", check=False).stdout, r"!!\s+sound\s+the playback-only server is not running")
+        # Nor with an XDG_CONFIG_HOME it was not set up with.
+        self.env["XDG_CONFIG_HOME"] = str(self.base / "elsewhere")
+        self.assertEqual(sound(self.recorded_args()), [])
+        # One that died can leave its socket: set up as well, and not running.
+        service.unlink()
+        (self.runtime / "sandbox-pulse").mkdir()
+        with socket.socket(socket.AF_UNIX) as dead:
+            dead.bind(str(self.runtime / "sandbox-pulse" / "native"))
+        self.assertEqual(sound(self.recorded_args()), [])
+        self.assertIn("no playback-only sound server, so no sound",
+                      self.cli("--headless", self.game, "/bin/true").stderr)
+        self.assertRegex(self.cli("--check", check=False).stdout, r"(?m)^\s+!!\s+sound\s+the playback-only server is not running")
+
+    def test_a_uid_of_its_own_gets_no_link_to_the_desktops_sound(self):
+        # Kept from the game, but the folder of links is the sandbox's.
+        with socket.socket(socket.AF_UNIX) as pipewire:
+            pipewire.bind(str(self.runtime / "pipewire-0"))
+            source = repo_path("sandbox-game").read_text()
+            start = source.index('SANDBOX_PULSE="$RT/sandbox-pulse/native"')
+            code = source[start:source.index("\n# ---- Discord ---", start)]
+            for uid, linked in (("0", True), ("1", False), ("systemd", False)):
+                out = subprocess.run(["bash", "-c", "set -eu; RT=$1; SEPARATE_UID=$2; MICROVM=0; NAME=x; PULSE_UNIT=/none\n"
+                                      'required() { false; }; pulse_answers() { false; }\n'
+                                      'runtime_socket() { echo "linked $1"; SOCKET_BIND=$1; }\n' + code,
+                                      "test", str(self.runtime), uid], capture_output=True, text=True, check=True).stdout
+                with self.subTest(uid=uid):
+                    self.assertEqual("linked" in out, linked)
 
     def test_check_reports_the_pipewire_version_for_restricted_audio(self):
         (self.runtime / "sandbox-pulse").mkdir()
         listener = socket.socket(socket.AF_UNIX)
         listener.bind(str(self.runtime / "sandbox-pulse" / "native"))
+        listener.listen()
         self.addCleanup(listener.close)
         service = self.home / ".config/systemd/user/sandbox-pulse.service"
         service.parent.mkdir(parents=True)
@@ -8864,6 +8892,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         (self.runtime / "sandbox-pulse").mkdir()
         sock = socket.socket(socket.AF_UNIX)
         sock.bind(str(self.runtime / "sandbox-pulse" / "native"))
+        sock.listen()
         self.addCleanup(sock.close)
         args = self.recorded_args()
         bind = args.index(str(self.runtime / "sandbox-pulse" / "native"))

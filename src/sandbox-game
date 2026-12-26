@@ -1058,6 +1058,21 @@ reset_install() {                     # $1 = NAME
 # What install.sh --restrict-audio leaves: with it there, games are to have
 # playback-only sound or none.
 PULSE_UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/sandbox-pulse.service"
+# Set up without the XDG_CONFIG_HOME there is now, it counts all the same.
+[ -e "$PULSE_UNIT" ] || PULSE_UNIT="$HOME/.config/systemd/user/sandbox-pulse.service"
+# Whether that server answers at its socket $1, which one that died may leave.
+pulse_answers() {
+    [ -S "$1" ] && python3 -I -c '
+import socket, sys
+client = socket.socket(socket.AF_UNIX)
+client.setblocking(False)
+try:
+    client.connect(sys.argv[1])
+except BlockingIOError:
+    pass                                # busy, so there
+except OSError:
+    sys.exit(1)' "$1"
+}
 
 # ---- resource limits and host checks ---------------------------------------
 # A transient scope puts the whole sandbox in a cgroup of its own, so a leak,
@@ -1366,9 +1381,9 @@ check_host() {
         _check_line ok limits "80% of memory, half the swap, 4096 tasks"
     fi
 
-    if [ -S "$rt/sandbox-pulse/native" ]; then
+    if pulse_answers "$rt/sandbox-pulse/native"; then
         _check_line ok sound "playback only (sandbox-pulse)"
-    elif [ -e "$PULSE_UNIT" ]; then
+    elif [ -e "$PULSE_UNIT" ] || [ -S "$rt/sandbox-pulse/native" ]; then
         _check_line '!!' sound "the playback-only server is not running, so games have no sound (systemctl --user restart sandbox-pulse)"
     else
         _check_line '!!' sound "the desktop's own sockets: games can record (./install.sh --restrict-audio)"
@@ -4612,11 +4627,13 @@ fi
 # it was, and is not running, no sound: whoever set it up chose against those.
 SANDBOX_PULSE="$RT/sandbox-pulse/native"
 PULSE_HINT="./install.sh --restrict-audio sets one up"
-[ ! -e "$PULSE_UNIT" ] || PULSE_HINT="it is set up but not running: systemctl --user restart sandbox-pulse"
-if [ -S "$SANDBOX_PULSE" ]; then
+[ ! -e "$PULSE_UNIT" ] && [ ! -S "$SANDBOX_PULSE" ] \
+    || PULSE_HINT="it is set up but not running: systemctl --user restart sandbox-pulse"
+PULSE_UP=0; ! pulse_answers "$SANDBOX_PULSE" || PULSE_UP=1
+if [ "$PULSE_UP" = 1 ]; then
     AUDIO_ARGS=( --ro-bind "$SANDBOX_PULSE" "$RT/pulse/native"
         --setenv PULSE_SERVER "unix:$RT/pulse/native" )
-elif [ -e "$PULSE_UNIT" ]; then
+elif [ -e "$PULSE_UNIT" ] || [ -S "$SANDBOX_PULSE" ]; then
     AUDIO_ARGS=()
     [ "$SEPARATE_UID" != 0 ] || [ "$MICROVM" = 1 ] || {     # those say so themselves
     echo "sandbox-game: warning: no playback-only sound server, so no sound" >&2
@@ -4628,7 +4645,7 @@ else
     [ "$SEPARATE_UID" != 0 ] || [ "$MICROVM" = 1 ] || {     # it gets none of these then
     echo "sandbox-game: warning: no playback-only sound server; the game can record and load sound server modules" >&2
     echo "                       ($PULSE_HINT)" >&2; }
-    if [ "$MICROVM" = 0 ]; then
+    if [ "$MICROVM" = 0 ] && [ "$SEPARATE_UID" = 0 ]; then
         runtime_socket "$RT/pipewire-0" || exit 1
         PIPEWIRE_BIND="$SOCKET_BIND"
         runtime_socket "$RT/pulse" || exit 1
@@ -5824,7 +5841,7 @@ if [ "$MICROVM" = 1 ]; then
         --gid "$(id -g)"
         --workdir "$CHDIR"
     )
-    if [ -S "$SANDBOX_PULSE" ]; then
+    if [ "$PULSE_UP" = 1 ]; then
         MVM_CMD+=( --pulse-socket "$SANDBOX_PULSE" )
     else
         echo "sandbox-game: warning: no playback-only sound server, so no sound under --microvm" >&2
@@ -6030,7 +6047,7 @@ if [ "$SEPARATE_UID" = 1 ]; then
     # The desktop's own sound sockets would carry recording too, and its
     # PipeWire socket is open to every uid: none of them, only the
     # playback-only server.
-    if [ ! -S "$SANDBOX_PULSE" ]; then
+    if [ "$PULSE_UP" = 0 ]; then
         AUDIO_ARGS=()
         echo "sandbox-game: warning: no playback-only sound server, so no sound under SANDBOX_SEPARATE_UID" >&2
         echo "                       ($PULSE_HINT)" >&2
@@ -6044,7 +6061,7 @@ if [ "$SEPARATE_UID" = 1 ]; then
 # it draws through the copies of them that an administrator's helper keeps
 # for you (see systemd-backend/render-devices.md).
 elif [ "$SEPARATE_UID" = systemd ]; then
-    if [ ! -S "$SANDBOX_PULSE" ]; then
+    if [ "$PULSE_UP" = 0 ]; then
         AUDIO_ARGS=()
         echo "sandbox-game: warning: no playback-only sound server, so no sound under SANDBOX_SEPARATE_UID" >&2
         echo "                       ($PULSE_HINT)" >&2
