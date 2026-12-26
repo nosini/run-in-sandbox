@@ -8528,15 +8528,33 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         # bwrap cannot cover what is not there, in a /sys mounted read-only.
         source = repo_path("sandbox-game").read_text()
         function = "drop_gone_devices() {" + source.split("\ndrop_gone_devices() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
-        words = ["bwrap", "--ro-bind-try", "/cap/.empty", "/sys/class/net/lo/address",
-                 "--ro-bind-try", "/cap/.empty", "/sys/class/net/gone/address",
-                 "--tmpfs", "/sys/devices/gone/power_supply", "--remount-ro", "/sys/devices/gone/power_supply",
-                 "--tmpfs", "/sys/devices/system", "--ro-bind-try", "/gone", "/sys/x", "--tmpfs", "/tmp",
-                 "--chdir", "/game"]
-        kept = subprocess.run(["bash", "-euc", 'CAP=/cap; BWRAP=( "$@" )\n' + function +
-                               'drop_gone_devices; printf "%s\\n" "${BWRAP[@]}"', "bash", *words],
-                              capture_output=True, text=True, check=True).stdout.split()
-        self.assertEqual(kept, words[:4] + words[11:])
+        # Values that look like options, elsewhere on the command line and here.
+        before = ["bwrap", "--setenv", "A", "--tmpfs", "--ro-bind-try", "/cap/.empty", "/gone"]
+        after = ["--setenv", "B", "--ro-bind-try", "--tmpfs", "/sys/devices/gone", "--chdir", "/game"]
+        kept = ["--hostname", "localhost", "--ro-bind", "/cap/machine-id", "/etc/machine-id",
+                "--ro-bind-try", "/cap/.empty", "/sys/class/net/lo/address",
+                "--tmpfs", "/sys/devices/system", "--remount-ro", "/sys/devices/system",
+                "--tmpfs", "/sys/class/net", "--symlink", "--tmpfs", "/sys/devices/gone",
+                "--remount-ro", "/sys/class/net"]
+        gone = ["--ro-bind-try", "/cap/.empty", "/sys/class/net/gone/address",
+                "--tmpfs", "/sys/devices/gone/power_supply", "--remount-ro", "/sys/devices/gone/power_supply"]
+        covers = kept[:8] + gone[:3] + kept[8:12] + gone[3:] + kept[12:]
+        result = subprocess.run(["bash", "-euc", f'ID_AT=$1; shift; ID_ARGS=( "${{@:ID_AT + 1:{len(covers)}}}" ); '
+                                 'BWRAP=( "$@" )\n' + function + 'drop_gone_devices; printf "%s\\n" "${BWRAP[@]}"',
+                                 "bash", str(len(before)), *before, *covers, *after],
+                                capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual(result, before + kept + after)
+
+    def test_a_launch_leaves_out_devices_that_are_gone(self):
+        # One that goes away right after it was listed.
+        self.recorded_args()                          # sets up PATH and bin/
+        stub = self.base / "bin" / "realpath"
+        stub.write_text(f'#!/bin/sh\n{shutil.which("realpath")} "$@"\n'
+                        '[ "$1" != -z ] || printf "/sys/devices/gone/address\\0"\n')
+        stub.chmod(0o755)
+        args = self.recorded_args()
+        self.assertIn("--ro-bind-try", args)
+        self.assertNotIn("/sys/devices/gone/address", args[:args.index("--chdir")])
 
     def test_attach_socket_is_made_above_the_game(self):
         # Under gamescope the game's sandbox-landlock runs in gamescope's

@@ -6576,6 +6576,9 @@ BWRAP=( "${SCOPE[@]}" ${VENUS_LAUNCH[@]+"${VENUS_LAUNCH[@]}"} env -i "${UID_ENV[
     --symlink usr/sbin  /sbin
     --proc /proc
     --dev /dev
+)
+ID_AT="${#BWRAP[@]}"                  # see drop_gone_devices
+BWRAP+=(
     "${ID_ARGS[@]}"                   # after /sys and /proc, to cover them
     "${HOSTS_ARGS[@]}"
     "${DEVICE_ARGS[@]}"
@@ -6829,19 +6832,23 @@ if [ "$DISCORD" != off ] && [ -z "$DISCORD_PID" ]; then
 fi
 # What ID_ARGS covers in /sys and is no longer there, taken out again right
 # before the start: a controller that fell asleep since must not fail it.
+# Only that part of the arguments is gone through, where every option is known.
 drop_gone_devices() {
     local -a kept=()
     local i=0 n
-    while [ "$i" -lt "${#BWRAP[@]}" ]; do
-        n=1
-        case "${BWRAP[i]} ${BWRAP[i+1]-}" in
-            "--ro-bind-try $CAP/.empty") n=3; [ -e "${BWRAP[i+2]}" ] || { i=$((i + n)); continue; } ;;
-            "--tmpfs /sys/devices/"*|"--remount-ro /sys/devices/"*)
-                n=2; [ -d "${BWRAP[i+1]}" ] || { i=$((i + n)); continue; } ;;
+    while [ "$i" -lt "${#ID_ARGS[@]}" ]; do
+        case "${ID_ARGS[i]}" in
+            --ro-bind-try)
+                n=3; [ -e "${ID_ARGS[i+2]}" ] || { i=$((i + n)); continue; } ;;
+            --tmpfs)                  # and read-only right after, both or neither
+                n=2; [ "${ID_ARGS[i+2]-} ${ID_ARGS[i+3]-}" != "--remount-ro ${ID_ARGS[i+1]}" ] || n=4
+                [ -d "${ID_ARGS[i+1]}" ] || { i=$((i + n)); continue; } ;;
+            --ro-bind|--ro-bind-data|--symlink) n=3 ;;
+            *) n=2 ;;                 # --hostname, --remount-ro
         esac
-        kept+=( "${BWRAP[@]:i:n}" ); i=$((i + n))
+        kept+=( "${ID_ARGS[@]:i:n}" ); i=$((i + n))
     done
-    BWRAP=( "${kept[@]}" )
+    BWRAP=( "${BWRAP[@]:0:ID_AT}" ${kept[@]+"${kept[@]}"} "${BWRAP[@]:ID_AT + ${#ID_ARGS[@]}}" )
 }
 drop_gone_devices
 start_disk_watch
