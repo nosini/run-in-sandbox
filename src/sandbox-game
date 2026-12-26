@@ -2144,6 +2144,15 @@ valid_name "$NAME" || {
 # Saved protection choices override inherited environment variables before
 # backend selection, required-protection checks or filter compilation.
 security_prefs || exit 1
+# The other saved choices are options, which the manager and the file manager
+# pass on. Started some other way the game would run without the stronger
+# isolation chosen for it, which should not go unnoticed.
+case "$(cfg_isolation)" in
+    microvm) [ "$MICROVM" = 1 ] \
+        || echo "sandbox-game: warning: the preferences run $NAME in a microVM; this launch does not (add --microvm)" >&2 ;;
+    vtest) [ "$VENUS" = 1 ] || [ "$MICROVM" = 1 ] \
+        || echo "sandbox-game: warning: the preferences give $NAME a virtual GPU; this launch does not (add --virtual-gpu)" >&2 ;;
+esac
 
 # lan_block=: addresses refused under --net beside those worked out below, such
 # as the router's public one, which nothing here can tell from the internet.

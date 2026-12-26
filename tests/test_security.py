@@ -5763,6 +5763,16 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertEqual(subprocess.run(["findmnt", "-rn", "-o", "TARGET"], capture_output=True,
                                         text=True).stdout.count(str(self.base)), 0)
 
+    def test_a_launch_without_the_saved_isolation_says_so(self):
+        for saved, option in (("isolation=microvm\n", "--microvm"), ("isolation=vtest\n", "--virtual-gpu"),
+                              ("virtual_gpu=1\n", "--virtual-gpu")):
+            self.save_prefs("iso", saved)
+            result, ran = self.launch_marked("iso", "--headless")
+            self.assertTrue(ran, result.stderr)
+            self.assertIn(f"this launch does not (add {option})", result.stderr)
+        self.save_prefs("iso", "isolation=bwrap\n")
+        self.assertNotIn("this launch does not", self.launch_marked("iso", "--headless")[0].stderr)
+
     def test_a_game_relaxes_the_defaults_only_in_its_own_preferences(self):
         self.save_prefs(None, "require=audio\n")
         self.save_prefs("relaxed", "require=\n")
