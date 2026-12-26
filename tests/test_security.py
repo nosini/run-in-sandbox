@@ -5608,6 +5608,47 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
                 self.assertEqual(launcher.stdout.readline(), "cleaned\n")
                 self.assertEqual(launcher.wait(10), status)
 
+    def test_a_signal_before_the_network_is_set_up_starts_nothing(self):
+        # bwrap's child waits for the launcher's word, and takes the end of that
+        # pipe for one. Here bwrap never says which process it is, so that the
+        # signal comes before the launcher knows, and ends the outer one.
+        if not shutil.which("pasta") or not shutil.which("ip"):
+            self.skipTest("needs pasta and ip")
+        real, stub = shutil.which("bwrap"), self.base / "bin" / "bwrap"
+        stub.parent.mkdir(exist_ok=True)
+        stub.write_text(
+            "#!/usr/bin/python3 -I\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--info-fd' not in args:\n"
+            f"    os.execv({real!r}, ['bwrap', *args])\n"
+            "if os.fork():\n"
+            f"    open({str(self.base / 'waiting')!r}, 'w').close()\n"
+            "    os.wait()\n"
+            "    sys.exit()\n"
+            "os.setsid()\n"
+            f"open({str(self.base / 'child')!r}, 'w').write(str(os.getpid()))\n"
+            "os.read(11, 1)\n"
+            f"open({str(self.base / 'started')!r}, 'w').close()\n")
+        stub.chmod(0o755)
+        self.env["PATH"] = f"{stub.parent}:{self.env['PATH']}"
+        for number in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(number):
+                (self.base / "waiting").unlink(missing_ok=True)
+                launch = subprocess.Popen([str(repo_path("sandbox-game")), "--headless", "--net", str(self.game), "true"],
+                                          env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL, start_new_session=True)
+                deadline = time.monotonic() + 20
+                while not (self.base / "waiting").exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.3)
+                # To the group, as Ctrl-C goes: the launcher is waiting for a pipe.
+                os.killpg(launch.pid, number)
+                self.assertEqual(launch.wait(20), -number)
+                time.sleep(0.3)
+                self.assertFalse((self.base / "started").exists())
+                self.assertFalse(Path("/proc", (self.base / "child").read_text()).exists())
+
     def test_a_read_only_standard_output_loses_no_errors(self):
         # Both the same file, standard output open for reading only.
         log = self.base / "log"

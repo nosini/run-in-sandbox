@@ -2845,6 +2845,22 @@ rm_proton_layer() {
     rm -rf "$PROTON_LAYER" 2>/dev/null || true
     PROTON_LAYER=""
 }
+# Every process that waits for the go-ahead of a launch under --net, found by
+# the pipe it waits on: a signal to the whole group ends the outer bwrap, and
+# the one waiting is then nobody's child here. Again until none is left, for a
+# while, as one may just have started another.
+kill_waiting() {
+    local fd pid n=0 found=1
+    while [ "$found" = 1 ] && [ "$n" -lt 40 ]; do
+        [ "$n" = 0 ] || sleep 0.05
+        found=0; n=$((n + 1))
+        for fd in /proc/[0-9]*/fd/11; do
+            [ "$fd" -ef "$FIFOS/go" ] || continue
+            pid="${fd#/proc/}"
+            ! kill -KILL "${pid%%/*}" 2>/dev/null || found=1
+        done
+    done
+}
 cleanup() {
     [ "$CLEANED" = 0 ] || return 0
     CLEANED=1
@@ -2860,6 +2876,10 @@ cleanup() {
     if [ -n "${CHILD:-}" ]; then
         kill -KILL "$CHILD" 2>/dev/null || true
         CHILD=""
+    fi
+    if [ -n "$FIFOS" ]; then
+        [ -z "$BW" ] || kill -KILL "$BW" 2>/dev/null || true
+        kill_waiting
     fi
     # A paused game would not hear that it should end: this lets it go on. The
     # watcher does that as it ends; one that will not end, or did not end well,
@@ -6877,23 +6897,22 @@ if [ "$NET" = 0 ] || [ "$SEPARATE_UID" = systemd ]; then
 else
     # FIFOs, opened in the same order on both ends: bwrap's info pipe first,
     # then its go pipe. A byte down the go pipe lets the game start; bwrap
-    # would also carry on at end-of-file, so a failed setup kills it instead
-    # -- the sandbox's pid 1 itself, before the pipe closes: it only arms
-    # --die-with-parent after that read, so killing the outer bwrap alone
-    # would leave it to wake up and start the game without its network.
+    # would also carry on at end-of-file, which never comes as it has the pipe
+    # open for writing too. So a failed setup kills it -- the sandbox's pid 1
+    # itself: it only arms --die-with-parent after that read, so killing the
+    # outer bwrap alone would leave it waiting.
     # A signal that arrives while the network is being set up reaches the
     # blocked pid 1 through cleanup(), which knows it as $CHILD; the byte is
     # only sent once the setup has succeeded.
     FIFOS="$(mktemp -d)"; mkfifo "$FIFOS/info" "$FIFOS/go"
     if [ -n "$STDIN_FD" ]; then
-        ( trap - INT QUIT; game_output; exec "${BWRAP[@]}" "$@" ) <&0 18>&- 10>"$FIFOS/info" 11<"$FIFOS/go" &
+        ( trap - INT QUIT; game_output; exec "${BWRAP[@]}" "$@" ) <&0 18>&- 10>"$FIFOS/info" 11<>"$FIFOS/go" &
     else
-        ( trap - INT QUIT; game_output; exec "${BWRAP[@]}" "$@" ) 18>&- 10>"$FIFOS/info" 11<"$FIFOS/go" &
+        ( trap - INT QUIT; game_output; exec "${BWRAP[@]}" "$@" ) 18>&- 10>"$FIFOS/info" 11<>"$FIFOS/go" &
     fi
     BW=$!
     release_output
     exec 12<"$FIFOS/info" 13>"$FIFOS/go"
-    rm -rf "$FIFOS"; FIFOS=""
     CHILD="$(grep -o '"child-pid": *[0-9]*' <&12 | grep -o '[0-9]*$' || true)"
     exec 12<&-
     if [ -n "$CHILD" ] && python3 -I -c "$NET_HELPER" "$CHILD" "$DNS_ADDR" "$PASTA_PID" "$PASTA_BIN" \
@@ -6924,6 +6943,7 @@ else
     # a later cleanup() could mistake for it.
     exec 13>&-
     CHILD=""
+    rm -rf "$FIFOS"; FIFOS=""
     wait "$BW" && rc=0 || rc=$?
     # Whatever the wait says: a launch that said it did not start the game
     # must not report success, bwrap's own status included.
