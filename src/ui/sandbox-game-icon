@@ -211,6 +211,7 @@ def main():
     resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
     try:
         # One byte: at 0 the kernel would still start the host's crash handler.
+        # The manager's filter keeps it at what the manager set, which is that.
         resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
     except (ValueError, OSError):
         pass  # already 0, which cannot be raised

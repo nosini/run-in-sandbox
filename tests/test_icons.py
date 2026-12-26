@@ -3,6 +3,7 @@ import errno
 import importlib.machinery
 import importlib.util
 import os
+import resource
 import shutil
 import struct
 import subprocess
@@ -275,6 +276,9 @@ class ManagerIconTests(unittest.TestCase):
                  "    ctypes.set_errno(0); libc.syscall(*args); return ctypes.get_errno()\n"
                  "print(open('/proc/self/status').read().split('Seccomp:')[1].split()[0], flush=True)\n"
                  "print(call(250, 0, 0, 0), call(101, 0, 0, 0, 0), call(41, 2, 1, 0), call(425, 1, 0), flush=True)\n"
+                 "import resource\n"
+                 "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+                 "print(*resource.getrlimit(resource.RLIMIT_CORE), flush=True)\n"
                  f"os.execvp('bwrap', {[*bwrap, 'echo', 'nested']!r})\n")
         result = library._run_icon([*bwrap, sys.executable, "-I", "-c", probe], subprocess.DEVNULL,
                                    seccomp=library.icon_filter)
@@ -283,7 +287,10 @@ class ManagerIconTests(unittest.TestCase):
         if os.uname().machine == "x86_64":     # keyctl, ptrace, an IP socket, io_uring
             self.assertEqual(lines[1].split(), [str(n) for n in (errno.EPERM, errno.EPERM, errno.EAFNOSUPPORT,
                                                                  errno.ENOSYS)])
-        self.assertEqual(lines[2], "nested", result.stderr)
+        # What crashes in there does not start the host's crash handler.
+        if resource.getrlimit(resource.RLIMIT_CORE)[1] != 0:
+            self.assertEqual(lines[2], "1 1")
+        self.assertEqual(lines[3], "nested", result.stderr)
         if subprocess.run([sys.executable, "-I", "-c", "import gi; gi.require_version('GdkPixbuf', '2.0');"
                            "from gi.repository import GdkPixbuf"], capture_output=True).returncode:
             self.skipTest("no GdkPixbuf to decode with")

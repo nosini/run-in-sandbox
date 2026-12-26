@@ -9,6 +9,7 @@ import json
 import hashlib
 import os
 import re
+import resource
 import selectors
 import shlex
 import shutil
@@ -853,6 +854,15 @@ class Library:
             return self._icon_filter
 
     @staticmethod
+    def no_crash_handler():
+        """What goes before a command for the kernel not to start the host's
+        crash handler, as root, on what it runs: a core limit of one byte (see
+        sandbox-game). It cannot be raised to that from 0."""
+        if resource.getrlimit(resource.RLIMIT_CORE)[1] == 0 or not shutil.which("prlimit"):
+            return []
+        return ["prlimit", "--core=1:1", "--"]
+
+    @staticmethod
     def _run_icon(args, fd, seccomp=None):
         """Run the isolated extractor with both streams bounded and a timeout.
         SECCOMP returns the filter bwrap puts it under."""
@@ -863,8 +873,9 @@ class Library:
                 program.write(seccomp())
                 program.seek(0)
                 number = program.fileno()
-                process = subprocess.Popen([args[0], "--seccomp", str(number), *args[1:]], stdin=fd,
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(number,))
+                command = [*Library.no_crash_handler(), args[0], "--seccomp", str(number), *args[1:]]
+                process = subprocess.Popen(command, stdin=fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           pass_fds=(number,))
         selector = selectors.DefaultSelector()
         stdout, stderr = bytearray(), bytearray()
         for stream, target, limit in ((process.stdout, stdout, MAX_ICON_PNG_BYTES),

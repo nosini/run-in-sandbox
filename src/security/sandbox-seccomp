@@ -293,9 +293,9 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False, nested=F
     # the kernel from starting the host's crash handler, as root, on a crashed
     # game. A limit of 0 does not, so a game may not lower it to that. It is told
     # that it worked: there are no core dumps either way, and a script with
-    # `set -e` and `ulimit -c 0` would end there. (The icon reader sets that
-    # limit itself, under its filter.) SANDBOX_CORE_DUMPS=1 leaves limits alone.
-    if not nested and os.environ.get("SANDBOX_CORE_DUMPS") != "1":
+    # `set -e` and `ulimit -c 0` would end there. (The manager starts the icon
+    # reader the same way.) SANDBOX_CORE_DUMPS=1 leaves limits alone.
+    if os.environ.get("SANDBOX_CORE_DUMPS") != "1":
         rule(act(0), "setrlimit", ArgCmp(0, CMP_MASKED_EQ, INT, RLIMIT_CORE))
         rule(act(0), "prlimit64", ArgCmp(1, CMP_MASKED_EQ, INT, RLIMIT_CORE),
              ArgCmp(2, CMP_NE, 0, 0))
