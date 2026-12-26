@@ -452,6 +452,10 @@ above. `install.sh --restrict-audio` warns while still installing it, since no
 restriction would be worse, and `sandbox-game --check` reports the running
 version.
 
+While that server is not running, games have no sound, rather than the
+desktop's own sockets back; a warning at launch says so, and
+`systemctl --user restart sandbox-pulse` starts it again.
+
 #### Remembered devices
 
 The server also leaves the title (`media.name`) off every game stream.
@@ -742,7 +746,7 @@ them, and `--require LIST` adds to them for one launch:
 | `scoped` | signal, or connect to abstract sockets of, anything outside its own Landlock domain | Landlock ABI 6 (Linux 6.12) |
 | `private-display` | reach the desktop's display server | a private display (the default gamescope, or `--headless`), not `--host-x11`, plain `--wayland` or split display; and a kernel whose Landlock can restrict connecting to sockets |
 | `limits` | take more than 80% of memory, half the swap, all cores or 4096 tasks | the memory, CPU and pids controllers delegated to the user manager, each limit verified in force |
-| `audio` | record, or load sound server modules | `./install.sh --restrict-audio`; under a uid of its own no sound at all also qualifies |
+| `audio` | record, or load sound server modules | `./install.sh --restrict-audio`; no sound at all also qualifies, as under a uid of its own or while that server is not running |
 | `seccomp` | make the calls the filter blocks | not `SANDBOX_SECCOMP=log` |
 
 `all` stands for all of them. A game's own `require=` replaces the defaults'

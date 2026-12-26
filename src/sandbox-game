@@ -167,8 +167,9 @@
 #   no display. Audio is always on -- enough games refuse to start without a
 #   sound device that withholding it broke more than it protected -- and
 #   playback-only when install.sh --restrict-audio set that up: see
-#   audio/sandbox-pulse.conf. Otherwise it is the desktop's own PipeWire and
-#   Pulse sockets, recording and all.
+#   audio/sandbox-pulse.conf. With that server set up but not running there is
+#   no sound. Otherwise it is the desktop's own PipeWire and Pulse sockets,
+#   recording and all.
 #
 # sandbox-game --stop NAME | --stop-all
 #   End a running sandbox outright: the game, Wine and anything sandbox-attach
@@ -1049,6 +1050,10 @@ reset_install() {                     # $1 = NAME
     echo "reset $1"
 }
 
+# What install.sh --restrict-audio leaves: with it there, games are to have
+# playback-only sound or none.
+PULSE_UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/sandbox-pulse.service"
+
 # ---- resource limits and host checks ---------------------------------------
 # A transient scope puts the whole sandbox in a cgroup of its own, so a leak,
 # a fork bomb or a busy loop runs into these ceilings instead of taking the
@@ -1289,7 +1294,6 @@ EOF
 # available here by design.
 check_host() {
     local here rt out abi failed=0 nodes=()
-    local pulse_service="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/sandbox-pulse.service"
     rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     _check_line() { printf '  %s  %-12s %s\n' "$1" "$2" "$3"; [ "$1" != '!!' ] || failed=1; }
     # Each saved scope may choose another policy. Keep invalid preferences
@@ -1359,11 +1363,13 @@ check_host() {
 
     if [ -S "$rt/sandbox-pulse/native" ]; then
         _check_line ok sound "playback only (sandbox-pulse)"
+    elif [ -e "$PULSE_UNIT" ]; then
+        _check_line '!!' sound "the playback-only server is not running, so games have no sound (systemctl --user restart sandbox-pulse)"
     else
         _check_line '!!' sound "the desktop's own sockets: games can record (./install.sh --restrict-audio)"
     fi
     out="$(pipewire_version)"
-    if [ -e "$pulse_service" ]; then
+    if [ -e "$PULSE_UNIT" ]; then
         if [ -z "$out" ]; then
             _check_line '!!' pipewire "version unknown: restricted sound needs PipeWire 1.6.6 or later (CVE-2026-5674)"
         elif pipewire_at_least "$out" 1.6.6; then
@@ -1559,8 +1565,9 @@ requirement_failures() {
                 # A uid of its own or --microvm gets no sound at all without that server.
                 # Only the values a launch would take count as one: a launch
                 # refuses an invalid SANDBOX_SEPARATE_UID, so the check fails
-                # on it rather than pass as a separate uid of its own.
-                [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/sandbox-pulse/native" ] \
+                # on it rather than pass as a separate uid of its own. Set up
+                # but not running, there is no sound either.
+                [ -e "$PULSE_UNIT" ] || [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/sandbox-pulse/native" ] \
                     || [ "${MICROVM:-0}" = 1 ] \
                     || case "${SEPARATE_UID:-${SANDBOX_SEPARATE_UID:-0}}" in
                            1|systemd) ;;
@@ -4510,19 +4517,27 @@ fi
 # clients look, and no PipeWire socket at all -- that one would get around it.
 # SDL, OpenAL, Wine and Chromium all fall back to Pulse; a game that talks to
 # ALSA and nothing else stays silent, ALSA's default here going through the
-# PipeWire socket. Without that server, the desktop's own sockets as before,
-# which carry recording and module loading as well as playback.
+# PipeWire socket. Where that server was never set up, the desktop's own
+# sockets, which carry recording and module loading as well as playback. Where
+# it was, and is not running, no sound: whoever set it up chose against those.
 SANDBOX_PULSE="$RT/sandbox-pulse/native"
+PULSE_HINT="./install.sh --restrict-audio sets one up"
+[ ! -e "$PULSE_UNIT" ] || PULSE_HINT="it is set up but not running: systemctl --user restart sandbox-pulse"
 if [ -S "$SANDBOX_PULSE" ]; then
     AUDIO_ARGS=( --ro-bind "$SANDBOX_PULSE" "$RT/pulse/native"
         --setenv PULSE_SERVER "unix:$RT/pulse/native" )
+elif [ -e "$PULSE_UNIT" ]; then
+    AUDIO_ARGS=()
+    [ "$SEPARATE_UID" != 0 ] || [ "$MICROVM" = 1 ] || {     # those say so themselves
+    echo "sandbox-game: warning: no playback-only sound server, so no sound" >&2
+    echo "                       ($PULSE_HINT)" >&2; }
 else
     [ "$SEPARATE_UID" != 0 ] || [ "$MICROVM" = 1 ] || ! required audio || {
         echo "sandbox-game: not starting $NAME: it requires playback-only sound, and there is no sandbox sound server" >&2
         exit 1; }
     [ "$SEPARATE_UID" != 0 ] || [ "$MICROVM" = 1 ] || {     # it gets none of these then
     echo "sandbox-game: warning: no playback-only sound server; the game can record and load sound server modules" >&2
-    echo "                       (./install.sh --restrict-audio sets one up)" >&2; }
+    echo "                       ($PULSE_HINT)" >&2; }
     if [ "$MICROVM" = 0 ]; then
         runtime_socket "$RT/pipewire-0" || exit 1
         PIPEWIRE_BIND="$SOCKET_BIND"
@@ -5635,7 +5650,7 @@ if [ "$MICROVM" = 1 ]; then
         MVM_CMD+=( --pulse-socket "$SANDBOX_PULSE" )
     else
         echo "sandbox-game: warning: no playback-only sound server, so no sound under --microvm" >&2
-        echo "                       (./install.sh --restrict-audio sets one up)" >&2
+        echo "                       ($PULSE_HINT)" >&2
     fi
     if [ -n "${DISCORD_LISTEN:-}" ] && [ -S "$DISCORD_LISTEN" ]; then
         MVM_CMD+=( --discord-socket "$DISCORD_LISTEN" )
@@ -5839,7 +5854,7 @@ if [ "$SEPARATE_UID" = 1 ]; then
     if [ ! -S "$SANDBOX_PULSE" ]; then
         AUDIO_ARGS=()
         echo "sandbox-game: warning: no playback-only sound server, so no sound under SANDBOX_SEPARATE_UID" >&2
-        echo "                       (./install.sh --restrict-audio sets one up)" >&2
+        echo "                       ($PULSE_HINT)" >&2
     fi
     UID_WRAP=( "$(command -v python3)" -I "$UIDHELPER" launch "$CAP" -- )
     RECLAIMED=0                       # handed over again at launch
@@ -5853,7 +5868,7 @@ elif [ "$SEPARATE_UID" = systemd ]; then
     if [ ! -S "$SANDBOX_PULSE" ]; then
         AUDIO_ARGS=()
         echo "sandbox-game: warning: no playback-only sound server, so no sound under SANDBOX_SEPARATE_UID" >&2
-        echo "                       (./install.sh --restrict-audio sets one up)" >&2
+        echo "                       ($PULSE_HINT)" >&2
     fi
     RENDER_COPIES="/run/sandboxgame/render/$(id -u)"
     GPU_ARGS=(); NO_GPU=0

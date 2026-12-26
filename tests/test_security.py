@@ -4545,6 +4545,23 @@ main().catch((error) => { console.error(error); process.exit(1); });
         filtered = load_seccomp().socketcall_closable() or os.uname().machine != "x86_64"
         self.assertEqual(marks["seccomp"], "ok" if filtered else "--")
 
+    def test_a_stopped_sound_server_means_silence(self):
+        # Set up, it is there to keep games off the desktop's own sockets:
+        # one that crashed must not hand those back.
+        def sound(args):
+            return [a for a in args if "pulse" in a.lower() or "pipewire" in a.lower()]
+        self.assertTrue(sound(self.recorded_args()))
+        service = self.home / ".config/systemd/user/sandbox-pulse.service"
+        service.parent.mkdir(parents=True)
+        service.write_text("")
+        self.assertEqual(sound(self.recorded_args()), [])
+        result = self.cli("--headless", self.game, "/bin/true")
+        self.assertIn("no playback-only sound server, so no sound", result.stderr)
+        self.assertIn("systemctl --user restart sandbox-pulse", result.stderr)
+        # No sound is no recording either.
+        self.cli("--headless", "--require=audio", self.game, "/bin/true")
+        self.assertRegex(self.cli("--check", check=False).stdout, r"!!\s+sound\s+the playback-only server is not running")
+
     def test_check_reports_the_pipewire_version_for_restricted_audio(self):
         (self.runtime / "sandbox-pulse").mkdir()
         listener = socket.socket(socket.AF_UNIX)
