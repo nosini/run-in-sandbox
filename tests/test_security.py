@@ -5870,6 +5870,13 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         got = self.run_guest("python3 -c 'import ctypes; c = ctypes.CDLL(None, use_errno=True); "
                              "c.syscall(467, -1, None, 0, None, 0); print(ctypes.get_errno())'")
         self.assertEqual(int(got.stdout), errno.ENOSYS)
+        # So the filter itself is asked, too.
+        for policy in ("denylist", "allowlist"):
+            program = subprocess.run([str(repo_path("sandbox-seccomp"))], capture_output=True, check=True,
+                                     env={**self.env, "SANDBOX_SECCOMP_POLICY": policy}).stdout
+            for arch in ((0xC000003E, 0x40000003) if os.uname().machine == "x86_64" else (0xC00000B7,)):
+                with self.subTest(policy=policy, arch=hex(arch)):
+                    self.assertEqual(verdict(program, arch, 467), 0x50000 | errno.ENOSYS)
 
     def test_installed_versions_are_not_listed(self):
         folders = [f for f in ("/usr/lib/sysimage", "/usr/lib/modules", "/usr/src")
@@ -8745,6 +8752,32 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         covered = {args[i + 2] for i, a in enumerate(args)
                    if a == "--ro-bind-try" and args[i + 1] == empty}
         self.assertEqual(present - covered, set())
+
+    def test_identifiers_no_test_machine_has_are_covered(self):
+        # The test above sees only what the machine it runs on has.
+        root = self.base / "machine"
+        files = [
+            "proc/bus/input/devices", "proc/config.gz", "proc/keys",
+            "sys/class/bluetooth/hci0/address", "sys/class/input/input7/uevent",
+            "sys/class/input/input7/phys", "sys/class/input/input7/uniq",
+            "sys/bus/hid/devices/0005:054C:0CE6.0001/uevent", "sys/class/leds/input7::capslock/trigger",
+            "sys/class/net/br0/address", "sys/class/net/br0/brforward",
+            "sys/class/net/br0/bridge/bridge_id", "sys/class/net/br0/bridge/root_id",
+            "sys/class/net/eth0/bonding_slave/perm_hwaddr", "sys/class/net/bond0/bonding/ad_partner_mac",
+            "sys/class/ieee80211/phy0/macaddress", "sys/class/power_supply/BAT0/serial_number",
+            "sys/class/power_supply/BAT0/uevent", "sys/class/drm/card0-DP-1/edid",
+            "sys/bus/thunderbolt/devices/0-1/unique_id", "sys/bus/scsi/devices/0:0:0:0/vpd_pg80",
+            "sys/bus/scsi/devices/0:0:0:0/vpd_pg83", "sys/bus/scsi/devices/0:0:0:0/vpd_pg89",
+            "sys/class/ata_device/dev1.0/id", "sys/block/dm-0/dm/uuid", "sys/block/dm-0/dm/name",
+            "sys/class/nvme/nvme0/serial", "sys/bus/usb/devices/1-1/serial"]
+        for name in files + ["sys/class/power_supply/BAT0/capacity", "sys/class/net/br0/mtu"]:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text("x\n")
+        code = "ID_FILES=()" + repo_path("sandbox-game").read_text().split("\nID_FILES=()", 1)[1].split("\nBATTERIES=()", 1)[0]
+        code = re.sub(r"(?<=[ (])/(proc|sys)/", rf"{root}/\1/", code)
+        covered = subprocess.run(["bash", "-euc", 'ID_ARGS=(); CAP=/cap\n' + code + '\nprintf "%s\\n" "${ID_ARGS[@]}"'],
+                                 capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual({p for p in covered if p.startswith(str(root))}, {str(root / f) for f in files})
 
     def test_only_the_batteries_of_wireless_devices_are_hidden(self):
         # Those are named after the device's address; a laptop's own is what

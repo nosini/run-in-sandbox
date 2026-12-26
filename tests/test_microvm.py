@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -1055,6 +1056,46 @@ class GuestAgentAndAttachTests(unittest.TestCase):
         self.assertIn("stopped stopme", stp.stdout)
         self.assertIsNotNone(dummy.wait(timeout=5.0))
         self.assertTrue((self.home / "game-sandboxes" / "stopme" / ".stopped").exists())
+
+    def test_a_paused_microvm_gets_to_end_as_it_should(self):
+        # The supervisor handles SIGTERM, which it cannot while it is frozen
+        # for want of disk space: --stop would kill it with its mounts in place.
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        if not os.path.exists(f"{runtime}/systemd/private"):
+            self.skipTest("no systemd user manager")
+        manager = {k: v for k, v in os.environ.items() if k != "DBUS_SESSION_BUS_ADDRESS"}
+        ready, ended = self.base / "ready", self.base / "ended"
+        unit = f"sandbox-game-paused-{os.getpid()}.scope"
+        supervisor = subprocess.Popen(
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", unit, "--",
+             sys.executable, "-c",
+             "import pathlib, signal, sys, time\n"
+             f"end = lambda *_: (pathlib.Path({str(ended)!r}).touch(), sys.exit(0))\n"
+             "signal.signal(signal.SIGTERM, end)\n"
+             f"pathlib.Path({str(ready)!r}).touch()\n"
+             "time.sleep(60)"], stdin=subprocess.DEVNULL, env=manager)
+        self.addCleanup(supervisor.wait)
+        self.addCleanup(supervisor.kill)
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if subprocess.run(["systemctl", "--user", "freeze", unit], env=manager,
+                          capture_output=True).returncode:
+            self.skipTest("no scope that can be frozen here")
+        self._write_record("paused", proc=supervisor)
+        # Its records are in a folder of the test's own; the manager is not.
+        bindir = self.base / "bin"
+        bindir.mkdir()
+        (bindir / "systemctl").write_text(
+            f"#!/bin/sh\nunset DBUS_SESSION_BUS_ADDRESS\nXDG_RUNTIME_DIR={runtime} "
+            f'exec {shutil.which("systemctl")} "$@"\n')
+        (bindir / "systemctl").chmod(0o755)
+        env = dict(self._env(), PATH=f"{bindir}:{os.environ['PATH']}")
+        stopped = subprocess.run([str(SANDBOX_GAME), "--stop", "paused"], env=env,
+                                 capture_output=True, text=True, timeout=20)
+        self.assertIn("stopped paused", stopped.stdout, stopped.stderr)
+        supervisor.wait(timeout=10)
+        self.assertTrue(ended.exists(), "it was killed before it could clean up")
 
     def test_scope_exec_blocks_signaling_and_ptracing_agent(self):
         probe = (
