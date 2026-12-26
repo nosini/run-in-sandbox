@@ -336,8 +336,10 @@ Key properties:
 
 - **Independent host confinement domains.** The VMM (`sandbox-vm`) and external
   `virgl_render_server` run in separate host `bwrap` + `sandbox-landlock`
-  domains (`--unix-connect-only`). The VMM never sees GPU render nodes,
-  PipeWire, or desktop sockets; the render server never sees `/dev/kvm`, game
+  domains (`--unix-connect-only`). The VMM never sees GPU render nodes or
+  PipeWire. Of the desktop's sockets it gets two, for the guest's windows and
+  sound: one display socket (gamescope's, where that is used) and the
+  playback-only sound server's. The render server never sees `/dev/kvm`, game
   files, Wine prefixes, or network interfaces.
 - **Venus-only `virtio-gpu` with startup verification.** VirGL and DRM native
   contexts are disabled, and a positive startup handshake confirms the external
