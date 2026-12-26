@@ -261,6 +261,8 @@ class ConfinementCommandTests(unittest.TestCase):
                 return mock.Mock()
 
             with mock.patch.object(SUPERVISOR.os.path, "exists", return_value=True), \
+                 mock.patch.object(SUPERVISOR.os.path, "isdir", return_value=True), \
+                 mock.patch.object(SUPERVISOR.os.path, "islink", return_value=False), \
                  mock.patch.object(SUPERVISOR.subprocess, "Popen", side_effect=fake_popen):
                 SUPERVISOR.start_confined_vmm(
                     ROOT, run_tmp / "sandbox-vm", run_tmp / "vmlinuz", run_tmp / "initramfs.cpio.gz",
@@ -286,6 +288,15 @@ class ConfinementCommandTests(unittest.TestCase):
                          "--die-with-parent", "--new-session", "--seccomp"):
                 self.assertIn(flag, bwrap_part)
             self.assertNotIn("/dev/dri", bwrap_part)
+            # What tells the installed versions is hidden from the VMM and
+            # from the guest, whose /usr is the second one.
+            line = " ".join(bwrap_part)
+            for usr in ("/usr", "/run/vm/root/usr"):
+                bound = line.index(f"--ro-bind /usr {usr} ")
+                for folder in ("lib/sysimage", "lib/modules", "src"):
+                    self.assertGreater(
+                        line.find(f"--tmpfs {usr}/{folder} --remount-ro {usr}/{folder}"), bound,
+                        f"{usr}/{folder}")
 
             # No Landlock --ro or --unix-connect path may sit under /tmp (where --rw /tmp would override it).
             for i in range(len(ll_part) - 1):

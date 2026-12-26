@@ -95,6 +95,17 @@ def proc_start_time(pid):
     return int(fields[19]) if len(fields) > 19 else None
 
 
+def usr_args(target="/usr"):
+    """bwrap's arguments for the host's /usr at TARGET, without what tells
+    which versions are installed here: the same folders sandbox-game hides."""
+    args = ["--ro-bind", "/usr", target]
+    for folder in ("lib/sysimage", "lib/modules", "src"):
+        path = f"/usr/{folder}"
+        if os.path.isdir(path) and not os.path.islink(path):
+            args += ["--tmpfs", f"{target}/{folder}", "--remount-ro", f"{target}/{folder}"]
+    return args
+
+
 def vm_records_dir():
     rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     return Path(rt) / "sandbox-vm"
@@ -695,7 +706,7 @@ def start_confined_render_server(repo_root, rs_sock_fd, cache_dir, seccomp_bpf,
         "--disable-userns",
         "--die-with-parent",
         "--new-session",
-        "--ro-bind", "/usr", "/usr",
+        *usr_args(),
         "--symlink", "usr/lib", "/lib",
         "--symlink", "usr/lib64", "/lib64",
         "--symlink", "usr/bin", "/bin",
@@ -818,7 +829,7 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
         "--disable-userns",
         "--die-with-parent",
         "--new-session",
-        "--ro-bind", "/usr", "/usr",
+        *usr_args(),
         "--symlink", "usr/lib", "/lib",
         "--symlink", "usr/lib64", "/lib64",
         "--symlink", "usr/bin", "/bin",
@@ -879,7 +890,9 @@ def start_confined_vmm(repo_root, vmm_bin, kernel_path, initramfs_path, stage_ro
         if rel in (".", "..") or rel.startswith("../") or os.path.isabs(rel):
             fail(f"invalid RO stage mount path: {stage_mount!r}", 2)
         vmm_stage_mount = f"{vmm_root}/{rel}"
-        bwrap_cmd += ["--ro-bind", host_path, vmm_stage_mount]
+        # What is mounted here is what the guest sees.
+        bwrap_cmd += (usr_args(vmm_stage_mount) if host_path == "/usr"
+                      else ["--ro-bind", host_path, vmm_stage_mount])
         ll_cmd += ["--ro", vmm_stage_mount]
 
     if rw_binds:
