@@ -91,6 +91,11 @@ SOL_TCP, TCP_ULP = 6, 31
 RLIMIT_CORE = 4
 INT = 0xFFFFFFFF        # the part of an int argument the kernel looks at
 CLONE_NEWUSER = 0x10000000
+# Requests any open file answers with the UUID or label of its filesystem, which
+# tell one machine from another: BTRFS_IOC_FS_INFO, _DEV_INFO, _GET_SUBVOL_INFO,
+# FS_IOC_GETFSLABEL, FS_IOC_GETFSUUID and FS_IOC_GETFSSYSFSPATH. ENOTTY is what
+# a filesystem without them says.
+IDENTITY_IOCTLS = (0x8400941F, 0xD000941E, 0x81F8943C, 0x81009431, 0x80111500, 0x80811501)
 UFFD_USER_MODE_ONLY = 1
 ARCH_X86_64, ARCH_X86 = 0xC000003E, 0x40000003
 ARCH_AARCH64, ARCH_ARM = 0xC00000B7, 0x40000028
@@ -288,6 +293,8 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False, nested=F
         rule(act(EPERM), "setrlimit", ArgCmp(0, CMP_MASKED_EQ, INT, RLIMIT_CORE))
         rule(act(EPERM), "prlimit64", ArgCmp(1, CMP_MASKED_EQ, INT, RLIMIT_CORE),
              ArgCmp(2, CMP_NE, 0, 0))
+    for request in IDENTITY_IOCTLS:
+        rule(act(errno.ENOTTY), "ioctl", ArgCmp(1, CMP_MASKED_EQ, INT, request))
     if compat and not families_filtered(lib):
         return ctx
     # libseccomp takes one comparison per argument, so no ranges: every family

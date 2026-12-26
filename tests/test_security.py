@@ -8273,7 +8273,9 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         import glob
         patterns = ("/sys/class/drm/card*-*/edid", "/sys/bus/thunderbolt/devices/*/unique_id",
                     "/sys/bus/scsi/devices/*/vpd_pg80", "/sys/bus/scsi/devices/*/vpd_pg83",
-                    "/sys/block/*/dm/uuid")
+                    "/sys/block/*/dm/uuid", "/sys/class/block/*/uevent", "/sys/class/input/input*/uevent",
+                    "/sys/bus/hid/devices/*/uevent", "/sys/class/leds/*/trigger", "/proc/keys",
+                    "/proc/bus/input/devices", "/sys/class/net/*/bridge/bridge_id")
         present = {os.path.realpath(f) for p in patterns for f in glob.glob(p)
                    if os.access(f, os.R_OK)}
         if not present:
@@ -8283,6 +8285,45 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         covered = {args[i + 2] for i, a in enumerate(args)
                    if a == "--ro-bind-try" and args[i + 1] == empty}
         self.assertEqual(present - covered, set())
+
+    def test_only_the_batteries_of_wireless_devices_are_hidden(self):
+        # Those are named after the device's address; a laptop's own is what
+        # SDL and Wine tell a game about.
+        sys_dir = self.base / "sys"
+        listed = sys_dir / "class/power_supply"
+        listed.mkdir(parents=True)
+        for name, device, scope in (("BAT0", "acpi", None), ("AC", "acpi", "System"),
+                                    ("hid-c0:ff:ee:12:34:56-battery", "bt", "Device")):
+            folder = sys_dir / "devices" / device / "power_supply" / name
+            folder.mkdir(parents=True)
+            if scope:
+                (folder / "scope").write_text(scope + "\n")
+            (listed / name).symlink_to(f"../../devices/{device}/power_supply/{name}")
+        code = "BATTERIES=()" + repo_path("sandbox-game").read_text().split("\nBATTERIES=()", 1)[1].split("\n\n", 1)[0]
+        run = lambda: subprocess.run(["bash", "-euc", "ID_ARGS=()\n" + code.replace("/sys/", f"{sys_dir}/")
+                                      + '\nprintf "%s\\n" "${ID_ARGS[@]}"'], capture_output=True, text=True,
+                                     check=True).stdout.split()
+        hidden = str(sys_dir / "devices/bt/power_supply")
+        self.assertEqual(run(), [
+            "--tmpfs", hidden, "--remount-ro", hidden, "--tmpfs", str(listed),
+            "--symlink", "../../devices/acpi/power_supply/AC", str(listed / "AC"),
+            "--symlink", "../../devices/acpi/power_supply/BAT0", str(listed / "BAT0"),
+            "--remount-ro", str(listed)])
+        (listed / "hid-c0:ff:ee:12:34:56-battery").unlink()
+        self.assertEqual(run(), [])
+
+    def test_the_filesystem_does_not_tell_its_uuid(self):
+        # Any open file answers these on btrfs, and some on ext4 and xfs too.
+        # With high bits set, which the kernel would drop, they are the same.
+        (self.game / "probe.py").write_text(
+            "import ctypes, os\n"
+            "libc, buf = ctypes.CDLL(None, use_errno=True), ctypes.create_string_buffer(8192)\n"
+            "fd = os.open(os.environ['HOME'], os.O_RDONLY)\n"
+            "for request in (0x8400941F, 0xD000941E, 0x81F8943C, 0x81009431, 0x80111500, 0x80811501, 0x18400941F):\n"
+            "    print(libc.syscall(%d, fd, ctypes.c_ulong(request), buf), ctypes.get_errno())\n"
+            % {"x86_64": 16}.get(os.uname().machine, 29))
+        got = self.run_guest("python3 /game/probe.py").stdout.split("\n")[:-1]
+        self.assertEqual(got, [f"-1 {errno.ENOTTY}"] * 7)
 
     def test_a_device_gone_by_the_start_does_not_fail_it(self):
         # bwrap cannot cover what is not there, in a /sys mounted read-only.

@@ -4994,9 +4994,18 @@ ID_ARGS+=( --ro-bind-data 8 /proc/sys/kernel/random/boot_id )
 # mounted nodev, where a device node will not open.
 # The kernel command line too, which tends to name the root filesystem by
 # UUID, and /proc/modules, the driver list /sys/module is hidden for.
+# The same values turn up in files about something else: a Bluetooth address
+# in the list of input devices, in the device events of a controller, mouse or
+# headset and in the triggers offered for a keyboard's LEDs; a partition's UUID
+# in its device event; a card's MAC address in the bridge it is part of; the
+# host name in the sound driver's status. The GPU's device events stay: Mesa
+# reads those.
 : > "$CAP/.empty"
 ID_FILES=()
-for f in /proc/cmdline /proc/modules \
+for f in /proc/cmdline /proc/modules /proc/keys /proc/bus/input/devices /proc/asound/oss/sndstat \
+         /sys/class/net/*/bridge/bridge_id /sys/class/net/*/bridge/root_id \
+         /sys/class/block/*/uevent /sys/class/input/input*/uevent \
+         /sys/bus/hid/devices/*/uevent /sys/class/leds/*/trigger \
          /sys/class/net/*/address /sys/class/ieee80211/*/macaddress \
          /sys/class/ieee80211/*/addresses /sys/class/bluetooth/*/address \
          /sys/class/input/*/uniq \
@@ -5024,6 +5033,23 @@ if [ "${#ID_FILES[@]}" -gt 0 ]; then
         ID_ARGS+=( --ro-bind-try "$CAP/.empty" "$target" )
     done < <(realpath -z -- "${ID_FILES[@]}" 2>/dev/null)
 fi
+# The battery of a wireless device has its address for a name, so its folder is
+# emptied, and left out of the list of them. The machine's own batteries stay:
+# SDL and Wine tell games from there whether it runs on one.
+BATTERIES=(); PERIPHERAL=0
+for f in /sys/class/power_supply/*; do
+    [ -L "$f" ] || continue
+    if [ "$(cat "$f/scope" 2>/dev/null)" != Device ]; then
+        BATTERIES+=( --symlink "$(readlink -- "$f")" "$f" )
+        continue
+    fi
+    PERIPHERAL=1
+    f="$(realpath -e -- "$f" 2>/dev/null)" && f="${f%/*}" || continue
+    [[ "$f" == /sys/devices/?*/power_supply ]] || continue
+    [[ " ${ID_ARGS[*]} " == *" --tmpfs $f "* ]] || ID_ARGS+=( --tmpfs "$f" --remount-ro "$f" )
+done
+[ "$PERIPHERAL" = 0 ] || ID_ARGS+=( --tmpfs /sys/class/power_supply "${BATTERIES[@]}"
+                                    --remount-ro /sys/class/power_supply )
 
 # ---- network ---------------------------------------------------------------
 # Off unless --net. With it, the sandbox keeps its own network namespace and

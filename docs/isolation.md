@@ -175,10 +175,23 @@ What `/proc`, `/sys` and `/etc` show leaves out what identifies the machine.
 Each game gets a `machine-id` of its own (which engines such as Unity turn into
 a device ID), stable across launches; the hostname is `localhost` and the boot
 ID is fresh every launch. MAC addresses, disk, NVMe, USB and battery serials,
-controller Bluetooth addresses, monitor EDIDs (which carry the monitor's serial
-number), Thunderbolt device IDs, LUKS and LVM volume UUIDs, the kernel command
-line (which tends to name the root filesystem by UUID) and the loaded module
-list read as empty. A sandbox made by a version without this keeps seeing the
+the Bluetooth addresses of controllers and other wireless devices, monitor EDIDs
+(which carry the monitor's serial number), Thunderbolt device IDs, partition
+UUIDs, LUKS and LVM volume UUIDs, the kernel command line (which tends to name
+the root filesystem by UUID) and the loaded module list read as empty. Batteries
+of wireless devices are left out, since those are named after the address, while
+a laptop's own stays visible. The filesystem does not answer when asked for its
+UUID or label.
+
+That list covers what is known, not everything. A wireless device's address is
+still in the names some links in `/sys/class/hwmon` and `/sys/class/wakeup` point
+to, and a device connected while a game runs is not covered until the next
+launch. `statfs()` gives a number derived from the filesystem's UUID on btrfs,
+`/proc/self/mountinfo` names the disk's volume and the folder of the sandbox, and
+the sound server tells its clients the real hostname. Names of network cards, USB
+devices and the mainboard are not hidden either.
+
+A sandbox made by a version without this keeps seeing the
 real machine-id, in case the game keyed its saves to it. To give it a fresh one,
 write 32 random hexadecimal digits into its `machine-id` file:
 
