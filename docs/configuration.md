@@ -143,6 +143,7 @@ with_proton=|auto|<install name>
 lan=0|1
 mac_vendor=0|1
 lan_allow=10.0.50.105:443, 192.168.1.0/24
+lan_block=203.0.113.7
 private_hosts=0|1
 ro_folders=/mnt/Games/Library:/home/user/Downloads/Games
 hosts=10.0.50.105 lobby.example.com login.example.com, 255.255.221.21 telemetry.example.com
@@ -214,7 +215,9 @@ overrides it. `save_slots` and `text_hook` apply only to RPG Maker MV/MZ games
 and default to `0`; see [Save slots and copying
 dialogue](engines.md#save-slots-and-copying-dialogue). `kawariki` applies only
 under mkxp-z; it defaults to `1` and does nothing when Kawariki is not
-installed. `lan` and `lan_allow` apply only with `net=1`. `hosts` and
+installed. `lan` and `lan_allow` apply only with `net=1`. `lan_block`, set
+by hand, names [further addresses to refuse](isolation.md#refusing-more-addresses)
+to every launch with internet, one from the command line included. `hosts` and
 `hosts_writable` apply only with `private_hosts=1`; commas separate the entries
 in `hosts`. `ro_folders` lists [folders the game can
 read](isolation.md#folders-a-game-can-read), separated by colons as in `PATH`; a

@@ -75,7 +75,7 @@ def vm_records_dir():
     return Path(rt) / "sandbox-vm"
 
 
-def build_host_net_policy(dns_addr, whole_lan, allowed_json):
+def build_host_net_policy(dns_addr, whole_lan, allowed_json, refused_json="[]"):
     """Build host-enforced IPv4/IPv6 ip-rule batches matching sandbox-game's NET_HELPER."""
     ip_bin = shutil.which("ip") or next(
         (p for p in ("/usr/sbin/ip", "/sbin/ip") if os.access(p, os.X_OK)),
@@ -111,6 +111,9 @@ def build_host_net_policy(dns_addr, whole_lan, allowed_json):
             host_addresses[own.version].append(str(own.ip))
             if link.get("link_type") == "ether" and not lan and scope != "link":
                 block[own.version].append(str(own.network))
+                # The home's other networks on public IPv6 addresses.
+                if own.version == 6 and own.network.prefixlen > 48:
+                    block[6].append(str(own.network.supernet(new_prefix=48)))
             if own.version == 6 and scope == "global":
                 has_v6 = True
     for ver in ((4, 6) if not lan else ()):
@@ -123,6 +126,8 @@ def build_host_net_policy(dns_addr, whole_lan, allowed_json):
             net = ipaddress.ip_network(r["dst"], strict=False)
             if net.prefixlen and "gateway" not in r:
                 block[ver].append(str(net))
+    for net in json.loads(refused_json or "[]"):
+        block[ipaddress.ip_network(net).version].append(net)
 
     dns_host = None
     try:
@@ -192,7 +197,8 @@ def _pid_matches_pasta(pid, pasta_bin):
 class HostPolicyNet:
     """Host-side policy netns (pasta + ip-rules) running passt --fd outside VMM netns."""
 
-    def __init__(self, run_tmp, pasta_bin, pasta_pidfile, dns_addr, whole_lan, allowed_json):
+    def __init__(self, run_tmp, pasta_bin, pasta_pidfile, dns_addr, whole_lan, allowed_json,
+                 refused_json="[]"):
         self.passt_proc = None
         self.owns_pidfile = not bool(pasta_pidfile)
         self.pasta_pidfile = Path(pasta_pidfile) if pasta_pidfile else (run_tmp / "pasta.pid")
@@ -209,7 +215,7 @@ class HostPolicyNet:
         self.pasta_bin = os.path.abspath(pasta_bin)
 
         ip_bin, self.has_v6, dns_args, batches = build_host_net_policy(
-            dns_addr, whole_lan, allowed_json
+            dns_addr, whole_lan, allowed_json, refused_json
         )
 
         passt_sock, self.vmm_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1304,6 +1310,8 @@ def main():
                    help="Allow LAN networks (host addresses remain blocked)")
     p.add_argument("--net-allow-lan", default="[]",
                    help="JSON array of [net, proto, ports] LAN allow rules")
+    p.add_argument("--net-block-lan", default="[]",
+                   help="JSON array of further networks to refuse")
     p.add_argument("--uid", type=int, default=1000)
     p.add_argument("--gid", type=int, default=1000)
     p.add_argument("--workdir", default="/")
@@ -1584,6 +1592,7 @@ def main():
             policy_net = HostPolicyNet(
                 run_tmp, args.net_pasta_bin, args.net_pasta_pidfile,
                 args.net_dns_addr, args.net_lan, args.net_allow_lan,
+                args.net_block_lan,
             )
             manifest += [
                 f"net_ip4={GUEST_NET_IP4}",

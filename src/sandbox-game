@@ -1975,7 +1975,16 @@ LAN_ENTRY = re.compile(r"(?:\[(?P<v6>[0-9a-f:.]+(?:/\d+)?)\]|(?P<v4>[0-9.]+(?:/\
 HOST_NAME = re.compile(r"[a-z0-9_](?:[a-z0-9_.-]*[a-z0-9_])?", re.I)
 kind, texts = sys.argv[1], sys.argv[2:]
 try:
-    if kind == "lan":
+    if kind == "block":
+        nets = []
+        for word in re.split(r"[\s,]+", " ".join(texts)):
+            try:
+                if word:
+                    nets.append(str(ipaddress.ip_network(word, strict=False)))
+            except ValueError:
+                raise ValueError(f"not an address or network: {word}") from None
+        json.dump(nets, sys.stdout)
+    elif kind == "lan":
         rules = []
         for word in re.split(r"[\s,]+", " ".join(texts)):
             if not word:
@@ -2009,7 +2018,8 @@ try:
                     raise ValueError(f"not a host name: {name}")
             print(address, *words[1:])
 except ValueError as error:
-    sys.exit(f"{'--allow-lan' if kind == 'lan' else '--add-host'}: {error}")
+    what = {"lan": "--allow-lan", "block": "sandbox-game: lan_block"}.get(kind, "--add-host")
+    sys.exit(f"{what}: {error}")
 PY
 LAN_RULES="[]"; HOSTS_LINES=""
 [ "${#LAN_ALLOW[@]}" = 0 ] || LAN_RULES="$(python3 -I -c "$PREF_CHECK" lan "${LAN_ALLOW[@]}")" || exit 1
@@ -2111,6 +2121,15 @@ valid_name "$NAME" || {
 # Saved protection choices override inherited environment variables before
 # backend selection, required-protection checks or filter compilation.
 security_prefs || exit 1
+
+# lan_block=: addresses refused under --net beside those worked out below, such
+# as the router's public one, which nothing here can tell from the internet.
+# Read here rather than passed as an option, so that it holds for a launch by
+# hand too; one that cannot be read stops the launch.
+LAN_BLOCK="[]"
+if [ "$NET" = 1 ]; then
+    LAN_BLOCK="$(python3 -I -c "$PREF_CHECK" block "$(cfg_get lan_block "")")" || exit 1
+fi
 
 # ---- Ren'Py released for Windows only --------------------------------------
 # The SDK is found first: the Wayland check below reads its runtime.
@@ -5145,7 +5164,7 @@ read -r -d '' NET_HELPER <<'EOF' || true
 import ctypes, fcntl, ipaddress, json, os, shutil, subprocess, sys
 NS_GET_USERNS, NS_GET_PARENT = 0xB701, 0xB702
 CLONE_NEWUSER, CLONE_NEWNET = 0x10000000, 0x40000000
-pid, dns, pidfile, pasta, mac, whole_lan, allowed = sys.argv[1:]
+pid, dns, pidfile, pasta, mac, whole_lan, allowed, refused = sys.argv[1:]
 ip = shutil.which("ip") or next(p for p in ("/usr/sbin/ip", "/sbin/ip")
                                 if os.access(p, os.X_OK))
 # Private, shared and link-local space, IPv6's private fc00::/7 included,
@@ -5155,8 +5174,12 @@ ip = shutil.which("ip") or next(p for p in ("/usr/sbin/ip", "/sbin/ip")
 # own address on a tunnel (a VPN, a proxy in tun mode): what lies behind one
 # is the internet. A fake-IP proxy whose IPv6 range is in fc00::/7 needs that
 # range let through with --allow-lan.
+# IPv6 has no private ranges to go by when a home's networks all have public
+# addresses. A provider hands out a /48 or less, so the whole /48 around each
+# card's address is refused, which takes in the home's other networks (VLANs).
 # Multicast and broadcast too, which go out to the LAN for discovery.
-# --lan keeps only this machine's own addresses refused.
+# --lan keeps only this machine's own addresses refused, and those the
+# preferences name (lan_block=).
 lan = whole_lan == "1"
 block = {4: ["0.0.0.0/8"] + ([] if lan else [
              "10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12",
@@ -5183,6 +5206,8 @@ for link in json.loads(out):
         host_addresses[own.version].append(str(own.ip))
         if link.get("link_type") == "ether" and not lan and scope != "link":
             block[own.version].append(str(own.network))
+            if own.version == 6 and own.network.prefixlen > 48:
+                block[6].append(str(own.network.supernet(new_prefix=48)))
         # Only a global IPv6 address means the host has IPv6 to carry: every
         # IPv4-only host still has fe80:: link-local addresses.
         if own.version == 6 and scope == "global":
@@ -5201,6 +5226,8 @@ for ver in (4, 6) if not lan else ():
         net = ipaddress.ip_network(r["dst"], strict=False)
         if net.prefixlen and "gateway" not in r:
             block[ver].append(str(net))
+for net in json.loads(refused):
+    block[ipaddress.ip_network(net).version].append(net)
 
 # pasta sends what reaches its --dns-forward address to the first IPv4
 # nameserver of the resolv.conf it starts with, unless --dns-host names one.
@@ -5427,6 +5454,7 @@ if [ "$MICROVM" = 1 ]; then
             --net-pasta-pidfile "$PASTA_PID"
             --net-dns-addr "$DNS_ADDR"
             --net-allow-lan "$LAN_RULES"
+            --net-block-lan "$LAN_BLOCK"
         )
         [ "$LAN_ALL" = 0 ] || MVM_CMD+=( --net-lan )
     fi
@@ -5675,7 +5703,7 @@ elif [ "$SEPARATE_UID" = systemd ]; then
     MANAGED_NET=()
     if [ "$NET" = 1 ]; then
         NET_SPEC="$(python3 -I -c "$NET_HELPER" "" "$DNS_ADDR" "" "$PASTA_BIN" "$MAC" \
-                    "$LAN_ALL" "$LAN_RULES" 18>&-)" || {
+                    "$LAN_ALL" "$LAN_RULES" "$LAN_BLOCK" 18>&-)" || {
             echo "could not work out the sandbox's network rules; not starting the game" >&2; exit 1; }
         MANAGED_NET=( --net "$NET_SPEC" )
         for ((i = 0; i < ${#NET_ARGS[@]}; i++)); do
@@ -6476,7 +6504,7 @@ else
     CHILD="$(grep -o '"child-pid": *[0-9]*' <&12 | grep -o '[0-9]*$' || true)"
     exec 12<&-
     if [ -n "$CHILD" ] && python3 -I -c "$NET_HELPER" "$CHILD" "$DNS_ADDR" "$PASTA_PID" "$PASTA_BIN" \
-                                    "$MAC" "$LAN_ALL" "$LAN_RULES" 18>&-; then
+                                    "$MAC" "$LAN_ALL" "$LAN_RULES" "$LAN_BLOCK" 18>&-; then
         # Verify $BW (bwrap or server.py) is still alive and not a zombie
         # before unblocking $CHILD: if the render server died during network
         # setup, server.py may have exited while $CHILD still holds fd 11.

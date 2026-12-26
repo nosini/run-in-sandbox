@@ -491,11 +491,16 @@ class SupervisorHelperTests(unittest.TestCase):
             self.assertIn("rule add priority 94 to 2001:db8::50 prohibit", v6)
             self.assertIn("rule add priority 95 to 2001:db8::10/128 ipproto udp dport 5353 lookup main", v6)
             self.assertIn("rule add priority 100 to fc00::/7 prohibit", v6)
+            # The home's other networks, on public addresses.
+            self.assertIn("rule add priority 100 to 2001:db8::/48 prohibit", v6)
 
             # Even with whole_lan=True, host IPs remain prohibited at priority 94.
             _ip2, _v6, _dns2, batches_lan = SUPERVISOR.build_host_net_policy(
                 "169.254.1.1", whole_lan=True, allowed_json="[]",
+                refused_json='["203.0.113.7/32"]',
             )
+            self.assertIn("rule add priority 100 to 203.0.113.7/32 prohibit", batches_lan[4])
+            self.assertNotIn("rule add priority 100 to 2001:db8::/48 prohibit", batches_lan[6])
             self.assertIn("rule add priority 94 to 192.168.1.50 prohibit", batches_lan[4])
             self.assertIn("rule add priority 94 to 2001:db8::50 prohibit", batches_lan[6])
 

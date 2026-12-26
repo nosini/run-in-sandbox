@@ -206,9 +206,12 @@ LAN](#letting-a-game-reach-the-lan):
   private (`fc00::/7`) and link-local space, multicast and broadcast, every
   address this machine has, and the whole network behind each network card, IPv6
   prefixes included: each card's own networks and those it has a route to
-  directly. So neither the LAN, the router's admin page nor a service listening
-  on this machine is reachable. The game cannot lift them: they sit in a
-  namespace it has no privileges over. Tunnels (a VPN, a proxy in tun mode such
+  directly. Around each card's public IPv6 address the whole `/48` is refused,
+  the most a provider hands out to one home, so that other networks of the home
+  (VLANs) are covered too. So neither the LAN, the router at its LAN address nor
+  a service listening on this machine is reachable; the router's public address
+  needs [naming](#refusing-more-addresses). The game cannot lift the rules: they sit in
+  a namespace it has no privileges over. Tunnels (a VPN, a proxy in tun mode such
   as mihomo) are left open beyond this machine's own address on them, since what
   lies behind one is the internet. A fake-IP proxy that hands out private IPv6
   addresses for ordinary sites (mihomo's `fake-ip-range6`) needs that range let
@@ -250,6 +253,32 @@ Off by default, and like the list it only applies with the internet on.
 
 Neither reaches this machine itself, even by name. Its interface addresses
 stay blocked even when an allowed address or network includes them.
+
+### Refusing more addresses
+
+Most routers answer their own network on their public address as well, admin page
+included, and nothing on this machine tells that address from the rest of the
+internet. `lan_block` in the [preferences files](configuration.md#preferences-files)
+names addresses and networks to refuse besides the ones above:
+
+```ini
+lan_block=203.0.113.7, 2001:db8:ffff::/64
+```
+
+In `defaults` it holds for every game with internet, however it is started; a
+game's own file can replace the list. It stays in force with **The whole LAN
+too**, while **LAN addresses allowed anyway** goes before it. An entry that is
+not an address or a network stops the launch. A public address that changes has
+to be updated here; closing the router's admin page to its own network, where the
+router can, needs no upkeep and protects against every other program too.
+
+The addresses are read when a game starts. A network joined while it runs, such
+as another Wi-Fi network, is refused only as far as the private ranges and the
+rules already made cover it.
+
+The `/48` can also hold other customers of the same provider. A game cannot
+reach those over IPv6, which only matters to one that connects players directly;
+`--allow-lan` opens an address in it.
 
 ### Private hosts file
 

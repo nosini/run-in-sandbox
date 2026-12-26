@@ -295,7 +295,8 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
             with self.subTest(whole_lan=whole_lan), \
                     mock.patch.object(sys, "argv", ["helper", "123", "169.254.1.1", "pidfile",
                                                     "pasta", "02:00:00:00:00:01", whole_lan,
-                                                    json.dumps(allowed)]), \
+                                                    json.dumps(allowed),
+                                                    json.dumps(["203.0.113.77/32"])]), \
                     mock.patch("shutil.which", return_value="ip"), \
                     mock.patch("os.open", return_value=31), \
                     mock.patch("fcntl.ioctl", return_value=32), \
@@ -323,8 +324,15 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
                 # Not the internet behind a router or a tunnel.
                 self.assertFalse({"1.1.1.1/32", "198.18.0.0/15"} & refused["-4"])
                 self.assertFalse({"2001:db8:4::/64", "fdfe:dcba:9876::/64"} & refused["-6"])
+                # What the preferences name (lan_block=) stays refused with --lan.
+                self.assertIn("203.0.113.77/32", refused["-4"])
+                if whole_lan == "0":
+                    # The /48 around each card's address: the home's other
+                    # networks. Not around a tunnel's, nor a link-local one.
+                    self.assertEqual({r for r in refused["-6"] if r.endswith("/48")},
+                                     {"2001:db8:1::/48", "2001:db8:2::/48", "2001:db8:3::/48"})
                 if whole_lan == "1":
-                    self.assertEqual(refused, {"-4": {"0.0.0.0/8"}, "-6": set()})
+                    self.assertEqual(refused, {"-4": {"0.0.0.0/8", "203.0.113.77/32"}, "-6": set()})
 
 
     def test_host_link_and_site_addresses_stay_refused_under_lan(self):
@@ -340,7 +348,7 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0)
             out = io.StringIO()
             with mock.patch.object(sys, "argv", ["helper", "", "169.254.1.1", "", "pasta",
-                                                 "02:00:00:00:00:01", lan, "[]"]), \
+                                                 "02:00:00:00:00:01", lan, "[]", "[]"]), \
                     mock.patch("shutil.which", return_value="ip"), \
                     mock.patch("subprocess.run", side_effect=fake), \
                     contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
@@ -397,7 +405,7 @@ class RuntimeAndNetworkPolicyTests(unittest.TestCase):
             out = io.StringIO()
             with self.subTest(resolv=resolv), \
                     mock.patch.object(sys, "argv", ["helper", "", "169.254.1.1", "", "pasta",
-                                                    "02:00:00:00:00:01", "0", "[]"]), \
+                                                    "02:00:00:00:00:01", "0", "[]", "[]"]), \
                     mock.patch("shutil.which", return_value="ip"), \
                     mock.patch("builtins.open", side_effect=fake_open), \
                     mock.patch("subprocess.run", side_effect=run), \
@@ -4473,6 +4481,13 @@ main().catch((error) => { console.error(error); process.exit(1); });
         self.assertEqual(self.run_guest(probe).stdout.strip(), "unset")
         self.assertEqual(self.run_guest(probe, "--with-proton", "--env", "WINEDLLPATH=/game/dlls").stdout.strip(),
                          "/game/dlls")
+
+    def test_an_unreadable_lan_block_stops_only_a_launch_with_network(self):
+        self.save_prefs(None, "lan_block=203.0.113.7 router.example\n")
+        result = self.cli("--headless", "--net", self.game, "/bin/true", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lan_block: not an address or network: router.example", result.stderr)
+        self.cli("--headless", self.game, "/bin/true")
 
     def test_lan_allowances_need_the_internet(self):
         for option in (["--lan"], ["--allow-lan", "10.0.50.105"]):
