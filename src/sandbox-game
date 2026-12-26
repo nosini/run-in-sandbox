@@ -1525,7 +1525,7 @@ check_host() {
     # Saved requirements, by game, as a launch would take them -- a game's own
     # file over the defaults -- and what of each this machine cannot meet.
     # What a launch's display or sound would contradict is said at launch.
-    local name file all key own_security filter_status inherited unmet_defaults=""
+    local name file all key own_security filter_status inherited unmet_defaults="not known"
     for file in "$CFGDIR/defaults" "$CFGDIR"/games/*; do
         [ -f "$file" ] || continue
         if [ "$file" = "$CFGDIR/defaults" ]; then name=""; else name="${file##*/}"; fi
@@ -1587,7 +1587,7 @@ check_host() {
                 fi
             done
             [ -n "$name" ] || unmet_defaults="$out"
-            if [ "$inherited" = 1 ] && { [ -z "$out" ] || [ "$out" = "$unmet_defaults" ]; }; then
+            if [ "$inherited" = 1 ] && [ "$out" = "$unmet_defaults" ]; then
                 continue
             elif [ -z "$out" ]; then
                 _check_line ok require "${name:-defaults}: $R_REQUIRE"

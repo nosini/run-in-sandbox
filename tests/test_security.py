@@ -6377,6 +6377,15 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertRegex(out, r"(ok|!!)\s+require\s+defaults: landlock")
         self.assertRegex(out, r"!!\s+require\s+needs-sound: audio; cannot launch here: audio: no playback-only")
         self.assertNotIn("inherits", out)
+        # But for a game that can start where the defaults cannot, or where
+        # their own line could not be worked out.
+        self.save_prefs(None, "net=1\nrequire=offline\n")
+        out = self.cli("--check", check=False).stdout
+        self.assertRegex(out, r"!!\s+require\s+defaults: offline; cannot launch here")
+        self.assertRegex(out, r"ok\s+require\s+inherits: offline")
+        self.save_prefs(None, "isolation=venus\nrequire=offline\n")
+        self.save_prefs("chooses", "isolation=bwrap\n")
+        self.assertRegex(self.cli("--check", check=False).stdout, r"ok\s+require\s+chooses: offline")
         # Nor for what the defaults' line says already.
         self.save_prefs(None, "require=audio\n")
         out = self.cli("--check", check=False).stdout
