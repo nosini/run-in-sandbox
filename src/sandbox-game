@@ -2083,6 +2083,8 @@ try:
         nets = []
         for word in re.split(r"[\s,]+", " ".join(texts)):
             try:
+                if "%" in word:                 # a card's name, which no rule takes
+                    raise ValueError
                 if word:
                     nets.append(str(ipaddress.ip_network(word, strict=False)))
             except ValueError:

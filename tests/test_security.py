@@ -4585,6 +4585,9 @@ main().catch((error) => { console.error(error); process.exit(1); });
         result = self.cli("--headless", "--net", self.game, "/bin/true", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("lan_block: not an address or network: router.example", result.stderr)
+        self.save_prefs(None, "lan_block=fe80::1%eth0\n")
+        result = self.cli("--headless", "--net", self.game, "/bin/true", check=False)
+        self.assertIn("lan_block: not an address or network: fe80::1%eth0", result.stderr)
         self.cli("--headless", self.game, "/bin/true")
 
     def test_lan_allowances_need_the_internet(self):
