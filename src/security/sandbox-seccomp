@@ -122,8 +122,8 @@ BLOCK = {
         # seccomp cannot see into clone3's struct, so it cannot check for
         # CLONE_NEWUSER there; glibc falls back to clone, which it can.
         "clone3",
-        "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount", "fspick",
-        "mount_setattr",
+        "open_tree", "open_tree_attr", "move_mount", "fsopen", "fsconfig",
+        "fsmount", "fspick", "mount_setattr",
         "io_uring_setup", "io_uring_enter", "io_uring_register",
     ],
 }

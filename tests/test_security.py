@@ -5386,6 +5386,16 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         seen = self.cli("--headless", played, "/bin/cat", "/etc/machine-id").stdout.strip()
         self.assertEqual(seen, read("/etc/machine-id"))
 
+    def test_newer_mount_calls_are_refused_too(self):
+        # open_tree_attr is 467 everywhere; bad arguments, so allowed it would
+        # say EBADF or EINVAL. A kernel without it says ENOSYS by itself.
+        lib = load_seccomp().load_lib()
+        if lib.seccomp_syscall_resolve_name(b"open_tree_attr") == -1:
+            self.skipTest("this libseccomp does not know open_tree_attr")
+        got = self.run_guest("python3 -c 'import ctypes; c = ctypes.CDLL(None, use_errno=True); "
+                             "c.syscall(467, -1, None, 0, None, 0); print(ctypes.get_errno())'")
+        self.assertEqual(int(got.stdout), errno.ENOSYS)
+
     def etc_keep(self):
         """The top-level names sandbox-game takes from the host's /etc."""
         text = (repo_path("sandbox-game")).read_text()
