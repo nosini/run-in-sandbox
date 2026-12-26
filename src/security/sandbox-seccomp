@@ -300,13 +300,15 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False, nested=F
     # libseccomp takes one comparison per argument, so no ranges: every family
     # below the highest allowed one by itself, and then everything above it.
     # 64-bit values with high bits set, which the kernel would cut down to an
-    # int, compare above it too.
-    for name in ("socket", "socketpair"):
-        for family in range(max(socket_families)):
-            if family not in socket_families:
+    # int, compare above it too. Pairs exist of AF_UNIX sockets alone, but asked
+    # for others the kernel makes both, loading their protocol's code, before it
+    # says so.
+    for name, families in (("socket", socket_families), ("socketpair", (AF_UNIX,))):
+        for family in range(max(families)):
+            if family not in families:
                 rule(act(EAFNOSUPPORT), name, ArgCmp(0, CMP_EQ, family, 0))
         rule(act(EAFNOSUPPORT), name,
-             ArgCmp(0, CMP_GE, max(socket_families) + 1, 0))
+             ArgCmp(0, CMP_GE, max(families) + 1, 0))
     for family, protocols in ((AF_INET, IP_PROTOCOLS), (AF_INET6, IP_PROTOCOLS),
                               (AF_NETLINK, NETLINK_PROTOCOLS)):
         if family not in socket_families:

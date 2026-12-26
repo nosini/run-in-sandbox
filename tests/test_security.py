@@ -220,6 +220,13 @@ got = {name: call(SOCKET, *args) for name, args in {
     "high": (INET, STREAM, 1 << 32 | 132),
     "xfrm": (NETLINK, RAW, 6), "iscsi": (NETLINK, RAW, 8), "netfilter": (NETLINK, RAW, 12),
     "generic": (NETLINK, RAW, 16), "crypto": (NETLINK, RAW, 21)}.items()}
+# The kernel makes both sockets before it says that it has no such pairs.
+SOCKETPAIR = {"x86_64": 53, "aarch64": 199}[os.uname().machine]
+pair = (ctypes.c_int * 2)()
+for label, args in {"pair-tcp": (INET, STREAM, 0), "pair-unknown": (INET, STREAM, 254),
+                    "pair-sctp": (INET6, STREAM, 132), "pair-crypto": (NETLINK, RAW, 21),
+                    "pair-unix": (1, STREAM, 0)}.items():
+    got[label] = call(SOCKETPAIR, *args, ctypes.addressof(pair))
 tcp = socket.socket()
 name = ctypes.create_string_buffer(b"tls")
 for label, level in (("tls", 6), ("tls-high", 1 << 32 | 6)):
@@ -1494,6 +1501,9 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
                 self.assertNotEqual(got.pop("ping"), errno.EPROTONOSUPPORT)
                 for name in ("tls", "tls-high"):
                     self.assertEqual(got.pop(name), errno.ENOPROTOOPT, name)
+                self.assertEqual(got.pop("pair-unix"), 0)
+                for name in ("pair-tcp", "pair-unknown", "pair-sctp", "pair-crypto"):
+                    self.assertEqual(got.pop(name), errno.EAFNOSUPPORT, name)
                 self.assertEqual(got, dict.fromkeys(got, errno.EPROTONOSUPPORT))
                 self.assertIn("sctp", got)
 
