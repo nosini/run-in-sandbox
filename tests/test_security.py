@@ -139,6 +139,29 @@ def load_seccomp():
     return module
 
 
+def verdict(program, arch, number, *args):
+    """What the exported seccomp filter PROGRAM answers to a system call: a
+    classic BPF machine with the instructions libseccomp uses."""
+    data = struct.pack("<iIQ6Q", number, arch, 0, *args, *[0] * (6 - len(args)))
+    insns, at, a = list(struct.iter_unpack("<HBBI", program)), 0, 0
+    jumps = {0x15: lambda k: a == k, 0x25: lambda k: a > k, 0x35: lambda k: a >= k, 0x45: lambda k: a & k}
+    while True:
+        code, yes, no, k = insns[at]
+        at += 1
+        if code == 0x20:
+            a, = struct.unpack_from("<I", data, k)
+        elif code == 0x54:
+            a &= k
+        elif code == 0x05:
+            at += k
+        elif code in jumps:
+            at += yes if jumps[code](k) else no
+        elif code == 0x06:
+            return k
+        else:
+            raise ValueError(f"BPF instruction {code:#x}")
+
+
 SOCKET_PROBE = r"""
 import ctypes, errno, mmap, os, socket, sys
 
@@ -8329,17 +8352,29 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.assertEqual(run(), [])
 
     def test_the_filesystem_does_not_tell_its_uuid(self):
-        # Any open file answers these on btrfs, and some on ext4 and xfs too.
+        # Any open file answers some of these on btrfs, ext4, xfs and FAT.
         # With high bits set, which the kernel would drop, they are the same.
         (self.game / "probe.py").write_text(
             "import ctypes, os\n"
             "libc, buf = ctypes.CDLL(None, use_errno=True), ctypes.create_string_buffer(8192)\n"
             "fd = os.open(os.environ['HOME'], os.O_RDONLY)\n"
-            "for request in (0x8400941F, 0xD000941E, 0x81F8943C, 0x81009431, 0x80111500, 0x80811501, 0x18400941F):\n"
+            "for request in (0x8400941F, 0xD000941E, 0x81F8943C, 0x81E8943C, 0x81009431, 0x80111500, 0x80811501, 0x18400941F):\n"
             "    print(libc.syscall(%d, fd, ctypes.c_ulong(request), buf), ctypes.get_errno())\n"
             % {"x86_64": 16}.get(os.uname().machine, 29))
         got = self.run_guest("python3 /game/probe.py").stdout.split("\n")[:-1]
-        self.assertEqual(got, [f"-1 {errno.ENOTTY}"] * 7)
+        self.assertEqual(got, [f"-1 {errno.ENOTTY}"] * 8)
+        # The filesystem here answers its own alone, so the filter is asked
+        # about the others: EXT4_IOC_GETFSUUID, FAT_IOCTL_GET_VOLUME_ID,
+        # XFS_IOC_FSGEOMETRY, _V4 and _V1, that last one as 32-bit code has it.
+        for policy in ("denylist", "allowlist"):
+            program = subprocess.run([str(repo_path("sandbox-seccomp"))], capture_output=True, check=True,
+                                     env={**self.env, "SANDBOX_SECCOMP_POLICY": policy}).stdout
+            tables = ((0xC000003E, 16), (0x40000003, 54)) if os.uname().machine == "x86_64" else ((0xC00000B7, 29),)
+            for arch, ioctl in tables:
+                for request in (0x8008662C, 0x80047213, 0x8100587E, 0x8070587C, 0x80705864, 0x806C5864):
+                    with self.subTest(policy=policy, arch=hex(arch), request=hex(request)):
+                        self.assertEqual(verdict(program, arch, ioctl, 3, request), 0x50000 | errno.ENOTTY)
+                self.assertEqual(verdict(program, arch, ioctl, 3, 0x5401), 0x7FFF0000)    # TCGETS
 
     def test_a_device_gone_by_the_start_does_not_fail_it(self):
         # bwrap cannot cover what is not there, in a /sys mounted read-only.

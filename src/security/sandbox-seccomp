@@ -93,9 +93,13 @@ INT = 0xFFFFFFFF        # the part of an int argument the kernel looks at
 CLONE_NEWUSER = 0x10000000
 # Requests any open file answers with the UUID or label of its filesystem, which
 # tell one machine from another: BTRFS_IOC_FS_INFO, _DEV_INFO, _GET_SUBVOL_INFO,
-# FS_IOC_GETFSLABEL, FS_IOC_GETFSUUID and FS_IOC_GETFSSYSFSPATH. ENOTTY is what
-# a filesystem without them says.
-IDENTITY_IOCTLS = (0x8400941F, 0xD000941E, 0x81F8943C, 0x81009431, 0x80111500, 0x80811501)
+# (the same as 32-bit programs number it), FS_IOC_GETFSLABEL, FS_IOC_GETFSUUID
+# and FS_IOC_GETFSSYSFSPATH; EXT4_IOC_GETFSUUID; FAT_IOCTL_GET_VOLUME_ID; and
+# XFS_IOC_FSGEOMETRY, _V4 and _V1 (that one numbered differently in 32-bit
+# programs too). ENOTTY is what a filesystem without them says.
+IDENTITY_IOCTLS = (0x8400941F, 0xD000941E, 0x81F8943C, 0x81E8943C, 0x81009431,
+                   0x80111500, 0x80811501, 0x8008662C, 0x80047213,
+                   0x8100587E, 0x8070587C, 0x80705864, 0x806C5864)
 UFFD_USER_MODE_ONLY = 1
 ARCH_X86_64, ARCH_X86 = 0xC000003E, 0x40000003
 ARCH_AARCH64, ARCH_ARM = 0xC00000B7, 0x40000028
