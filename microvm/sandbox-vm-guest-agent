@@ -326,7 +326,7 @@ def handle_request(conn, payload, windows=None):
             pass
         return
 
-    argv = req.get("argv")
+    argv = req.get("argv") if isinstance(req, dict) else None
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and "\x00" not in a for a in argv):
         try:
             send_frame(conn, MSG_ERROR, "invalid argv")
@@ -354,10 +354,17 @@ def handle_request(conn, payload, windows=None):
                 env[k] = v
 
     conn.settimeout(None)
-    if terminal:
-        _run_attached_pty(conn, argv, env, size)
-    else:
-        _run_attached_pipes(conn, argv, env)
+    try:
+        if terminal:
+            _run_attached_pty(conn, argv, env, size)
+        else:
+            _run_attached_pipes(conn, argv, env)
+    finally:
+        # Closing alone would leave the thread that reads from it waiting.
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 def _wait_status_code(rc):
@@ -583,7 +590,7 @@ def _run_attached_pipes(conn, argv, env):
                                 os.killpg(proc.pid, sig)
                             except OSError:
                                 proc.send_signal(sig)
-                    except (ValueError, TypeError, UnicodeDecodeError, OSError):
+                    except (ValueError, TypeError, UnicodeDecodeError, AttributeError, OSError):
                         pass
         except (OSError, ValueError):
             pass

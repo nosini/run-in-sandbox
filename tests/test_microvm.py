@@ -1035,6 +1035,40 @@ print("agent", *reaches({agent.pid}), "game", *reaches({game_pid}))
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
             self.assertEqual(r.returncode, status, r.stderr)
 
+    def test_malformed_attach_requests_end_nothing(self):
+        import threading
+        from importlib.machinery import SourceFileLoader
+        agent = SourceFileLoader("guest_agent_bad", str(AGENT_BIN)).load_module()
+
+        def session(*frames):
+            """What a session answers, whose client stays connected."""
+            ours, theirs = socket.socketpair()
+            before = set(threading.enumerate())
+            with ours, theirs:
+                theirs.settimeout(10)
+                for mtype, payload in frames:
+                    agent.send_frame(theirs, mtype, payload)
+                served = threading.Thread(target=agent.handle_attach_client, args=(ours,))
+                served.start()
+                answers = []
+                while not answers or answers[-1][0] not in (agent.MSG_EXIT, agent.MSG_ERROR):
+                    answers.append(agent.recv_frame(theirs))
+                served.join(5)
+                left = [t for t in set(threading.enumerate()) - before if t.join(2) or t.is_alive()]
+            return answers, left
+
+        for request in (b"[]", b"3", b'"x"', b"null"):
+            answers, _ = session((agent.MSG_REQ, request))
+            self.assertEqual(answers, [(agent.MSG_ERROR, b"invalid argv")])
+        for terminal in (False, True):
+            answers, left = session(
+                (agent.MSG_REQ, json.dumps({"argv": ["/bin/sh", "-c", "sleep 0.5; echo fine"],
+                                            "terminal": terminal}).encode()),
+                (agent.MSG_SIGNAL, b"[]"), (agent.MSG_SIGNAL, b"2"))
+            self.assertIn(b"fine", answers[0][1])
+            self.assertEqual(json.loads(answers[-1][1]), {"status": 0})
+            self.assertEqual(left, [], "the reader outlived the session")
+
     def test_attach_pipe_disconnect_kills_orphan_and_pty_bad_size(self):
         pidfile = self.base / "orphan.pid"
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
