@@ -552,12 +552,13 @@ class Preferences:
                 and "require" not in self.files["game"]
                 and self.values["require"] == requirements_value(self.files["all"].get("require", "")))
 
+    def chosen_security(self, key):
+        """What the files choose for this scope, or nothing: the environment's then."""
+        return self.values[key] or (self.saved_defaults[key] if self.scope == "game" else "")
+
     @property
     def effective_seccomp(self):
-        mode = self.values["seccomp"]
-        if not mode and self.scope == "game":
-            mode = self.saved_defaults["seccomp"]
-        return mode or self.host_seccomp
+        return self.chosen_security("seccomp") or self.host_seccomp
 
     def offers_default(self, key, scope=None):
         scope = self.security_scope if scope is None else scope
@@ -765,8 +766,14 @@ class Preferences:
         if self.require_controls and unknown and not self.requirements_inherited:
             return (f"Unknown required protection: {', '.join(unknown)}. "
                     "Correct it in the preferences file, or change a switch below to leave it out.")
-        if self.security_controls and "seccomp" in self.values["require"].split(",") and self.effective_seccomp == "log":
-            return "An enforced syscall filter is required; select Enforce instead of Log only."
+        required = self.values["require"].split(",")
+        if self.security_controls:
+            if {"seccomp", "allowlist"} & set(required) and self.effective_seccomp == "log":
+                return "An enforced syscall filter is required; select Enforce instead of Log only."
+            if "allowlist" in required and self.chosen_security("seccomp_policy") == "denylist":
+                return "The seccomp allowlist is required, but the denylist is selected."
+            if "separate-uid" in required and self.chosen_security("separate_uid") == "0":
+                return "A separate uid is required, but None is selected for its backend."
         if self.lan_allow_controls and lan_error(self.values["lan_allow"]):
             return lan_error(self.values["lan_allow"])
         if self.hosts_controls and hosts_error(self.values["hosts"]):
@@ -797,7 +804,6 @@ class Preferences:
                     return vm_memory_error(self.values.get("vm_memory", ""))
                 if vm_cpus_error(self.values.get("vm_cpus", "")):
                     return vm_cpus_error(self.values.get("vm_cpus", ""))
-        required = self.values["require"].split(",")
         if "microvm" in required and iso != "microvm":
             return "A microVM is required, which the chosen isolation does not give."
         if "virtual-gpu" in required and iso not in ("vtest", "microvm"):
@@ -808,7 +814,7 @@ class Preferences:
             return "A separate uid is required, which the microVM backend does not support."
         if "offline" in required and self.values.get("net") == "1":
             return "No network is required, but Internet is on."
-        if "private-display" in self.values["require"].split(",") and self.display in (
+        if "private-display" in required and self.display in (
                 "host-x11", "wayland", "wayland-x11"):
             return "A private display is required, which the chosen display does not give."
         if self.split_controls and any(c < " " or c == "\x7f" for c in self.values.get("x11_exe", "")):

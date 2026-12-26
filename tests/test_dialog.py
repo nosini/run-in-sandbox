@@ -1590,6 +1590,21 @@ class RequiredProtectionTests(unittest.TestCase):
                 self.assertRegex(Preferences({"values": {"require": require, **contradicts}}).error(), "required")
                 self.assertIsNone(Preferences({"values": {"require": require, **fits}}).error())
 
+    def test_a_required_filter_or_uid_must_be_the_chosen_one(self):
+        with patch.dict(os.environ, {"SANDBOX_SECCOMP": ""}):
+            for require, contradicts, fits in (
+                    ("allowlist", {"seccomp": "log"}, {"seccomp": "enforce"}),
+                    ("allowlist", {"seccomp_policy": "denylist"}, {"seccomp_policy": "allowlist"}),
+                    ("separate-uid", {"separate_uid": "0"}, {"separate_uid": "systemd"})):
+                for game, defaults in ((contradicts, {}), ({}, contradicts)):
+                    with self.subTest(require=require, game=game, defaults=defaults):
+                        def error(own):
+                            return Preferences({"security": {"game": {"require": require, **own}, "all": defaults}}).error()
+                        self.assertRegex(error(game), "required")
+                        self.assertIsNone(error(fits))
+                # Left to the environment, which this window may not share.
+                self.assertIsNone(Preferences({"security": {"game": {"require": require}, "all": {}}}).error())
+
     def test_a_private_display_requirement_contradicts_a_desktop_display(self):
         state = Preferences({"engine": "proton", "values": {"require": "private-display", "wayland": "1"}})
         self.assertIn("private display", state.error())
