@@ -153,14 +153,16 @@ def refused(family, kind=socket.SOCK_DGRAM, pair=False):
     return False
 
 
-def i386(nr, a, b, c, via_socketcall=False):
+def i386(nr, *args, socketcall=0):
     # Raw int 0x80 from 64-bit code, which the kernel takes as an i386
     # syscall; socketcall's argument block has to sit below 4 GiB (MAP_32BIT).
     page = mmap.mmap(-1, 4096, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | 0x40,
                      prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
     base = ctypes.addressof(ctypes.c_char.from_buffer(page))
-    ctypes.memmove(base + 2048, (ctypes.c_uint32 * 3)(a, b, c), 12)
-    regs = (102, 1, base + 2048, 0) if via_socketcall else (nr, a, b, c)
+    ctypes.memmove(base + 3072, b"tls", 4)
+    args = [base + 3072 if a is None else a for a in args]
+    ctypes.memmove(base + 2048, (ctypes.c_uint32 * len(args))(*args), 4 * len(args))
+    regs = (102, socketcall, base + 2048, 0) if socketcall else (nr, *args)
     code = b"\x53"                                     # push rbx
     for op, value in zip((0xB8, 0xBB, 0xB9, 0xBA), regs):  # mov eax/ebx/ecx/edx
         code += bytes([op]) + value.to_bytes(4, "little")
@@ -188,8 +190,10 @@ else:
     SEQPACKET = 5
     print(i386(359, socket.AF_UNIX, socket.SOCK_STREAM, 0),
           i386(359, AF_ALG, SEQPACKET, 0),
-          i386(359, socket.AF_UNIX, socket.SOCK_STREAM, 0, via_socketcall=True),
-          i386(359, AF_ALG, SEQPACKET, 0, via_socketcall=True))
+          i386(0, socket.AF_UNIX, socket.SOCK_STREAM, 0, socketcall=1),
+          i386(0, AF_ALG, SEQPACKET, 0, socketcall=1),
+          # Kernel TLS (TCP_ULP) for a TCP socket; None is the address of "tls".
+          i386(0, socket.socket().detach(), 6, 31, None, 3, socketcall=14))
 """
 
 
@@ -1480,9 +1484,10 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
         self.assertEqual(lines[1], "high bits refused; socketpair tipc refused")
         if on_x86:
             # Direct i386 socket() sees the family; socketcall() cannot.
-            fd, alg, via_socketcall, alg_via_socketcall = map(int, lines[2].split())
+            fd, alg, via_socketcall, alg_via_socketcall, tls = map(int, lines[2].split())
             self.assertGreaterEqual(fd, 0)
             self.assertEqual((alg, via_socketcall, alg_via_socketcall), (-97, -97, -97))
+            self.assertEqual(tls, -errno.ENOPROTOOPT)
 
     def test_only_ordinary_socket_protocols(self):
         # Within the families above: the protocols games speak, and none of

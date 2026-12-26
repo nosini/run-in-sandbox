@@ -544,7 +544,7 @@ reason: over IP only TCP, UDP and ping, over netlink only routing and device
 events. SCTP, MPTCP, SMC, L2TP and the other netlink protocols fail with
 `EPROTONOSUPPORT`, which programs that try MPTCP first take as the sign to use
 TCP. Kernel TLS and other add-ons to a TCP connection (`TCP_ULP`) are refused
-too; 32-bit code can still ask for those through `socketcall()`.
+too.
 
 ### When a game breaks
 

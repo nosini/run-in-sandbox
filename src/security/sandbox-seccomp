@@ -83,7 +83,7 @@ AF_UNIX, AF_INET, AF_INET6, AF_NETLINK = 1, 2, 10, 16
 SOCKET_FAMILIES = (AF_UNIX, AF_INET, AF_INET6, AF_NETLINK)
 VENUS_SOCKET_FAMILIES = (AF_UNIX, AF_NETLINK)
 NESTED_SOCKET_FAMILIES = (AF_UNIX, AF_NETLINK)
-SYS_SOCKET, SYS_SOCKETPAIR = 1, 8       # socketcall()'s first argument
+SYS_SOCKET, SYS_SOCKETPAIR, SYS_SETSOCKOPT = 1, 8, 14   # socketcall()'s first argument
 IP_PROTOCOLS = (0, 1, 6, 17, 58)        # the type's default, ICMP, TCP, UDP, ICMPv6
 NETLINK_PROTOCOLS = (0, 15)             # NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT
 SOCK_TYPE_MASK, SOCK_SEQPACKET = 0xF, 5
@@ -332,6 +332,10 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False, nested=F
     if compat:
         for call in (SYS_SOCKET, SYS_SOCKETPAIR):
             rule(act(EAFNOSUPPORT), "socketcall", ArgCmp(0, CMP_EQ, call, 0))
+        # Its arguments are in memory, where no filter can look, so which option
+        # is asked for cannot be told: none, then. A glibc that makes sockets
+        # through the direct syscall sets their options through one as well.
+        rule(act(errno.ENOPROTOOPT), "socketcall", ArgCmp(0, CMP_EQ, SYS_SETSOCKOPT, 0))
     return ctx
 
 
