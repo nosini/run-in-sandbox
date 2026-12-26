@@ -392,7 +392,14 @@ def finish(status):
     """Exit as the game did."""
     if os.WIFSIGNALED(status):
         sig = os.WTERMSIG(status)
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        # The game may have dumped a core already; this process has none worth
+        # keeping. One byte, not 0, keeps the host's crash handler from being
+        # started as well (see sandbox-game). Under the game's filter this is
+        # refused, and the limit is that already.
+        try:
+            resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
+        except (OSError, ValueError):
+            pass
         # Also SIGPIPE and SIGXFSZ: ignored, they would not stop this process.
         reset_signals()
         os.kill(os.getpid(), sig)

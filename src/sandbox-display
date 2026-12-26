@@ -547,8 +547,12 @@ def main(argv):
         ).start()
         code = game.wait()
         if code < 0:
-            # The game has dumped its core already.
-            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            # No core of this process beside the game's. Refused under the
+            # game's filter, where the limit is one byte already.
+            try:
+                resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
+            except (OSError, ValueError):
+                pass
             if -code != signal.SIGKILL:
                 signal.signal(-code, signal.SIG_DFL)
             os.kill(os.getpid(), -code)

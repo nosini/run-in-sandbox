@@ -190,6 +190,17 @@ if [ -n "${SANDBOX_GAME_TRACE:-}" ]; then
     set -x
 fi
 
+# When a program crashes, the kernel starts the host's crash handler
+# (systemd-coredump, usually) as root, outside every sandbox, to read the
+# crashed process's memory -- which a game fills as it likes. A core limit of
+# one byte is how to tell the kernel not to: at 0 it still starts the handler,
+# which then only stores nothing. Set here, on the launcher, so that everything
+# started from it has it: the game, the render server, the microVM, and the
+# helpers that read a game's files. The game cannot raise it, and its filter
+# refuses lowering it to 0 (see sandbox-seccomp). Where the limit is 0 already,
+# it cannot be raised to one, and stays as it is.
+[ "${SANDBOX_CORE_DUMPS:-0}" = 1 ] || prlimit --pid "$$" --core=1:1 2>/dev/null || true
+
 # Mesa's Venus driver, the only Vulkan driver the game is given in the
 # virtualized GPU mode; there is no 32-bit one, hence no i686 path here.
 VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"
@@ -1684,7 +1695,7 @@ Examples
 Read on the host: PROTON_DIR, MKXP_DIR, KAWARIKI_DIR, PGMMV_DIR, NWJS_DIR, DOTNET_ROOT, RENPY_SDK_DIR, GODOT_RUNTIME, KRKRSDL3, SANDBOX_TOOLS_DIR,
 SANDBOX_SECCOMP=log, SANDBOX_SECCOMP_POLICY=allowlist, SANDBOX_GPU_CARD=1,
 SANDBOX_GPU_DRI3=1, SANDBOX_SEPARATE_UID=1, SANDBOX_X11_TIMEOUT=SECONDS,
-SANDBOX_DISPLAY_RELAY=0|1|keep-class, MANGOHUD=1. Sound is playback only
+SANDBOX_DISPLAY_RELAY=0|1|keep-class, SANDBOX_CORE_DUMPS=1, MANGOHUD=1. Sound is playback only
 once `install.sh --restrict-audio` has set that up.
 Saved separate_uid, seccomp_policy, seccomp and gpu_dri3 preferences override their
 environment variables (per-game settings, then defaults).
@@ -5914,8 +5925,8 @@ def start(config, parent):
     die_with(parent)                # the wrapper, which stays above bwrap
     os.umask(0o077)
     try:
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    except OSError:
+        resource.setrlimit(resource.RLIMIT_CORE, (1, 1))    # no crash handler either
+    except (OSError, ValueError):
         pass
     os.chdir("/")
     log = os.open(config["log"],

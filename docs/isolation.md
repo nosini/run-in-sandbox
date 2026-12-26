@@ -62,8 +62,8 @@ work: the runtime discovery ones (`PROTON_DIR`, `MKXP_DIR`, `KAWARIKI_DIR`,
 `NWJS_DIR`, `PGMMV_DIR`, `RENPY_SDK_DIR`, `GODOT_RUNTIME`, `KRKRSDL3`,
 `DOTNET_ROOT`), `SANDBOX_TOOLS_DIR`, `SANDBOX_SECCOMP`,
 `SANDBOX_SECCOMP_POLICY`, `SANDBOX_SEPARATE_UID`, `SANDBOX_GPU_CARD`,
-`SANDBOX_GPU_DRI3`, `SANDBOX_DISPLAY_RELAY` and `SANDBOX_X11_TIMEOUT`, and
-`MANGOHUD=1` still selects the overlay.
+`SANDBOX_GPU_DRI3`, `SANDBOX_DISPLAY_RELAY`, `SANDBOX_X11_TIMEOUT` and
+`SANDBOX_CORE_DUMPS`, and `MANGOHUD=1` still selects the overlay.
 
 ## Display access
 
@@ -629,6 +629,20 @@ systemd too.
 
 What `sandbox-attach` brings in runs under the same filter, and in the same
 scope when there is one.
+
+## Crashes
+
+When a program crashes, the kernel starts the host's crash handler, usually
+`systemd-coredump`, as root and outside the sandbox, to read the crashed
+program's memory and store a copy. A game decides what is in that memory.
+Everything `sandbox-game` starts therefore runs with a core size limit of one
+byte, which tells the kernel not to start the handler; at 0 it would still start.
+The game can neither raise the limit nor lower it to 0.
+
+So there are no core dumps of games. `SANDBOX_CORE_DUMPS=1` leaves the limit as it
+was for one launch, to look into a crash. Where the core size limit is 0
+already, for the whole session, it cannot be raised to one byte, and the handler
+starts as it does for any other program.
 
 ## Chromium's own sandbox
 

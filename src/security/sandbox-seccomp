@@ -77,7 +77,7 @@ import tempfile
 EPERM, ENOSYS, EAFNOSUPPORT = errno.EPERM, errno.ENOSYS, errno.EAFNOSUPPORT
 EPROTONOSUPPORT = errno.EPROTONOSUPPORT
 ACT_ALLOW, ACT_LOG = 0x7FFF0000, 0x7FFC0000
-CMP_EQ, CMP_GE, CMP_MASKED_EQ = 4, 5, 7
+CMP_NE, CMP_EQ, CMP_GE, CMP_MASKED_EQ = 1, 4, 5, 7
 AF_UNIX, AF_INET, AF_INET6, AF_NETLINK = 1, 2, 10, 16
 SOCKET_FAMILIES = (AF_UNIX, AF_INET, AF_INET6, AF_NETLINK)
 VENUS_SOCKET_FAMILIES = (AF_UNIX, AF_NETLINK)
@@ -86,6 +86,7 @@ IP_PROTOCOLS = (0, 1, 6, 17, 58)        # the type's default, ICMP, TCP, UDP, IC
 NETLINK_PROTOCOLS = (0, 15)             # NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT
 SOCK_TYPE_MASK, SOCK_SEQPACKET = 0xF, 5
 SOL_TCP, TCP_ULP = 6, 31
+RLIMIT_CORE = 4
 INT = 0xFFFFFFFF        # the part of an int argument the kernel looks at
 CLONE_NEWUSER = 0x10000000
 UFFD_USER_MODE_ONLY = 1
@@ -271,6 +272,12 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False):
     # falls back to something slower when refused altogether.
     rule(act(EPERM), "userfaultfd",
          ArgCmp(0, CMP_MASKED_EQ, UFFD_USER_MODE_ONLY, 0))
+    # sandbox-game starts everything with a core limit of one byte, which keeps
+    # the kernel from starting the host's crash handler, as root, on a crashed
+    # game. A limit of 0 does not, so a game may not lower it to that.
+    rule(act(EPERM), "setrlimit", ArgCmp(0, CMP_MASKED_EQ, INT, RLIMIT_CORE))
+    rule(act(EPERM), "prlimit64", ArgCmp(1, CMP_MASKED_EQ, INT, RLIMIT_CORE),
+         ArgCmp(2, CMP_NE, 0, 0))
     if compat and not families_filtered(lib):
         return ctx
     # libseccomp takes one comparison per argument, so no ranges: every family

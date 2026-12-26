@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import re
+import resource
 from pathlib import Path
 import shutil
 import signal
@@ -5386,6 +5387,32 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         seen = self.cli("--headless", played, "/bin/cat", "/etc/machine-id").stdout.strip()
         self.assertEqual(seen, read("/etc/machine-id"))
 
+    def test_a_crash_does_not_start_the_hosts_crash_handler(self):
+        # A core limit of one byte is the kernel's sign not to: at 0 it still
+        # starts it. So the game may not lower it, by either call, or raise it.
+        if resource.getrlimit(resource.RLIMIT_CORE)[1] == 0:
+            self.skipTest("the core limit is 0 here already, and cannot be raised")
+        (self.game / "probe.py").write_text(
+            "import ctypes, resource\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "zero = (ctypes.c_ulong * 2)(0, 0)\n"
+            "print(libc.setrlimit(4, zero), libc.syscall(160, 4, zero),\n"
+            "      libc.syscall(302, 0, 4, zero, None), libc.syscall(302, 0, ctypes.c_long(1 << 32 | 4), zero, None))\n"
+            "print(*resource.getrlimit(resource.RLIMIT_CORE))\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))\n")
+        if os.uname().machine == "x86_64":
+            self.assertEqual(self.run_guest("python3 /game/probe.py").stdout.split(),
+                             ["-1"] * 4 + ["1", "1"])
+        # The starter that stays above the game ends the way the game did.
+        crashed = self.cli("--headless", self.game, "/bin/sh", "-c", "kill -SEGV $$", check=False)
+        self.assertEqual(crashed.returncode, 128 + signal.SIGSEGV, crashed.stderr)
+        self.assertNotIn("Traceback", crashed.stderr)
+        # For debugging a game: the limits it would have had without this.
+        self.env["SANDBOX_CORE_DUMPS"] = "1"
+        limits = self.run_guest("ulimit -Hc").stdout.strip()
+        self.assertEqual(limits, subprocess.run(["sh", "-c", "ulimit -Hc"], capture_output=True,
+                                                text=True).stdout.strip())
+
     def test_newer_mount_calls_are_refused_too(self):
         # open_tree_attr is 467 everywhere; bad arguments, so allowed it would
         # say EBADF or EINVAL. A kernel without it says ENOSYS by itself.
@@ -9443,7 +9470,7 @@ time.sleep(600)
 
     def test_virtualized_gpu_wrapper_child_pdeathsig_signals_and_rlimit_core(self):
         # Both forked children must restore SIGPIPE/SIGXFSZ to SIG_DFL and
-        # arm PR_SET_PDEATHSIG=SIGKILL; the render server must set RLIMIT_CORE=0
+        # arm PR_SET_PDEATHSIG=SIGKILL; the render server must set RLIMIT_CORE=1
         # and refuse symlinks at venus-server.log (O_NOFOLLOW).
         work, wrapper, game = self._venus_wrapper_harness(
             "child-hygiene",
@@ -9494,7 +9521,7 @@ time.sleep(600)
             self.assertEqual(info["pdeathsig"], signal.SIGKILL)
             self.assertEqual(sigign & (1 << (signal.SIGPIPE - 1)), 0)
             self.assertEqual(sigign & (1 << (signal.SIGXFSZ - 1)), 0)
-        self.assertEqual(srv_info["core"], [0, 0])
+        self.assertEqual(srv_info["core"], [1, 1])
         if srv_info["oom"] < 1000:
             self.assertEqual(game_info["oom"], min(srv_info["oom"] + 100, 1000))
 

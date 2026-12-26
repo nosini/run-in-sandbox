@@ -469,6 +469,13 @@ def lower_limit(which, value):
     resource.setrlimit(which, (value, value))
 
 
+def no_crash_handler():
+    """For what runs confined: a core limit of one byte, at which the kernel
+    does not start the host's crash handler, as it still does at 0. Set before
+    the filter is on, which refuses changing it."""
+    lower_limit(resource.RLIMIT_CORE, 1)
+
+
 def confinement(command, readable, writable=(), env=()):
     """COMMAND, confined to the system's /usr and what READABLE and WRITABLE
     name, as (path here, path in there): no home folder, no network, no other
@@ -504,7 +511,7 @@ def verify_confined(program, args, folder, env=(), pass_fds=()):
         # What it may write to a file, and so make us read.
         lower_limit(resource.RLIMIT_FSIZE, 2 * MAX_TEXT)
         lower_limit(resource.RLIMIT_AS, MAX_UNPACK_MEMORY)
-        lower_limit(resource.RLIMIT_CORE, 0)
+        no_crash_handler()
     command = confinement(["/program", *args],
                           [(os.path.realpath(program), "/program"), (folder, "/check")], env=env)
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -556,7 +563,7 @@ def unpack_confined(task, out=None, *args, archive=None, remote=None):
         [(out, "/out")] if out else [])
     process = subprocess.Popen(command,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT)
+                               stderr=subprocess.STDOUT, preexec_fn=no_crash_handler)
     done, said, spent = False, "", 0
     patience = Patience(process)
     try:
@@ -677,7 +684,6 @@ def confined_main(task, *args):
     """Inside: run TASK and say how it went."""
     sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     lower_limit(resource.RLIMIT_AS, MAX_UNPACK_MEMORY)
-    lower_limit(resource.RLIMIT_CORE, 0)
     os.umask(os.umask(0o077) | 0o022)
     try:
         CONFINED[task](*args)
