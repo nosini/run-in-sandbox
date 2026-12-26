@@ -127,9 +127,10 @@ def sanitize_activity(activity):
                 continue
             # The name of an image the game's maker uploaded to Discord. A web
             # address works too, and Discord's servers then fetch it: a way out
-            # for a game without network, to any server it likes. Those and
-            # Discord's own form for them (mp:...) have a colon, names do not.
-            if key.endswith("_image") and ":" in asset:
+            # for a game without network, to any server it likes. A name has
+            # letters, digits, dots, dashes and underscores; what makes up an
+            # address, Discord's own forms (mp:external/...) included, does not.
+            if key.endswith("_image") and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", asset):
                 continue
             assets[key] = asset
         if assets:

@@ -552,6 +552,13 @@ class SanitizeActivityTests(unittest.TestCase):
             "large_image": "https://evil.example/?data", "large_text": "Level 3: caves",
             "small_image": "mp:external/abc/https/evil.example/x.png"}}),
             {"assets": {"large_text": "Level 3: caves"}})
+        for image, passes in (("//evil.example/x", False), ("external/abc/https/evil.example/x.png", False),
+                              ("../other", False), ("key?q=1", False), ("key#frag", False), ("a b", False),
+                              ("key\n", False), ("", False),
+                              ("boss_icon", True), ("level-1.2", True), ("123456789012345678", True)):
+            with self.subTest(image=image):
+                self.assertEqual(bridge.sanitize_activity({"assets": {"small_image": image}}),
+                                 {"assets": {"small_image": image}} if passes else {})
 
     def test_fully_stripped_nested_objects_are_left_out(self):
         self.assertEqual(bridge.sanitize_activity({
