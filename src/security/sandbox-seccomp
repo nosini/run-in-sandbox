@@ -12,7 +12,9 @@
 #   The kernel records each hit as an audit event; with auditd running,
 #     sudo ausearch -m SECCOMP -ts recent | grep -o 'arch=[0-9a-f]* syscall=[0-9]*' | sort | uniq -c
 #   counts them, and without it they land in the kernel log (journalctl -k).
-#   clone3 alone is still refused unlogged, see below.
+#   clone3 alone is still refused unlogged, see below. It is about the game's
+#   filter: --venus and --vmm, for the render server and the microVM's host
+#   process, which run outside the game's sandbox, go on refusing.
 #
 #   SANDBOX_SECCOMP_POLICY=allowlist adds the allowlist further
 #   down to the denylist: every call not named there is refused as well. It
@@ -243,13 +245,12 @@ def log_mode():
     return os.environ.get("SANDBOX_SECCOMP") == "log"
 
 
-def build(lib, compat=True, socket_families=SOCKET_FAMILIES):
+def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False):
     ctx = context(lib, ACT_ALLOW, compat=compat)
 
     def rule(action, name, *cmps):
         add_rule(lib, ctx, action, name, *cmps)
 
-    log = log_mode()
     if log:
         print("sandbox-seccomp: SANDBOX_SECCOMP=log -- logging, NOT blocking",
               file=sys.stderr)
@@ -487,13 +488,13 @@ def policy():
     return chosen
 
 
-def build_allowlist(lib, compat=True, allow=ALLOW, personalities=PERSONALITIES):
+def build_allowlist(lib, compat=True, allow=ALLOW, personalities=PERSONALITIES, log=False):
     for name in REQUIRED:
         if lib.seccomp_syscall_resolve_name(name.encode()) == -1:
             sys.exit(f"sandbox-seccomp: this libseccomp does not know {name}, "
                      "which the allowlist must let through; update libseccomp "
                      "or leave SANDBOX_SECCOMP_POLICY unset")
-    ctx = context(lib, ACT_LOG if log_mode() else act_errno(ENOSYS), compat=compat)
+    ctx = context(lib, ACT_LOG if log else act_errno(ENOSYS), compat=compat)
     # A binary search over the syscall numbers rather than one comparison
     # after another: a few hundred rules, and Wine makes millions of calls.
     # Without it the filter is slower, not weaker: no reason to refuse.
@@ -585,16 +586,16 @@ def main():
     elif vmm:
         allowlist = False
         ctx = build(lib, compat=False, socket_families=SOCKET_FAMILIES)
-        act_ep = ACT_LOG if log_mode() else act_errno(EPERM)
         for name in ("ptrace", "process_vm_readv", "process_vm_writev"):
-            add_rule(lib, ctx, act_ep, name)
+            add_rule(lib, ctx, act_errno(EPERM), name)
         program = None
     else:
         allowlist = policy() == "allowlist"
-        ctx = build(lib)
+        log = log_mode()
+        ctx = build(lib, log=log)
         # Built before anything is said, so that --check shows a list this
         # libseccomp cannot build as the failure it is.
-        program = chain(export(lib, ctx), export(lib, build_allowlist(lib))) if allowlist else None
+        program = chain(export(lib, ctx), export(lib, build_allowlist(lib, log=log))) if allowlist else None
     if not venus and not vmm and args == ["--status"]:    # for sandbox-game --check
         if families_filtered(lib):
             print("socket families filtered")

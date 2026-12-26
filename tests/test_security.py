@@ -9521,8 +9521,7 @@ time.sleep(600)
     def test_virtualized_gpu_render_server_seccomp_profile_and_log_mode(self):
         # The render server runs under its narrower 64-bit --venus allowlist
         # (blocking AF_INET and ptrace even under default denylist mode), and
-        # honors SANDBOX_SECCOMP=log when diagnosing blocked syscalls.
-        import errno
+        # goes on refusing under SANDBOX_SECCOMP=log, which is about the game.
         bindir = self.venus_stub()
         server = bindir / "virgl_test_server"
         server.write_text(r'''#!/usr/bin/python3
@@ -9561,7 +9560,7 @@ time.sleep(60)
         self.recorded_args("--virtual-gpu", "--headless")
         logged = json.loads(next(l[6:] for l in log.read_text().splitlines()
                                  if l.startswith("PROBE ")))
-        self.assertEqual(logged["af_inet"], 0)
+        self.assertEqual(logged, enforced)
 
     def test_virtualized_gpu_wrapper_reaps_children_before_signal_exit(self):
         # On SIGTERM, server.py must SIGKILL and waitpid() both children before

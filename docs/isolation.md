@@ -487,7 +487,8 @@ too; 32-bit code can still ask for those through `socketcall()`.
 If a game breaks and the filter is a suspect, choose **Seccomp mode → Log
 only** in its preferences, or run it once from the shell with
 `SANDBOX_SECCOMP=log` when no saved mode overrides it: every rule then logs
-instead of blocking. With auditd running, count the hits with
+instead of blocking. Only the game's filter does: those of the render server and
+the microVM's host process go on refusing. With auditd running, count the hits with
 
 ```sh
 sudo ausearch -m SECCOMP -ts recent | grep -o 'arch=[0-9a-f]* syscall=[0-9]*' | sort | uniq -c
