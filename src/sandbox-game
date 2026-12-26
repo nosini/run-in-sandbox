@@ -7070,6 +7070,8 @@ else
     # a later cleanup() could mistake for it.
     exec 13>&-
     CHILD=""
+    # One that was not known by its number, and is no longer bwrap's child.
+    [ -z "$NET_FAILED" ] || kill_waiting
     rm -rf "$FIFOS"; FIFOS=""
     wait "$BW" && rc=0 || rc=$?
     # Whatever the wait says: a launch that said it did not start the game

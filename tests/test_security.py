@@ -5729,6 +5729,35 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
                 self.assertFalse((self.base / "started").exists())
                 self.assertFalse(Path("/proc", (self.base / "child").read_text()).exists())
 
+    def test_a_bwrap_that_ends_before_the_network_is_set_up_leaves_nothing_waiting(self):
+        # It has started its child, and not said which process that is.
+        if not shutil.which("pasta") or not shutil.which("ip"):
+            self.skipTest("needs pasta and ip")
+        real, stub, child = shutil.which("bwrap"), self.base / "bin" / "bwrap", self.base / "child"
+        stub.parent.mkdir(exist_ok=True)
+        stub.write_text(
+            "#!/usr/bin/python3 -I\n"
+            "import os, signal, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--info-fd' not in args:\n"
+            f"    os.execv({real!r}, ['bwrap', *args])\n"
+            "ready, done = os.pipe()\n"
+            "if os.fork():\n"
+            "    os.read(ready, 1)\n"
+            "    sys.exit(1)\n"
+            "os.setsid()\n"
+            "os.close(10)\n"
+            f"open({str(child)!r}, 'w').write(str(os.getpid()))\n"
+            "os.write(done, b'x')\n"
+            "signal.alarm(30)\n"
+            "os.read(11, 1)\n")
+        stub.chmod(0o755)
+        self.env["PATH"] = f"{stub.parent}:{self.env['PATH']}"
+        result = self.cli("--headless", "--net", self.game, "true", check=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("could not set up the sandbox's network", result.stderr)
+        self.assertFalse(Path("/proc", child.read_text()).exists())
+
     def test_a_read_only_standard_output_loses_no_errors(self):
         # Both the same file, standard output open for reading only.
         log = self.base / "log"
