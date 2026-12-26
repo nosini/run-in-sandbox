@@ -178,8 +178,15 @@ controller Bluetooth addresses, monitor EDIDs (which carry the monitor's serial
 number), Thunderbolt device IDs, LUKS and LVM volume UUIDs, the kernel command
 line (which tends to name the root filesystem by UUID) and the loaded module
 list read as empty. A sandbox made by a version without this keeps seeing the
-real machine-id, in case the game keyed its saves to it; deleting its
-`machine-id` file gives it a fresh one.
+real machine-id, in case the game keyed its saves to it. To give it a fresh one,
+write 32 random hexadecimal digits into its `machine-id` file:
+
+```sh
+tr -d - < /proc/sys/kernel/random/uuid > ~/game-sandboxes/<name>/machine-id
+```
+
+Deleting the file does not do that: in a sandbox that holds data, the next launch
+copies the real one back.
 
 With `--net`, the game's network card has a MAC address of its own, made up
 at random the first time and kept in `mac-address`, so it never shows the real

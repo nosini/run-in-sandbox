@@ -4871,7 +4871,8 @@ if [ -e /etc/machine-id ]; then
     if [ ! -s "$CAP/machine-id" ]; then
         # A game that already ran here may have keyed something to the real
         # id -- some encrypt their saves with it -- so it keeps seeing that.
-        # Delete the file to give such a game a fresh one.
+        # Another id written into the file gives such a game a fresh one;
+        # deleting it would only bring the real one back.
         if [ "$CAP_HAD_DATA" = 1 ] && [ -r /etc/machine-id ]; then
             cp /etc/machine-id "$CAP/machine-id"
         else
