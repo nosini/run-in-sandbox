@@ -5789,6 +5789,7 @@ if [ "$MICROVM" = 1 ]; then
     MVM_CMD=(
         "$MVM_SUP"
         --name "$NAME"
+        --parent-pid "$$"
         --vcpus "$MVM_VCPUS"
         --ram-mib "$MVM_RAM_MIB"
         --gpu-shm-mib 8192

@@ -61,6 +61,30 @@ class _Terminated(BaseException):
     """Raised on SIGTERM so cleanup finally blocks run cleanly."""
 
 
+def end_with(*pids):
+    """Ends this process as SIGTERM does once one of these is gone.
+
+    A launcher killed outright, or a gamescope that crashed, sends no signal,
+    and the VM would go on writing to folders nobody looks after. Not the
+    kernel's parent-death signal: that comes when the thread that started this
+    process ends, and only for the direct parent."""
+    def ended():
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
+
+    gone = selectors.DefaultSelector()
+    for pid in pids:
+        try:
+            gone.register(os.pidfd_open(pid), selectors.EVENT_READ)
+        except ProcessLookupError:
+            ended()
+            return
+
+    def wait():
+        gone.select()
+        ended()
+    threading.Thread(target=wait, daemon=True).start()
+
+
 def proc_start_time(pid):
     data = Path(f"/proc/{pid}/stat").read_text(errors="replace")
     rparen = data.rfind(")")
@@ -1322,6 +1346,8 @@ def main():
     p.add_argument("--share-rw", action="append", default=[], nargs=3,
                    metavar=("TAG", "HOST_PATH", "GUEST_PATH"),
                    help="Writable host directory shared with the guest (repeatable)")
+    p.add_argument("--parent-pid", type=int, default=0,
+                   help="End the VM when this process, or the one that started the supervisor, is gone")
     p.add_argument("--log-level", type=int, default=2)
     p.add_argument("--skip-gpu-probe", action="store_true",
                    help="Skip guest Venus GPU probe (only valid when --gpu-shm-mib 0)")
@@ -1410,6 +1436,8 @@ def main():
     signal.signal(signal.SIGHUP, _on_sigterm)
 
     try:
+        if args.parent_pid:
+            end_with(args.parent_pid, os.getppid())
         stage_root = run_tmp / "root"
         helpers_dir = stage_root / "helpers"
         rw_root = run_tmp / "rw"

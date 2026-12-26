@@ -1121,6 +1121,37 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             self.assertRegex(chk.stdout, r"(?m)^\s*ok\s+require\s+mvmgame: audio$")
             self.assertRegex(chk.stdout, r"(?m)^\s*ok\s+require\s+mvm2: audio$")
 
+    def test_supervisor_ends_with_its_launcher(self):
+        # The one that started it, and one further up: killed, neither says so.
+        code = ("import os, signal, sys, time\n"
+                f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+                "import test_microvm\n"
+                "def ended(*_): print('ended', flush=True); os._exit(0)\n"
+                "signal.signal(signal.SIGTERM, ended)\n"
+                "test_microvm.SUPERVISOR.end_with(int(sys.argv[1]), os.getppid())\n"
+                "print('up', flush=True)\n"
+                "time.sleep(20)\n")
+        shell = "\"$@\" & wait"
+        for which in ("launcher", "parent", "already gone"):
+            with self.subTest(which):
+                launcher = subprocess.Popen(["sleep", "20"])
+                self.addCleanup(launcher.wait)
+                self.addCleanup(launcher.kill)
+                if which == "already gone":
+                    launcher.kill()
+                    launcher.wait()
+                parent = subprocess.Popen(["sh", "-c", shell, "sh", sys.executable, "-c", code, str(launcher.pid)],
+                                          stdout=subprocess.PIPE, text=True)
+                self.addCleanup(parent.stdout.close)
+                self.addCleanup(parent.wait)
+                self.addCleanup(parent.kill)
+                if which != "already gone":
+                    self.assertEqual(parent.stdout.readline(), "up\n")
+                    (launcher if which == "launcher" else parent).kill()
+                started = time.monotonic()
+                self.assertEqual(parent.stdout.readline(), "ended\n")
+                self.assertLess(time.monotonic() - started, 5)
+
     def test_microvm_net_passes_lan_rules_and_lan_flag(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -1149,7 +1180,7 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "import json, os, sys\n"
                 "with open(os.environ['OUT_ARGS'], 'w') as f:\n"
-                "    json.dump(sys.argv[1:], f)\n"
+                "    json.dump([*sys.argv[1:], 'started-by', str(os.getppid())], f)\n"
             )
             sup.chmod(0o755)
 
@@ -1186,6 +1217,8 @@ class IsolationPreferencesAndCliTests(unittest.TestCase):
             self.assertIn("--net", argv1)
             self.assertNotIn("--net-lan", argv1)
             self.assertEqual(argv1[argv1.index("--net-allow-lan") + 1], "[]")
+            # Which process it is not to outlive.
+            self.assertEqual(argv1[argv1.index("--parent-pid") + 1], argv1[argv1.index("started-by") + 1])
 
             # --net --allow-lan: passes JSON rules, still no --net-lan.
             argv2 = run_case(["--net", "--allow-lan", "192.168.1.5:443/tcp"])
