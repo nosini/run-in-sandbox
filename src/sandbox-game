@@ -5130,12 +5130,15 @@ if [ "${#ID_FILES[@]}" -gt 0 ]; then
 fi
 # The battery of a wireless device has its address for a name, so its folder is
 # emptied, and left out of the list of them. The machine's own batteries stay:
-# SDL and Wine tell games from there whether it runs on one.
+# SDL and Wine tell games from there whether it runs on one. The kernel says
+# which is which in "scope", though not every driver does, nor a device that is
+# asleep: an address in the name is enough. A device can go at any point here.
 BATTERIES=(); PERIPHERAL=0
 for f in /sys/class/power_supply/*; do
-    [ -L "$f" ] || continue
-    if [ "$(cat "$f/scope" 2>/dev/null)" != Device ]; then
-        BATTERIES+=( --symlink "$(readlink -- "$f")" "$f" )
+    link="$(readlink -- "$f" 2>/dev/null)" || continue
+    scope=""; [ ! -e "$f/scope" ] || scope="$(cat "$f/scope" 2>/dev/null)" || scope=Device
+    if [ "$scope" != Device ] && ! [[ "${f##*/}" =~ ([0-9a-fA-F]{2}[:_-]){5}[0-9a-fA-F]{2} ]]; then
+        BATTERIES+=( --symlink "$link" "$f" )
         continue
     fi
     PERIPHERAL=1

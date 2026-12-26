@@ -144,11 +144,29 @@ def resolve_executable(path):
     return os.path.realpath(path)
 
 
+def without_gone_devices(argv):
+    """ARGV without what covers a file or folder of a device that is gone.
+    sandbox-game leaves those out too, but a controller can fall asleep while
+    the mounts and the network are set up here, and bwrap fails where there is
+    nothing left to cover."""
+    kept, i = argv[:1], 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--" or not a.startswith("--"):
+            break
+        n = 1 + ARITY.get(a, 0)
+        target = argv[i + n - 1] if a in ("--ro-bind-try", "--tmpfs", "--remount-ro") else ""
+        if not (target.startswith("/sys/devices/") and not os.path.exists(target)):
+            kept += argv[i:i + n]
+        i += n
+    return kept + argv[i:]
+
+
 def exec_bwrap(argv, bwrap=None):
     """BWRAP itself, with an empty environment: PID 1 must not inherit ours."""
     bwrap = bwrap or resolve_executable(argv[0])
     reset_exec_signals()
-    os.execve(bwrap, argv, {})
+    os.execve(bwrap, without_gone_devices(argv), {})
 
 
 def option_index(argv, option):

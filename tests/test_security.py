@@ -8719,24 +8719,34 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         listed = sys_dir / "class/power_supply"
         listed.mkdir(parents=True)
         for name, device, scope in (("BAT0", "acpi", None), ("AC", "acpi", "System"),
-                                    ("hid-c0:ff:ee:12:34:56-battery", "bt", "Device")):
+                                    ("hid-c0:ff:ee:12:34:56-battery", "bt", "Device"),
+                                    # Not every driver has a scope to tell.
+                                    ("hid-c0:ff:ee:12:34:57-battery", "bt2", None)):
             folder = sys_dir / "devices" / device / "power_supply" / name
             folder.mkdir(parents=True)
             if scope:
                 (folder / "scope").write_text(scope + "\n")
             (listed / name).symlink_to(f"../../devices/{device}/power_supply/{name}")
         code = "BATTERIES=()" + repo_path("sandbox-game").read_text().split("\nBATTERIES=()", 1)[1].split("\n\n", 1)[0]
-        run = lambda: subprocess.run(["bash", "-euc", "ID_ARGS=()\n" + code.replace("/sys/", f"{sys_dir}/")
+        run = lambda before="": subprocess.run(["bash", "-euc", "ID_ARGS=()\n" + before + code.replace("/sys/", f"{sys_dir}/")
                                       + '\nprintf "%s\\n" "${ID_ARGS[@]}"'], capture_output=True, text=True,
                                      check=True).stdout.split()
-        hidden = str(sys_dir / "devices/bt/power_supply")
+        hidden, hidden2 = (str(sys_dir / f"devices/{d}/power_supply") for d in ("bt", "bt2"))
         self.assertEqual(run(), [
-            "--tmpfs", hidden, "--remount-ro", hidden, "--tmpfs", str(listed),
+            "--tmpfs", hidden, "--remount-ro", hidden,
+            "--tmpfs", hidden2, "--remount-ro", hidden2, "--tmpfs", str(listed),
             "--symlink", "../../devices/acpi/power_supply/AC", str(listed / "AC"),
             "--symlink", "../../devices/acpi/power_supply/BAT0", str(listed / "BAT0"),
             "--remount-ro", str(listed)])
-        (listed / "hid-c0:ff:ee:12:34:56-battery").unlink()
+        for n in "67":
+            (listed / f"hid-c0:ff:ee:12:34:5{n}-battery").unlink()
         self.assertEqual(run(), [])
+        # One that goes between two looks at it ends no launch.
+        bat0 = ["--symlink", "../../devices/acpi/power_supply/BAT0", str(listed / "BAT0")]
+        self.assertEqual(run('cat() { rm -f "${1%/scope}"; return 1; }\n'),
+                         ["--tmpfs", str(listed), *bat0, "--remount-ro", str(listed)])
+        (listed / "AC").symlink_to("../../devices/acpi/power_supply/AC")
+        self.assertEqual(run('readlink() { return 1; }\n'), [])
 
     def test_the_filesystem_does_not_tell_its_uuid(self):
         # Any open file answers some of these on btrfs, ext4, xfs and FAT.

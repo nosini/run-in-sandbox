@@ -172,6 +172,22 @@ class ExecBwrapTests(unittest.TestCase):
                 str(bwrap.resolve()), [str(bwrap), "--version"], {})
 
 
+    def test_devices_gone_by_the_start_are_not_covered(self):
+        # They can go while the mounts and the network are set up here.
+        gone = "/sys/devices/gone/power_supply"
+        kept = ["bwrap", "--setenv", "A", "--tmpfs",
+                "--ro-bind-try", "/cap/.empty", "/sys/devices/system/x",
+                "--tmpfs", "/sys/devices/system", "--remount-ro", "/sys/devices/system",
+                "--tmpfs", "/run/not-there"]
+        end = ["--chdir", "/game", "--", "prog", "--tmpfs", gone]
+        covers = ["--ro-bind-try", "/cap/.empty", f"{gone}/x", "--tmpfs", gone, "--remount-ro", gone]
+        with mock.patch.object(UID.os.path, "exists", lambda p: "/gone" not in str(p)), \
+                mock.patch.object(UID.os, "execve") as execve, \
+                mock.patch.object(UID.signal, "signal"):
+            UID.exec_bwrap(kept[:4] + covers + kept[4:] + end, "/usr/bin/bwrap")
+        execve.assert_called_once_with("/usr/bin/bwrap", kept + end, {})
+
+
 class OptionScanTests(unittest.TestCase):
     def test_unshare_all_after_bwraps_terminator_is_a_command_argument(self):
         self.assertIsNone(UID.option_index(["bwrap", "--", "--unshare-all"], "--unshare-all"))
