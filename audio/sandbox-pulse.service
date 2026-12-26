@@ -5,6 +5,11 @@
 # sandboxes, so it is confined itself: of the home folder and the runtime
 # directory it sees its configuration, PipeWire's socket and its own folder,
 # and it has no network and no devices. PipeWire does the talking to those.
+#
+# A user's service manager cannot give it a PID namespace, and one made some
+# other way would cost it its realtime priority, which RTKit gives by the
+# host's PIDs. So Landlock keeps it off the other processes instead: it can
+# neither signal them nor read their command lines.
 [Unit]
 Description=Playback-only PulseAudio server for run-in-sandbox games
 Requires=pipewire.socket wireplumber.service
@@ -16,7 +21,12 @@ Environment=PULSE_RUNTIME_PATH=%t/sandbox-pulse
 RuntimeDirectory=sandbox-pulse
 RuntimeDirectoryMode=0700
 BindReadOnlyPaths=%t/pipewire-0 %E/pipewire
-ExecStart=/usr/bin/pipewire -c sandbox-pulse.conf
+BindReadOnlyPaths=%h/.local/lib/sandbox-game/sandbox-landlock
+ExecStart=/usr/bin/python3 -I %h/.local/lib/sandbox-game/sandbox-landlock \
+    --ro /usr --ro /lib --ro /lib64 --ro /etc --ro %E/pipewire \
+    --rw /dev --rw /tmp --rw /proc/self --rw %t/sandbox-pulse \
+    --unix-connect-only --unix-connect %t/pipewire-0 --unix-connect /run/dbus/system_bus_socket \
+    -- /usr/bin/pipewire -c sandbox-pulse.conf
 Restart=on-failure
 Slice=session.slice
 MemoryMax=128M
@@ -24,6 +34,9 @@ TasksMax=64
 # One byte: at 0 the kernel would still start the crash handler, as root.
 LimitCORE=1
 NoNewPrivileges=yes
+# Named, a user namespace that cannot be had stops the service. Otherwise it
+# would run without most of what follows, which depends on one.
+PrivateUsers=yes
 ProtectSystem=strict
 ProtectHome=tmpfs
 PrivateTmp=yes
@@ -46,4 +59,6 @@ SystemCallErrorNumber=EPERM
 UMask=0077
 
 [Install]
-WantedBy=default.target
+# A PipeWire that crashes takes WirePlumber down, and that one this server.
+# Wanted by PipeWire, it comes back with them.
+WantedBy=default.target pipewire.service

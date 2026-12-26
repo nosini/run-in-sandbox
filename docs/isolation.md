@@ -435,7 +435,11 @@ has none; `module-native-protocol-tcp` would open the sound server to the LAN.
 - **That server confined as well.** Every game talks to it, and it runs outside
   their sandboxes. systemd keeps it from the network, devices, the home folder
   and most system calls; it sees PipeWire's configuration and socket and its own
-  folder.
+  folder. Landlock keeps it from signalling other processes, reading what
+  `/proc` says about them, and connecting to any socket but PipeWire's and the
+  system bus, where RTKit gives it realtime priority. Without unprivileged user
+  namespaces it does not start. The real hostname, which a game can ask it for,
+  is hidden from systemd 258 on.
 - **Nothing to record, nothing of others to see.** A game sees the outputs,
   the default-device setting and its own streams, and nothing else: no source
   or microphone, no monitor of a sink, no link factory, and none of other

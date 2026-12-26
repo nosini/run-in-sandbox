@@ -2107,8 +2107,42 @@ class AudioPolicyTests(unittest.TestCase):
         # Every game talks to it, and it runs outside their sandboxes.
         for line in ('ProtectHome=tmpfs', 'ProtectSystem=strict', 'PrivateNetwork=yes',
                      'RestrictAddressFamilies=AF_UNIX', 'SystemCallFilter=@system-service',
-                     'BindReadOnlyPaths=%t/pipewire-0 %E/pipewire', 'LimitCORE=1'):
+                     'BindReadOnlyPaths=%t/pipewire-0 %E/pipewire', 'LimitCORE=1',
+                     # Unnamed, one that cannot be had is passed over in silence.
+                     'PrivateUsers=yes'):
             self.assertIn(line, body.splitlines())
+
+    def test_sandbox_pulse_comes_back_with_a_pipewire_that_crashed(self):
+        install = (ROOT / 'audio/sandbox-pulse.service').read_text().split('[Install]', 1)[1]
+        wanted = [word for line in install.splitlines() if line.startswith('WantedBy=')
+                  for word in line.split('=', 1)[1].split()]
+        self.assertIn('pipewire.service', wanted)
+        self.assertIn('default.target', wanted)
+
+    def test_sandbox_pulse_cannot_reach_other_processes(self):
+        # Its own command line, with a probe where PipeWire would be.
+        landlock = ROOT / 'src/security/sandbox-landlock'
+        abi = subprocess.run([str(landlock), '--abi'], capture_output=True, text=True).stdout.strip()
+        if not abi.isdigit() or int(abi) < 6:
+            self.skipTest('needs Landlock ABI 6')
+        service = (ROOT / 'audio/sandbox-pulse.service').read_text().replace('\\\n', ' ')
+        command = re.search(r'^ExecStart=(.*)$', service, re.MULTILINE).group(1).split()
+        self.assertEqual(command[-3:], ['/usr/bin/pipewire', '-c', 'sandbox-pulse.conf'])
+        probe = ('import os, sys\n'
+                 'def tried(f):\n'
+                 '    try: f(); return "yes"\n'
+                 '    except OSError: return "no"\n'
+                 'pid = sys.argv[1]\n'
+                 'print(tried(lambda: os.kill(int(pid), 0)), tried(lambda: open(f"/proc/{pid}/cmdline").read()),\n'
+                 '      tried(lambda: open("/proc/self/cmdline").read()))\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            for old, new in (('%h/.local/lib/sandbox-game/sandbox-landlock', str(landlock)), ('%E', tmp), ('%t', tmp)):
+                command = [word.replace(old, new) for word in command]
+            (Path(tmp) / 'pipewire').mkdir()
+            (Path(tmp) / 'sandbox-pulse').mkdir()
+            result = subprocess.run([*command[:-3], sys.executable, '-c', probe, str(os.getpid())],
+                                    capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.stdout.split(), ['no', 'no', 'yes'], result.stderr)
 
     def test_access_script_claims_clients_only_after_activation(self):
         text = (ROOT / 'audio/sandbox-access.lua').read_text()
