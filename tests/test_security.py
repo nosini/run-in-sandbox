@@ -221,6 +221,7 @@ got = {name: call(SOCKET, *args) for name, args in {
     "sctp": (INET, STREAM, 132), "sctp6": (INET6, STREAM, 132), "mptcp": (INET, STREAM, 262),
     "smc": (INET, STREAM, 256), "l2tp": (INET, DGRAM, 115), "udplite": (INET, DGRAM, 136),
     "seqpacket": (INET, SEQPACKET, 0), "seqpacket-cloexec": (INET6, SEQPACKET | CLOEXEC, 0),
+    "dccp": (INET, 6, 0), "dccp6": (INET6, 6 | CLOEXEC, 0), "rdm": (INET, 4, 0),
     "high": (INET, STREAM, 1 << 32 | 132),
     "xfrm": (NETLINK, RAW, 6), "iscsi": (NETLINK, RAW, 8), "netfilter": (NETLINK, RAW, 12),
     "generic": (NETLINK, RAW, 16), "crypto": (NETLINK, RAW, 21)}.items()}

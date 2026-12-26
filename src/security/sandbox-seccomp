@@ -86,7 +86,7 @@ NESTED_SOCKET_FAMILIES = (AF_UNIX, AF_NETLINK)
 SYS_SOCKET, SYS_SOCKETPAIR, SYS_SETSOCKOPT = 1, 8, 14   # socketcall()'s first argument
 IP_PROTOCOLS = (0, 1, 6, 17, 58)        # the type's default, ICMP, TCP, UDP, ICMPv6
 NETLINK_PROTOCOLS = (0, 15)             # NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT
-SOCK_TYPE_MASK, SOCK_SEQPACKET = 0xF, 5
+SOCK_TYPE_MASK, IP_SOCK_TYPES = 0xF, (1, 2, 3)     # stream, datagram, raw
 SOL_TCP, TCP_ULP = 6, 31
 RLIMIT_CORE = 4
 INT = 0xFFFFFFFF        # the part of an int argument the kernel looks at
@@ -320,9 +320,11 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False, nested=F
                      ArgCmp(2, CMP_EQ, protocol, 0))
         rule(act(EPROTONOSUPPORT), "socket", of_family,
              ArgCmp(2, CMP_GE, max(protocols) + 1, 0))
-        if family != AF_NETLINK:        # SCTP again, as a type's default protocol
-            rule(act(EPROTONOSUPPORT), "socket", of_family,
-                 ArgCmp(1, CMP_MASKED_EQ, SOCK_TYPE_MASK, SOCK_SEQPACKET))
+        if family != AF_NETLINK:        # SCTP and DCCP again, as a type's default protocol
+            for kind in range(SOCK_TYPE_MASK + 1):
+                if kind not in IP_SOCK_TYPES:
+                    rule(act(EPROTONOSUPPORT), "socket", of_family,
+                         ArgCmp(1, CMP_MASKED_EQ, SOCK_TYPE_MASK, kind))
     rule(act(errno.ENOPROTOOPT), "setsockopt", ArgCmp(1, CMP_MASKED_EQ, INT, SOL_TCP),
          ArgCmp(2, CMP_MASKED_EQ, INT, TCP_ULP))
     # Only i386 has socketcall. libseccomp already refuses these two calls
