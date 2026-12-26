@@ -17,6 +17,7 @@ import os
 import re
 import resource
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import socket
@@ -5659,9 +5660,10 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         time.sleep(0.5)
         self.assertEqual((self.base / "log").read_bytes(), text)
 
-    def disk_watch(self, rooms, unit="sandbox-game-game-1.scope", freeze=0):
+    def disk_watch(self, rooms, unit="sandbox-game-game-1.scope", freeze="exit 0"):
         """What the watcher runs and says as the free space, in MiB, goes
-        through ROOMS; it is ended after the last."""
+        through ROOMS, None for what cannot be told; it is ended after the
+        last. FREEZE is what systemctl does when asked for that."""
         code = repo_path("sandbox-game").read_text().split("DISK_WATCH <<'EOF' || true\n", 1)[1].split("\nEOF\n", 1)[0]
         log = self.base / "watch.log"
         log.write_text("")
@@ -5669,13 +5671,14 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
             stub = self.base / "bin" / name
             stub.parent.mkdir(exist_ok=True)
             stub.write_text(f'#!/bin/sh\necho "{name} $*" >> {str(log)!r}\n'
-                            f'[ "$2" != freeze ] || exit {freeze}\n')
+                            f'[ "$2" != freeze ] || {{ {freeze}; }}\n')
             stub.chmod(0o755)
         fake = ("import os, signal, time, types\n"
                 f"rooms = iter({[rooms[0], *rooms]!r})\n"
                 "def statvfs(folder):\n"
-                "    left = next(rooms, None)\n"
-                "    if left is None: os.kill(os.getpid(), signal.SIGTERM)\n"
+                "    left = next(rooms, 'end')\n"
+                "    if left is None: raise OSError('gone')\n"
+                "    if left == 'end': os.kill(os.getpid(), signal.SIGTERM)\n"
                 "    return types.SimpleNamespace(f_bavail=left, f_frsize=1 << 20)\n"
                 "os.statvfs, time.sleep = statvfs, lambda seconds: None\n")
         result = subprocess.run([sys.executable, "-I", "-c", fake + code, "/captures/game", "game", unit,
@@ -5696,11 +5699,55 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertEqual(self.disk_watch([600, 500, 400])[0], [])
         self.assertEqual(self.disk_watch([600, 290])[0], [f"freeze {unit}", f"thaw {unit}"])
         # No scope, or one that cannot be frozen: a warning, said once.
-        for options in ({"unit": ""}, {"freeze": 1}):
+        for options in ({"unit": ""}, {"freeze": "exit 1"}):
             calls, told, said = self.disk_watch([9000, 10, 9, 8], **options)
-            self.assertNotIn(f"thaw {unit}", calls)
             self.assertEqual(told, 1)
             self.assertNotIn("paused", said)
+        # A scope that is not there yet is paused as soon as it is.
+        once = f"[ -e {self.base}/tried ] || {{ : > {self.base}/tried; exit 1; }}"
+        calls, told, said = self.disk_watch([9000, 10, 9, 8], freeze=once)
+        self.assertEqual(calls, [f"freeze {unit}"] * 2 + [f"thaw {unit}"])
+        self.assertIn("is paused until there is more room", said)
+        # Not over and over: the user may have let it go on.
+        self.assertEqual(self.disk_watch([9000, 10, 9, 8, 7])[0], [f"freeze {unit}", f"thaw {unit}"])
+        # Launched with nothing left at all.
+        self.assertEqual(self.disk_watch([0, 0])[0], [f"freeze {unit}", f"thaw {unit}"])
+
+    def test_the_disk_is_watched_for_as_long_as_the_game_runs(self):
+        def watchers():
+            found = []
+            for entry in Path("/proc").glob("[0-9]*/cmdline"):
+                try:
+                    words = entry.read_bytes().split(b"\0")
+                except OSError:
+                    continue
+                if str(self.home / "game-sandboxes" / "game").encode() in words and b"almost full" in b" ".join(words):
+                    found.append(entry.parent.name)
+            return found
+        for reserve, count in (("1", 1), ("0", 0)):
+            with self.subTest(reserve=reserve), subprocess.Popen(
+                    [str(repo_path("sandbox-game")), "--headless", str(self.game), "/bin/sh", "-c", "echo on; read line"],
+                    env={**self.env, "SANDBOX_DISK_RESERVE": reserve}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL) as launch:
+                self.assertEqual(launch.stdout.readline(), b"on\n")
+                self.assertEqual(len(watchers()), count)
+                launch.stdin.close()
+                self.assertEqual(launch.wait(15), 1)
+            self.assertEqual(watchers(), [])
+        self.env["SANDBOX_DISK_RESERVE"] = "1G"
+        self.assertIn("invalid SANDBOX_DISK_RESERVE", self.cli("--headless", self.game, "true", check=False).stderr)
+
+    def test_the_disk_watcher_never_leaves_a_game_paused(self):
+        unit = "sandbox-game-game-1.scope"
+        # Told to end while the freeze is on its way.
+        self.assertEqual(self.disk_watch([9000, 10], freeze="kill -TERM $PPID; sleep 0.3; echo done >> "
+                                         + shlex.quote(str(self.base / "watch.log")))[0],
+                         [f"freeze {unit}", f"thaw {unit}"])
+        self.assertRegex((self.base / "watch.log").read_text(), r"(?s)freeze.*done.*thaw")
+        # The folder it looks at is gone.
+        calls, _, said = self.disk_watch([9000, 10, None])
+        self.assertEqual(calls, [f"freeze {unit}", f"thaw {unit}"])
+        self.assertIn("Can no longer tell", said)
 
     def test_newer_mount_calls_are_refused_too(self):
         # open_tree_attr is 467 everywhere; bad arguments, so allowed it would

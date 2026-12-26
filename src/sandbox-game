@@ -2861,10 +2861,16 @@ cleanup() {
         kill -KILL "$CHILD" 2>/dev/null || true
         CHILD=""
     fi
-    # A paused game would not hear that it should end: this lets it go on.
+    # A paused game would not hear that it should end: this lets it go on. The
+    # watcher does that as it ends; one that will not end, or did not end well,
+    # may have left the game paused.
     if [ -n "$DISK_WATCH_PID" ]; then
         kill -TERM "$DISK_WATCH_PID" 2>/dev/null || true
-        wait "$DISK_WATCH_PID" 2>/dev/null || true
+        n=0
+        while [ "$n" -lt 60 ] && kill -0 "$DISK_WATCH_PID" 2>/dev/null; do sleep 0.05; n=$((n + 1)); done
+        kill -KILL "$DISK_WATCH_PID" 2>/dev/null || true
+        wait "$DISK_WATCH_PID" 2>/dev/null || [ "${#SCOPE[@]}" = 0 ] \
+            || timeout 5 systemctl --user thaw "sandbox-game-$NAME-$$.scope" 2>/dev/null || true
         DISK_WATCH_PID=""
     fi
     # A still-running bwrap holds the fuse mounts of the NET path; end it
@@ -5622,7 +5628,7 @@ fi
 read -r -d '' DISK_WATCH <<'EOF' || true
 import ctypes, os, signal, subprocess, sys, time
 folder, name, unit, reserve, launcher = *sys.argv[1:4], int(sys.argv[4]) << 20, int(sys.argv[5])
-os.closerange(3, 1024)                          # the sandbox's lock among them
+os.closerange(3, os.sysconf("SC_OPEN_MAX"))     # the sandbox's lock among them
 signal.signal(signal.SIGINT, signal.SIG_IGN)    # Ctrl-C is the launcher's to act on
 ctypes.CDLL(None).prctl(1, signal.SIGTERM)      # PR_SET_PDEATHSIG
 if os.getppid() != launcher:
@@ -5643,31 +5649,63 @@ def say(text):
     print("sandbox-game: " + text, file=sys.stderr, flush=True)
     run("notify-send", "-u", "critical", "--", "sandbox-game: " + name, text)
 
+# Told to end while the freeze is on its way, it waits for that: thawed any
+# sooner, the game would be frozen after it, for good.
+def freeze():
+    global freezing, frozen
+    freezing = frozen = True
+    done = run("systemctl", "--user", "freeze", unit)
+    freezing = False
+    if ending:
+        end()
+    return done
+
 def end(*_):
-    if paused:
+    global ending
+    ending = True
+    if freezing:
+        return
+    if frozen:
         run("systemctl", "--user", "thaw", unit)
     os._exit(0)
 
-paused = low = False
+paused = low = freezing = frozen = ending = False
+tries = 0
 signal.signal(signal.SIGTERM, end)
-floor = min(reserve, room() // 2)
-while True:
-    left = room()
-    if not low and left < floor:
-        low = True
-        paused = bool(unit) and run("systemctl", "--user", "freeze", unit)
-        text = f"The disk is almost full: {left >> 20} MiB left for {folder}."
-        if paused:
-            text += (f" {name} is paused until there is more room. To go on without: "
-                     f"systemctl --user thaw {unit}")
-        say(text)
-    elif low and left >= floor + floor // 2:
-        if paused:
-            run("systemctl", "--user", "thaw", unit)
-            say(f"There is room on the disk again; {name} goes on.")
-        low = paused = False
-    # Often enough for a disk that takes 4 GB a second.
-    time.sleep(2 if low else min(10, max(0.25, (left - floor) / (4 << 30))))
+try:
+    # (A MiB at the least: launched with nothing left, half of that is nothing.)
+    floor = max(1 << 20, min(reserve, room() // 2))
+    while True:
+        left = room()
+        if left < floor:
+            # Again if it fails: the scope may not be there yet, just after the
+            # launch. Not once it was paused: then the user let it go on.
+            if unit and not paused and tries < 15:
+                tries += 1
+                paused = freeze()
+                told = low and not paused
+            else:
+                told = low
+            low = True
+            if not told:
+                text = f"The disk is almost full: {left >> 20} MiB left for {folder}."
+                if paused:
+                    text += (f" {name} is paused until there is more room. To go on without: "
+                             f"systemctl --user thaw {unit}")
+                say(text)
+        elif low and left >= floor + floor // 2:
+            thawed = not frozen or run("systemctl", "--user", "thaw", unit)
+            if thawed or not paused:            # or else again in a moment
+                if paused:
+                    say(f"There is room on the disk again; {name} goes on.")
+                low = paused = frozen = False
+                tries = 0
+        # Often enough for a disk that takes 4 GB a second.
+        time.sleep(2 if low else min(10, max(0.25, (left - floor) / (4 << 30))))
+except OSError as error:
+    say(f"Can no longer tell how full the disk is: {error}")
+finally:
+    end()
 EOF
 start_disk_watch() {
     [ "$DISK_RESERVE" -gt 0 ] && [ -n "$DISK_FREE" ] || return 0
