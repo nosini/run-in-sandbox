@@ -8284,6 +8284,20 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
                    if a == "--ro-bind-try" and args[i + 1] == empty}
         self.assertEqual(present - covered, set())
 
+    def test_a_device_gone_by_the_start_does_not_fail_it(self):
+        # bwrap cannot cover what is not there, in a /sys mounted read-only.
+        source = repo_path("sandbox-game").read_text()
+        function = "drop_gone_devices() {" + source.split("\ndrop_gone_devices() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        words = ["bwrap", "--ro-bind-try", "/cap/.empty", "/sys/class/net/lo/address",
+                 "--ro-bind-try", "/cap/.empty", "/sys/class/net/gone/address",
+                 "--tmpfs", "/sys/devices/gone/power_supply", "--remount-ro", "/sys/devices/gone/power_supply",
+                 "--tmpfs", "/sys/devices/system", "--ro-bind-try", "/gone", "/sys/x", "--tmpfs", "/tmp",
+                 "--chdir", "/game"]
+        kept = subprocess.run(["bash", "-euc", 'CAP=/cap; BWRAP=( "$@" )\n' + function +
+                               'drop_gone_devices; printf "%s\\n" "${BWRAP[@]}"', "bash", *words],
+                              capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual(kept, words[:4] + words[11:])
+
     def test_attach_socket_is_made_above_the_game(self):
         # Under gamescope the game's sandbox-landlock runs in gamescope's
         # domain when it makes the socket: that layer may write there, the

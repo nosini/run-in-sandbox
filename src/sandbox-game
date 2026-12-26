@@ -5016,10 +5016,9 @@ for f in /proc/cmdline /proc/modules \
 done
 # One realpath for all of them: there can be a hundred, and one each took a
 # quarter of the launch. It passes over a file that is gone by now.
-# -try: a device can go between this and bwrap -- a wireless mouse or
-# headset reconnecting takes its input and battery entries with it --
-# and then there is nothing left to cover, where a plain bind would fail
-# the launch.
+# A device can go between this and bwrap -- a wireless mouse or headset
+# reconnecting takes its input and battery entries with it -- and bwrap fails
+# where there is nothing left to cover: see drop_gone_devices.
 if [ "${#ID_FILES[@]}" -gt 0 ]; then
     while IFS= read -r -d '' target; do
         ID_ARGS+=( --ro-bind-try "$CAP/.empty" "$target" )
@@ -6735,6 +6734,23 @@ fi
 if [ "$DISCORD" != off ] && [ -z "$DISCORD_PID" ]; then
     start_discord_helper detect || true
 fi
+# What ID_ARGS covers in /sys and is no longer there, taken out again right
+# before the start: a controller that fell asleep since must not fail it.
+drop_gone_devices() {
+    local -a kept=()
+    local i=0 n
+    while [ "$i" -lt "${#BWRAP[@]}" ]; do
+        n=1
+        case "${BWRAP[i]} ${BWRAP[i+1]-}" in
+            "--ro-bind-try $CAP/.empty") n=3; [ -e "${BWRAP[i+2]}" ] || { i=$((i + n)); continue; } ;;
+            "--tmpfs /sys/devices/"*|"--remount-ro /sys/devices/"*)
+                n=2; [ -d "${BWRAP[i+1]}" ] || { i=$((i + n)); continue; } ;;
+        esac
+        kept+=( "${BWRAP[@]:i:n}" ); i=$((i + n))
+    done
+    BWRAP=( "${kept[@]}" )
+}
+drop_gone_devices
 start_disk_watch
 start_log_relay
 PLAY_START="$(date +%s)"
