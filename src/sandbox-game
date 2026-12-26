@@ -5567,16 +5567,26 @@ if dropped:
 write(tail)
 EOF
 # (Descriptors 22 and 23: one bash picks could be a number used further down.)
+# A descriptor of a file that is only open for reading takes no output, and is
+# passed on as it is.
+writes_a_file() {                     # $1 = descriptor
+    local key value
+    [ -f "/proc/self/fd/$1" ] || return 1
+    while read -r key value; do
+        [ "$key" != flags: ] || { [ "$((8#$value & 3))" != 0 ]; return; }
+    done < "/proc/self/fdinfo/$1"
+    return 1
+}
 start_log_relay() {
     [ "$((10#$LOG_LIMIT))" -gt 0 ] || return 0
     local same=0
-    [ ! /proc/self/fd/1 -ef /proc/self/fd/2 ] || same=1
-    if [ -f /proc/self/fd/1 ]; then
+    [ ! /proc/self/fd/1 -ef /proc/self/fd/2 ] || ! writes_a_file 2 || same=1
+    if writes_a_file 1; then
         exec 22> >(exec python3 -I -c "$LOG_RELAY" "$((10#$LOG_LIMIT))")
         LOG_RELAYS+=( "$!" ); GAME_OUT=22
         [ "$same" = 0 ] || { GAME_ERR="$GAME_OUT"; return 0; }
     fi
-    if [ -f /proc/self/fd/2 ]; then
+    if writes_a_file 2; then
         exec 23> >(exec python3 -I -c "$LOG_RELAY" "$((10#$LOG_LIMIT))" >&2)
         LOG_RELAYS+=( "$!" ); GAME_ERR=23
     fi

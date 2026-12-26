@@ -5582,6 +5582,21 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.assertEqual(dropped, 63 * len(lines) - 2 * (1 << 20))
         self.assertLess(after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime, 2)
 
+    def test_a_read_only_standard_output_loses_no_errors(self):
+        # Both the same file, one of them open for reading only.
+        log = self.base / "log"
+        log.write_text("")
+        for out, err, expected in (("r", "a", "to err\n"), ("a", "r", "to out\n")):
+            log.write_text("")
+            with log.open(out) as stdout, log.open(err) as stderr:
+                subprocess.run([str(repo_path("sandbox-game")), "--headless", str(self.game), "/bin/sh", "-c",
+                                "echo to out; echo to err >&2; true"], stdin=subprocess.DEVNULL, stdout=stdout,
+                               stderr=stderr, env=self.env, timeout=60, check=True)
+            text = log.read_text()
+            with self.subTest(out=out, err=err):
+                self.assertTrue(text.endswith(expected), text)
+                self.assertEqual(text.count("to "), 1, text)
+
     def test_the_log_relay_writes_the_end_when_told(self):
         # It outlives a SIGTERM to the whole group, as the game still ends, and
         # writes what it has kept when the launcher says so.
