@@ -647,9 +647,9 @@ a file or URL has no signature to check either.
 ## Memory, CPU and task limits
 
 The sandbox runs in a transient systemd scope,
-`sandbox-game-<name>-<pid>.scope`, capped at 80% of RAM, 4096 tasks, and all but
-one core's worth of CPU time. That turns a leak or a fork bomb into a dead game
-instead of a frozen desktop, leaves the rest of the desktop a core however hard
+`sandbox-game-<name>-<pid>.scope`, capped at 80% of RAM, half the swap, 4096
+tasks, and all but one core's worth of CPU time. That turns a leak or a fork
+bomb into a dead game instead of a frozen desktop, leaves the rest of the desktop a core however hard
 the game (or a miner hidden in it) works, and gives the user a handle on it:
 
 ```sh
@@ -723,7 +723,7 @@ them, and `--require LIST` adds to them for one launch:
 | `landlock` | reach past its mounts | Landlock in the kernel |
 | `scoped` | signal, or connect to abstract sockets of, anything outside its own Landlock domain | Landlock ABI 6 (Linux 6.12) |
 | `private-display` | reach the desktop's display server | a private display (the default gamescope, or `--headless`), not `--host-x11`, plain `--wayland` or split display; and a kernel whose Landlock can restrict connecting to sockets |
-| `limits` | take more than 80% of memory, all cores or 4096 tasks | the memory, CPU and pids controllers delegated to the user manager, each limit verified in force |
+| `limits` | take more than 80% of memory, half the swap, all cores or 4096 tasks | the memory, CPU and pids controllers delegated to the user manager, each limit verified in force |
 | `audio` | record, or load sound server modules | `./install.sh --restrict-audio`; under a uid of its own no sound at all also qualifies |
 | `seccomp` | make the calls the filter blocks | not `SANDBOX_SECCOMP=log` |
 

@@ -1056,6 +1056,10 @@ reset_install() {                     # $1 = NAME
 # and would have the game give way to a busy browser tab. A game rarely keeps
 # every core busy; shader compiles lose 1/N.
 #
+# Half the swap there is at most: the memory limit does not count it, so a leak
+# would go on to fill it all, and the desktop with nothing left there stalls.
+# (In bytes; a percentage would be one of memory.)
+#
 # Sets LIMITS (the scope properties), CPUS, SCOPE (systemd-run up to its
 # options) and UNLIMITED (the controllers a scope here cannot limit, space
 # separated); returns 1 when there is no user manager to ask. It asks with a
@@ -1065,10 +1069,12 @@ reset_install() {                     # $1 = NAME
 # emptied, and there memory and CPU limits are accepted without a word and
 # never applied.
 probe_limits() {
-    local controllers=( memory pids )
+    local controllers=( memory pids ) swap
     LIMITS=( -p MemoryHigh=72% -p MemoryMax=80% -p TasksMax=4096 )
     CPUS="$(nproc 2>/dev/null || echo 1)"
     [ "$CPUS" -lt 2 ] || { LIMITS+=( -p "CPUQuota=$(( (CPUS - 1) * 100 ))%" ); controllers+=( cpu ); }
+    swap="$(awk '/^SwapTotal:/ {printf "%.0f", $2 * 512}' /proc/meminfo 2>/dev/null)" || swap=0
+    [ "${swap:-0}" = 0 ] || { LIMITS+=( -p "MemorySwapMax=$swap" ); controllers+=( swap ); }
     SCOPE=( systemd-run --user --scope --quiet --collect )
     # systemd-run 254+ expands ${VAR} in the command it runs, as unit files
     # do, and blanks what it cannot parse: `b=${f##*/}` in the NW.js launch
@@ -1085,7 +1091,8 @@ probe_limits() {
         && UNLIMITED="$("${SCOPE[@]}" "${LIMITS[@]}" -- /bin/sh -c '
             d="/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)"
             for c do
-                v="$(cat "$d/$c.max" 2>/dev/null)" || v=max
+                f="$c"; [ "$c" != swap ] || f=memory.swap
+                v="$(cat "$d/$f.max" 2>/dev/null)" || v=max
                 [ "${v%% *}" != max ] || printf "%s " "$c"
             done' sh "${controllers[@]}" 2>/dev/null \
             4<&- 5<&- 6<&- 7<&- 8<&- 9<&- 14<&- 18>&- 19<&- 20<&- 21<&-)" \
@@ -1340,9 +1347,9 @@ check_host() {
     elif [ -n "$UNLIMITED" ]; then
         _check_line '!!' limits "no ${UNLIMITED// / or } limit: not delegated to the user manager (docs/isolation.md: \"Memory, CPU and task limits\")"
     elif [ "$CPUS" -ge 2 ]; then
-        _check_line ok limits "80% of memory, $((CPUS - 1)) of $CPUS cores, 4096 tasks"
+        _check_line ok limits "80% of memory, half the swap, $((CPUS - 1)) of $CPUS cores, 4096 tasks"
     else
-        _check_line ok limits "80% of memory, 4096 tasks"
+        _check_line ok limits "80% of memory, half the swap, 4096 tasks"
     fi
 
     if [ -S "$rt/sandbox-pulse/native" ]; then
@@ -5383,8 +5390,9 @@ if probe_limits; then
         exit 1
     fi
     SCOPE+=( --unit "sandbox-game-$NAME-$$" "${LIMITS[@]}" -- )
+    CONTROLLERS="${UNLIMITED/% swap}"          # that one is the memory controller's
     [ -z "$UNLIMITED" ] || echo "sandbox-game: warning: running without ${UNLIMITED// / or } limits: the systemd" \
-        "user manager has no ${UNLIMITED// / or } controller delegated to it" \
+        "user manager has no ${CONTROLLERS// / or } controller delegated to it" \
         "(see \"Memory, CPU and task limits\" in docs/isolation.md)" >&2
 else
     required limits && { echo "sandbox-game: not starting $NAME: it requires limits, and there is no systemd user manager" >&2

@@ -1340,14 +1340,12 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
             self.skipTest("systemd user manager unreachable; scope not used")
         self.assertEqual(result.stdout, literal)
 
-    def test_scope_leaves_the_desktop_a_core(self):
-        # Needs the user manager, as above. Read from out here: the game sees
-        # no cgroup tree. The scope is named after the launcher's PID.
+    def limits_of_a_launch(self, *files):
+        """What FILES of a running game's cgroup hold, None for one that is not
+        there, and what the launch said. Read from out here: the game sees no
+        cgroup tree. The scope is named after the launcher's PID."""
         if "XDG_RUNTIME_DIR" not in os.environ:
             self.skipTest("no XDG_RUNTIME_DIR, so no systemd user manager")
-        cpus = len(os.sched_getaffinity(0))
-        if cpus < 2:
-            self.skipTest("one CPU: nothing to leave over")
         self.env["XDG_RUNTIME_DIR"] = os.environ["XDG_RUNTIME_DIR"]
         proc = subprocess.Popen(
             [str(repo_path("sandbox-game")), "--headless", self.game, "sleep", "60"],
@@ -1362,18 +1360,37 @@ chmod +x /compat/pfx/drive_c/Test/play.exe
             if scope or proc.poll() is not None:
                 break
             time.sleep(0.1)
-        cpu_max = (scope / "cpu.max").read_text().split() \
-            if scope and (scope / "cpu.max").exists() else None
+        held = [(scope / f).read_text().split() if scope and (scope / f).exists() else None
+                for f in files]
         self.cli("--stop", "game", check=False)
         stderr = proc.communicate(timeout=15)[1]
         if "no systemd user manager" in stderr:
             self.skipTest("systemd user manager unreachable; scope not used")
+        self.assertIsNotNone(scope, stderr)
+        return held, stderr
+
+    def test_scope_leaves_the_desktop_a_core(self):
+        # Needs the user manager, as above.
+        cpus = len(os.sched_getaffinity(0))
+        if cpus < 2:
+            self.skipTest("one CPU: nothing to leave over")
+        (cpu_max,), stderr = self.limits_of_a_launch("cpu.max")
         if "cpu controller delegated" in stderr:
             # Said at launch, which is all the launcher can do about it.
             self.skipTest("no cpu controller delegated to the user manager (as warned)")
-        self.assertIsNotNone(scope, stderr)
         self.assertEqual(cpu_max, [str((cpus - 1) * 100000), "100000"],
                          "no CPU cap, and no warning about it either")
+
+    def test_a_game_leaves_half_the_swap(self):
+        with open("/proc/meminfo") as stream:
+            total = next(int(line.split()[1]) for line in stream if line.startswith("SwapTotal:"))
+        if not total:
+            self.skipTest("no swap here")
+        (swap,), stderr = self.limits_of_a_launch("memory.swap.max")
+        if re.search(r"running without [^:]*swap", stderr):
+            self.skipTest("no memory controller delegated to the user manager (as warned)")
+        page = os.sysconf("SC_PAGE_SIZE")
+        self.assertEqual(int(swap[0]), total * 512 // page * page)
 
     def test_sys_describes_devices_not_the_machine(self):
         # The device half of /sys, where GPUs, CPUs and input are found; not
