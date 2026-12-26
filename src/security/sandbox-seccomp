@@ -146,6 +146,11 @@ BLOCK = {
 # What bwrap needs to set up a sandbox, for --nested: the manager's icon reader.
 # Its image library, Glycin, decodes in a bwrap of its own.
 NESTED = {"unshare", "mount", "umount", "umount2", "pivot_root", "mount_setattr"}
+# And what neither it nor the reader needs. A user namespace of its own gives
+# the reader capabilities in there, so here these are worth refusing.
+NESTED_BLOCK = ("setns", "chroot", "sethostname", "setdomainname", "userfaultfd",
+                "fanotify_init", "pidfd_getfd", "memfd_secret")
+NESTED_NETLINK_PROTOCOLS = (0,)         # NETLINK_ROUTE, for bwrap to bring lo up
 
 # Where distributions keep the 32-bit libc: Fedora and openSUSE, Arch, Debian.
 I386_LIBCS = ("/usr/lib/libc.so.6", "/usr/lib32/libc.so.6",
@@ -280,7 +285,10 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False, nested=F
         for name in names:
             if not nested or name not in NESTED:
                 rule(act(err, name), name)
-    if not nested:
+    if nested:
+        for name in NESTED_BLOCK:
+            rule(act(EPERM), name)
+    else:
         rule(act(EPERM), "clone",
              ArgCmp(0, CMP_MASKED_EQ, CLONE_NEWUSER, CLONE_NEWUSER))
     # userfaultfd only when it would handle faults taken inside the kernel:
@@ -316,7 +324,7 @@ def build(lib, compat=True, socket_families=SOCKET_FAMILIES, log=False, nested=F
         rule(act(EAFNOSUPPORT), name,
              ArgCmp(0, CMP_GE, max(families) + 1, 0))
     for family, protocols in ((AF_INET, IP_PROTOCOLS), (AF_INET6, IP_PROTOCOLS),
-                              (AF_NETLINK, NETLINK_PROTOCOLS)):
+                              (AF_NETLINK, NESTED_NETLINK_PROTOCOLS if nested else NETLINK_PROTOCOLS)):
         if family not in socket_families:
             continue
         of_family = ArgCmp(0, CMP_EQ, family, 0)

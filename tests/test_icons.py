@@ -275,7 +275,8 @@ class ManagerIconTests(unittest.TestCase):
                  "def call(*args):\n"
                  "    ctypes.set_errno(0); libc.syscall(*args); return ctypes.get_errno()\n"
                  "print(open('/proc/self/status').read().split('Seccomp:')[1].split()[0], flush=True)\n"
-                 "print(call(250, 0, 0, 0), call(101, 0, 0, 0, 0), call(41, 2, 1, 0), call(425, 1, 0), flush=True)\n"
+                 "print(call(250, 0, 0, 0), call(101, 0, 0, 0, 0), call(41, 2, 1, 0), call(425, 1, 0),\n"
+                 "      call(323, 1), call(308, -1, 0), call(161, 0), call(41, 16, 3, 15), call(41, 16, 3, 0), flush=True)\n"
                  "import resource\n"
                  "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
                  "print(*resource.getrlimit(resource.RLIMIT_CORE), flush=True)\n"
@@ -284,9 +285,12 @@ class ManagerIconTests(unittest.TestCase):
                                    seccomp=library.icon_filter)
         lines = result.stdout.decode().split("\n")
         self.assertEqual(lines[0], "2", result.stderr)
-        if os.uname().machine == "x86_64":     # keyctl, ptrace, an IP socket, io_uring
-            self.assertEqual(lines[1].split(), [str(n) for n in (errno.EPERM, errno.EPERM, errno.EAFNOSUPPORT,
-                                                                 errno.ENOSYS)])
+        if os.uname().machine == "x86_64":
+            # keyctl, ptrace, an IP socket, io_uring; userfaultfd for user mode alone,
+            # setns, chroot, device events; and the routing socket bwrap needs.
+            self.assertEqual(lines[1].split(), [str(n) for n in (
+                errno.EPERM, errno.EPERM, errno.EAFNOSUPPORT, errno.ENOSYS,
+                errno.EPERM, errno.EPERM, errno.EPERM, errno.EPROTONOSUPPORT, 0)])
         # What crashes in there does not start the host's crash handler.
         if resource.getrlimit(resource.RLIMIT_CORE)[1] != 0:
             self.assertEqual(lines[2], "1 1")

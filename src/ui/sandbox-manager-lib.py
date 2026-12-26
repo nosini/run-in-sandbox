@@ -985,8 +985,10 @@ class Library:
                 # The parser/decoder gets one open file, no home, display or network.
                 # New GdkPixbuf builds invoke their own Glycin sandbox, so
                 # permit that nested decoder while isolating the PE reader too.
-                # The syscall filter leaves open what a bwrap needs and no
-                # more. Landlock cannot help: under it nothing may mount.
+                # The syscall filter refuses what neither of them needs. User
+                # namespaces, mounts and routing sockets stay open to it, as a
+                # bwrap takes those. Landlock cannot help: under it nothing
+                # may mount.
                 args = ["bwrap", "--unshare-all", "--unshare-user",
                         "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
                         "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
