@@ -458,6 +458,37 @@ class SupervisorHelperTests(unittest.TestCase):
             self.assertIn('kill "$AGENT_PID"', txt)
             self.assertIn('python3 -I /helpers/sandbox-vm-guest-agent --scope-exec -- "$@"', txt)
 
+    def test_attach_service_answers_the_host_alone(self):
+        import threading
+        from importlib.machinery import SourceFileLoader
+        agent = SourceFileLoader("guest_agent_cid", str(AGENT_BIN)).load_module()
+
+        class Listener:
+            def __init__(self, peers):
+                self.peers = list(peers)
+
+            def accept(self):
+                if not self.peers:
+                    raise OSError("done")
+                return self.peers.pop(0)
+
+        def accepted(cid):
+            ours, theirs = socket.socketpair()
+            self.addCleanup(theirs.close)
+            server = agent.AttachServer.__new__(agent.AttachServer)
+            server.stop_event, server.unix_socket = threading.Event(), None
+            server.srv, served = Listener([(ours, (cid, 1234))]), []
+            server._serve = lambda conn: (served.append(conn), conn.close())
+            before = set(threading.enumerate())
+            server._accept_loop()
+            for thread in set(threading.enumerate()) - before:
+                thread.join(5)
+            return len(served), ours.fileno()
+
+        self.assertEqual(accepted(2), (1, -1))          # the host
+        self.assertEqual(accepted(3), (0, -1))          # the guest itself
+        self.assertEqual(accepted(1), (0, -1))          # and by way of loopback
+
     def test_build_host_net_policy_and_stop_verifies_pasta_exe(self):
         from unittest import mock
         fake_addrs = json.dumps([{

@@ -595,11 +595,16 @@ class AttachServer:
     def _accept_loop(self):
         while not self.stop_event.is_set():
             try:
-                conn, _ = self.srv.accept()
+                conn, peer = self.srv.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
+            # The host alone may ask: a program in the guest that reaches this
+            # port would start others outside its own Landlock scope.
+            if self.unix_socket is None and peer[0] != VMADDR_CID_HOST:
+                conn.close()
+                continue
             t = threading.Thread(target=self._serve, args=(conn,), daemon=True)
             t.start()
 
