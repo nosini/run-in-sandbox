@@ -302,7 +302,12 @@ def check_imports(tmp, debug):
         server.listen()
         server.settimeout(5)
 
-        def serve():
+        disk = owned(os.open(__file__, os.O_RDONLY))
+        timer = owned(os.timerfd_create(time.CLOCK_MONOTONIC, flags=os.TFD_CLOEXEC))
+        shm = owned(os.memfd_create("shm", os.MFD_ALLOW_SEALING))
+        os.write(shm, bytes([42]))
+
+        def serve(extra):
             conn, _ = server.accept()
             with conn:
                 socket.send_fds(conn, [b"p"], [pidfd])
@@ -320,8 +325,12 @@ def check_imports(tmp, debug):
 
         with ThreadPoolExecutor(1) as pool:
             for enabled in (False, True):
+                if extra:
+                    for tag, fd in ((b"c", device), (b"s", server.fileno()), (b"f", disk),
+                                    (b"t", timer), (b"m", shm)):
+                        socket.send_fds(conn, [tag], [fd])
                 mode = "enabled" if enabled else "disabled"
-                task = pool.submit(serve)
+                task = pool.submit(serve, enabled)
                 code = sandbox(tmp, "import-" + mode, ["/test/import", mode], {},
                                {"/fixture": fixture}, dmabuf=enabled, debug=debug)
                 if code:
