@@ -1918,7 +1918,18 @@ def managed_network(net):
             fail("could not apply the sandbox's network rules")
 
 
+def end_with(parent):
+    """SIGKILL for this process when PARENT, its parent, dies. bwrap's
+    --die-with-parent sees to that only from its own start: a parent already
+    gone by then goes unnoticed, and the game would run on with nothing above
+    it -- no launcher to clean up after it, no render server."""
+    check(libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0), "PR_SET_PDEATHSIG")
+    if os.getppid() != parent:              # it died before this
+        sys.exit(1)
+
+
 def managed_launch(cap, argv, net=None):
+    parent = os.getppid()
     if why := managed_identity_error():
         fail(why)
     me, my_gid = os.getuid(), os.getgid()
@@ -2001,6 +2012,7 @@ def managed_launch(cap, argv, net=None):
     os.setgroups([])
     os.setresgid(0, 0, 0)
     os.setresuid(0, 0, 0)
+    end_with(parent)                        # only now: a new uid clears it
     unshare(CLONE_NEWNS)
     mount(None, "/", None, MS_REC | MS_PRIVATE)
     place(delegated)

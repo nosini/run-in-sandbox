@@ -12853,6 +12853,58 @@ print(json.dumps({"owner": st.st_uid, "mode": stat.S_IMODE(st.st_mode), "peer": 
                 self.assertTrue((self.home / "game-sandboxes/venus/managed-uid").exists())
                 self.assertFalse((self.runtime / "sandbox-venus").exists())
 
+    def test_sandbox_ends_with_a_parent_killed_before_bwrap_starts(self):
+        # Changing to the managed root clears the parent-death signal, and
+        # bwrap's --die-with-parent takes a parent that is already gone for
+        # the one to stay with. A stand-in that never sets it stands where
+        # bwrap starts.
+        bindir = self.venus_stub()
+        bwrap = bindir / "bwrap"
+        for victim, options in (("launcher", ()), ("wrapper", ("--virtual-gpu",))):
+            with self.subTest(victim=victim):
+                length = f"30.{os.getpid()}{len(options)}"
+                bwrap.write_text(
+                    '#!/bin/sh\n'
+                    'case " $* " in\n'
+                    '    *" /run/venus-sock "*) ;;\n'
+                    f'    *" --die-with-parent "*) echo ready; exec /usr/bin/sleep {length} ;;\n'
+                    'esac\n'
+                    'exec /usr/bin/bwrap "$@"\n')
+                bwrap.chmod(0o755)
+                name = f"{victim}-{self.base.name}"
+                proc = subprocess.Popen(
+                    [str(self.sandbox_game), "--headless", "--name", name, *options,
+                     str(self.game), "/bin/true"],
+                    env=self.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                self.addCleanup(proc.stdout.close)
+                self.addCleanup(proc.wait, 10)
+                self.addCleanup(proc.kill)
+                self.assertEqual(proc.stdout.readline().strip(), "ready")
+                command = ("/usr/bin/sleep", length)
+                self.assertNotEqual(self.running_uid(*command), os.getuid())
+                if victim == "launcher":
+                    proc.kill()
+                else:
+                    wrapper = str(self.runtime / f"sandbox-venus/n-{name}/server.py")
+                    pids = [int(p.name) for p in Path("/proc").glob("[0-9]*")
+                            if wrapper in self.cmdline(p)[:3]]
+                    self.assertEqual(len(pids), 1)
+                    os.kill(pids[0], signal.SIGKILL)
+                deadline = time.monotonic() + 5
+                def left():
+                    return [p for p in Path("/proc").glob("[0-9]*")
+                            if self.cmdline(p) == list(command)]
+                while left() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(left(), [], "the sandbox outlived its parent")
+
+    @staticmethod
+    def cmdline(process):
+        try:
+            return (process / "cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
+        except OSError:
+            return []
+
 
 class InstallScriptTests(unittest.TestCase):
     def setUp(self):
