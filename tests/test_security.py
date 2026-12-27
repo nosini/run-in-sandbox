@@ -10470,8 +10470,9 @@ time.sleep(600)
             self.assertEqual(self.venus_servers(), [])
             return res.stderr
         self.assertIn("--microvm are mutually exclusive", refused("--microvm"))
-        self.assertIn("Wayland does not work", refused("--wayland"))
-        self.assertIn("Wayland does not work", refused("--wayland-x11", f"--proton={proton}"))
+        for options in (["--wayland"], ["--wayland", "--gamescope"], ["--wayland", f"--proton={proton}"],
+                        ["--wayland-x11", f"--proton={proton}"]):
+            self.assertIn("cannot show a game on Wayland", refused(*options))
         self.assertIn("--host-x11", refused("--host-x11"))
         self.assertIn("cannot run under Landlock", refused("--headless", "--require", "landlock"))
         self.env["SANDBOX_GPU_CARD"] = "1"
@@ -10483,6 +10484,27 @@ time.sleep(600)
         self.gvisor_args("--headless", "--require", "virtual-gpu")
         runsc.unlink()
         self.assertIn("./install.sh --gvisor", refused("--headless"))
+
+    def test_gvisor_takes_a_game_that_gets_x11_whatever_was_chosen(self):
+        # Native Wayland in gamescope as the default for all games: Proton
+        # runs on gamescope's Xwayland then, and the preferences show X11.
+        self.gvisor_stub()
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+        _, options, command = self.gvisor_args("--wayland", "--gamescope", f"--proton={proton}")
+        self.assertIn("gamescope", options["display"])
+        self.assertNotIn("--expose-wayland", options["display"])
+        self.assertFalse([word for word in command if word.startswith("WAYLAND_DISPLAY=")])
+        # Godot before 4.3 has no Wayland driver.
+        self.godot_windows_release("4.2.2")
+        self.godot_runtime("4.2.2")
+        if not (self.sandbox_game.parent / "sandbox-godot-pack").exists():
+            shutil.copy2(repo_path("sandbox-godot-pack"), self.sandbox_game.parent)
+        args = self.recorded_args("--gvisor", "--wayland", "--godot")
+        self.assertIn("gamescope", args)
+        self.assertNotIn("--expose-wayland", args)
 
     def test_gvisor_never_gets_the_desktop_sound_server(self):
         self.gvisor_stub()

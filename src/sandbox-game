@@ -2008,11 +2008,6 @@ case "$X11_BACKEND" in gamescope|satellite) ;; *)
     echo "--gamescope cannot be used with --x11-backend=satellite" >&2; exit 1; }
 if [ "$GVISOR" = 1 ]; then
     [ "$MICROVM" = 0 ] || { echo "--gvisor and --microvm are mutually exclusive" >&2; exit 1; }
-    # gVisor passes no descriptors of the game's to the host, and Wayland
-    # clients hand theirs to the compositor with every window.
-    [ "$WAYLAND" = 0 ] && [ "$WAYLAND_X11" = 0 ] || {
-        echo "--gvisor needs gamescope's private X display or --headless: Wayland does not work through it" >&2
-        exit 1; }
     VENUS=1                                # its only way to the GPU
 fi
 [ "$MICROVM" = 0 ] || [ "$WAYLAND_X11" = 0 ] || {
@@ -2482,6 +2477,17 @@ if [ "$WAYLAND" = 1 ] && [ "$HEADLESS" = 0 ] && [ "$HOST_X11" = 0 ] \
                  "gamescope's private Xwayland instead of --wayland" >&2
             WAYLAND=0 ;;
     esac
+fi
+
+# gVisor passes no descriptors of the game's to the host, and Wayland clients
+# hand theirs to the compositor with every window. Asked only here, after the
+# games that take X11 whatever was chosen; Proton in gamescope is one more (see
+# "Wine's Wayland driver" below), and defaults for all games can ask for that.
+if [ "$GVISOR" = 1 ] && { [ "$WAYLAND_X11" = 1 ] \
+        || { [ "$WAYLAND" = 1 ] && { [ -z "$PROTON_SPEC" ] || [ "$GS" = 0 ]; }; }; }; then
+    echo "--gvisor cannot show a game on Wayland. Leave out --wayland and --wayland-x11, or choose" >&2
+    echo "\"X11, in gamescope\" as the display in the preferences" >&2
+    exit 1
 fi
 
 # Never silently fall back to the host X server. Existing gamescope=0

@@ -194,7 +194,8 @@ in `env`.
 
 `hdr` does nothing with `host_x11=1`. `isolation=vtest` (or legacy
 `virtual_gpu=1`), `isolation=gvisor` and `isolation=microvm` do not start with
-`host_x11=1`; `isolation=gvisor` also refuses `wayland=1` and `wayland_x11=1`;
+`host_x11=1`; `isolation=gvisor` also refuses `wayland_x11=1`, and `wayland=1` unless the
+game gets X11 in gamescope anyway, as Windows games do with `gamescope=1`;
 `isolation=microvm` also refuses `wayland_x11=1`, `hosts_writable=1` and
 `separate_uid=1|systemd`. `vm_memory` (e.g. `16G`, `8192M`) and `vm_cpus`
 (`1..255`) apply only when `isolation=microvm`; empty values use the defaults

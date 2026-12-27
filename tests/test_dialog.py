@@ -731,9 +731,9 @@ class PreferencePolicyTests(unittest.TestCase):
         state = Preferences({"engine": "proton", "values": {"isolation": "gvisor"}})
         self.assertIsNone(state.error())
         self.assertEqual(state.result()["isolation"], "gvisor")
-        for display in ("wayland", "wayland-x11", "host-x11"):
+        for display in ("wayland", "wayland-x11", "wayland-gamescope", "host-x11"):
             state.display = display
-            self.assertRegex(state.error(), "gVisor does not|host X11", display)
+            self.assertRegex(state.error() or "", "Choose X11, in gamescope|host X11", display)
 
     def test_gpu_dri3_only_for_split_display_under_the_virtual_gpu(self):
         own = {"wayland": "1", "wayland_x11": "1", "isolation": "vtest"}
