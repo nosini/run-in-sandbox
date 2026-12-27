@@ -203,11 +203,24 @@ PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --gamescope \
 ```
 
 Check for `Vulkan renderer: Virtio-GPU Venus` with the expected GPU,
-a moving race and a nonzero frame count. A pass alone means the program
-exited successfully. For keyboard control, replace `--profile-time=5`
-with `--race-now`. For the automated race on a machine without a GPU
-or desktop, use `--lavapipe --gamescope headless` in place of
-`--gamescope`.
+a moving race and a nonzero frame count. Exit status zero alone says
+nothing about the displayed image. For keyboard control, replace
+`--profile-time=5` with `--race-now`. Without a GPU, add `--lavapipe`.
+
+To investigate flashing without opening a desktop window, replace
+`--gamescope` with `--gamescope headless --check-frames`. The probe
+samples a 320×8 strip through the centre of the focused 800×600 X11
+window before gamescope composites it. It requires three or more changes
+and reports the number of near-uniform grey, black or white samples
+(`flat`), mean RGB changes of at least 64 out of 255 (`brightness-jumps`)
+and changes of focused window. It skips initial blank samples and ignores
+repeats when counting changes. A scene cut can cause a jump. These counts
+cannot measure the desktop frame rate or detect flashes added downstream.
+
+For a comparison with synchronous Venus presentation, use the same
+`--seed=1` in both races and put `/usr/bin/env VN_PERF=no_async_present`
+immediately before `/usr/bin/supertuxkart` in the second command. The guest
+has its own environment.
 
 ## Probes for the systemd backend
 

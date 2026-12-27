@@ -16,6 +16,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import runpy
 import secrets
 import select
 import shutil
@@ -306,6 +307,58 @@ def watch_pixels(path, done):
     return False
 
 
+def sample_game(path, done):
+    # Connect only to the private Xwayland socket. Keep the connection
+    # open during startup because Xwayland terminates with its last client.
+    x11 = runpy.run_path(str(HERE / "dri3_open_probe.py"))
+    reply = x11["reply"]
+    samples = changes = blanks = jumps = switches = 0
+    previous = level = window = None
+    try:
+        sock, _, _, _ = x11["connect"](str(path), timeout=2)
+        with sock:
+            while not done.wait(.005):
+                sock.sendall(struct.pack("<BxH", 43, 1))  # GetInputFocus
+                focus, = struct.unpack_from("<I", reply(sock, []), 8)
+                if focus < 2:
+                    continue
+                # GetImage on a strip through the middle of an 800x600 game.
+                sock.sendall(struct.pack("<BBHIhhHHI", 73, 2, 5, focus, 240, 296, 320, 8, 0xFFFFFFFF))
+                try:
+                    image = reply(sock, [])
+                except x11["XError"] as exc:
+                    if exc.code not in (8, 9):  # unmapped or destroyed
+                        raise
+                    continue
+                if image[1] not in (24, 32) or len(image) != 32 + 320 * 8 * 4:
+                    raise RuntimeError("Unexpected X11 pixel format")
+                if window != focus:
+                    switches += int(window is not None)
+                    window = focus
+                    previous = level = None
+                # Ignore padding/alpha and identical samples. Don't count
+                # the blank window while the game is still loading.
+                rgb = image[32::4] + image[33::4] + image[34::4]
+                samples += 1
+                if rgb == previous:
+                    continue
+                flat = max(rgb) - min(rgb) < 8
+                if previous is None and flat:
+                    continue
+                mean = sum(rgb) / len(rgb)
+                jumps += int(level is not None and abs(mean - level) >= 64)
+                blanks += int(flat)
+                changes += int(previous is not None)
+                previous, level = rgb, mean
+    except (EOFError, ConnectionError):
+        pass  # Xwayland may close as the game exits.
+    except OSError as exc:
+        raise RuntimeError(f"X11 sampling failed: {exc}") from exc
+    print(f"X11 samples={samples} changes={changes} flat={blanks} "
+          f"brightness-jumps={jumps} window-switches={switches}", flush=True)
+    return changes >= 3
+
+
 def checks(tmp, args):
     failures = []
     if args.dmabuf and args.lavapipe:
@@ -327,7 +380,8 @@ def checks(tmp, args):
                                dmabuf=dmabuf, debug=args.debug, timeout=timeout, game_dir=game_dir)
         except subprocess.TimeoutExpired:
             code = "timeout"
-        print(f"{label}: " + (f"FAIL ({code})" if code else "PASS"), flush=True)
+        success = "exited with status 0" if game_dir else "PASS"
+        print(f"{label}: " + (f"FAIL ({code})" if code else success), flush=True)
         if code:
             failures.append(label)
         return not code
@@ -383,9 +437,20 @@ def checks(tmp, args):
                                SDL_VIDEODRIVER="x11", SDL_AUDIODRIVER="dummy", ALSOFT_DRIVERS="null")
                     print("Trusted game test. /game is read-only. Quit within 5 minutes. "
                           "Settings and saves are discarded.", flush=True)
-                    if check("gvisor-gamescope-game", command, mounts=mounts, env=env,
-                             timeout=300, game_dir=folder):
-                        print("Game exited successfully. Check the game's renderer for Virtio-GPU Venus.")
+                    with ThreadPoolExecutor(1) as pool:
+                        done = threading.Event()
+                        if args.check_frames:
+                            path = mounts[f"/tmp/.X11-unix/X{name[1:]}"]
+                            samples = pool.submit(sample_game, path, done)
+                        try:
+                            passed = check("gvisor-gamescope-game", command, mounts=mounts, env=env,
+                                           timeout=300, game_dir=folder)
+                        finally:
+                            done.set()
+                        if args.check_frames and passed and not samples.result():
+                            raise RuntimeError("Too few changing X11 samples")
+                    if passed:
+                        print("Check the game's renderer for Virtio-GPU Venus.")
                 else:
                     cube = ["/usr/bin/vkcube", "--wsi", "xcb", "--width", "800", "--height", "600"]
                     if args.gamescope == "headless":
@@ -408,10 +473,16 @@ def main():
                         help="run the game or cube in nested gamescope (60 frames for the headless cube)")
     parser.add_argument("--dmabuf", action="store_true",
                         help="enable DMA-BUF import in a locally patched runsc")
+    parser.add_argument("--check-frames", action="store_true",
+                        help="sample the focused game's X11 pixels before gamescope composition")
     parser.add_argument("--game", nargs=argparse.REMAINDER, metavar="ARG",
                         help="run a trusted native game instead of the gamescope cube. "
                              "Use --game DIR /game/PROGRAM [ARGS...] last")
     args = parser.parse_args()
+    if args.check_frames and not args.game:
+        parser.error("--check-frames requires --game")
+    if args.check_frames and not (HERE / "dri3_open_probe.py").is_file():
+        parser.error("--check-frames needs virtual-gpu/dri3_open_probe.py")
     if args.game is not None:
         if not args.gamescope or len(args.game) < 2 or not all(args.game[:2]):
             parser.error("use --gamescope --game DIR /game/PROGRAM [ARGS...]")

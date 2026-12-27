@@ -34,12 +34,18 @@ def recv_exact(sock, n, fds):
     return data
 
 
+class XError(RuntimeError):
+    def __init__(self, code):
+        super().__init__(f"X error {code}")
+        self.code = code
+
+
 def reply(sock, fds):
     while True:
         head = recv_exact(sock, 32, fds)
         kind = head[0] & 0x7F
         if kind == 0:
-            raise RuntimeError(f"X error {head[1]}")
+            raise XError(head[1])
         if kind == 1:
             extra = struct.unpack("<I", head[4:8])[0] * 4
             return head + recv_exact(sock, extra, fds)
@@ -55,9 +61,10 @@ def pad(b):
     return b + b"\0" * (-len(b) % 4)
 
 
-def connect(path):
+def connect(path, timeout=None):
     """A connection, the start of its resource IDs, the root window and its depth."""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
     sock.connect(path)
     sock.sendall(struct.pack("<BxHHHHxx", ord("l"), 11, 0, 0, 0))
     fds = []
@@ -199,4 +206,5 @@ def main():
         print(f"{name}: {result}")
 
 
-main()
+if __name__ == "__main__":
+    main()
