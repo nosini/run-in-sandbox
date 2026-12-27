@@ -6,7 +6,8 @@ bubblewrap, gcc, vulkan-headers, vulkan-devel, libvulkan_virtio and
 virglrenderer-test-server.
 --lavapipe needs libvulkan_lvp and access to /dev/udmabuf. --display also needs
 Xvfb, vkcube and libvulkan_lvp. Window tests need Xwayland and, for the cube,
-vkcube. --gamescope also needs gamescope. Use only trusted programs here.
+vkcube. --gamescope also needs gamescope. --audio needs the project's
+playback-only sandbox-pulse server. Use only trusted programs here.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -471,7 +472,20 @@ def checks(tmp, args):
                 if args.game:
                     folder, *command = args.game
                     env.update(PATH="/usr/bin:/bin", LANG="C.UTF-8", USER="player",
-                               SDL_VIDEODRIVER="x11", SDL_AUDIODRIVER="dummy", ALSOFT_DRIVERS="null")
+                               SDL_VIDEODRIVER="x11")
+                    if args.pulse_socket:
+                        # Keep Pulse on the byte stream across the Sentry boundary.
+                        config = tmp / "client.conf"
+                        config.write_text("enable-shm = no\nautospawn = no\n")
+                        mounts["/etc/pulse/client.conf"] = config
+                        mounts["/sandbox-pulse"] = args.pulse_socket
+                        mounts["/pulse.py"] = HERE / "gvisor/pulse.py"
+                        command = ["/usr/bin/python3", "-I", "-S", "/pulse.py", *command]
+                        env.update(PULSE_SERVER="unix:/tmp/pulse/native",
+                                   PULSE_CLIENTCONFIG="/etc/pulse/client.conf",
+                                   SDL_AUDIODRIVER="pulseaudio", ALSOFT_DRIVERS="pulse")
+                    else:
+                        env.update(SDL_AUDIODRIVER="dummy", ALSOFT_DRIVERS="null")
                     print("Trusted game test. /game is read-only. Quit within 5 minutes. "
                           "Settings and saves are discarded.", flush=True)
                     with ThreadPoolExecutor(1) as pool:
@@ -515,10 +529,31 @@ def main():
                         help="enable DMA-BUF import in a locally patched runsc")
     parser.add_argument("--check-frames", action="store_true",
                         help="sample the game's X11 pixels before desktop presentation")
+    parser.add_argument("--audio", action="store_true",
+                        help="connect the game to the playback-only sandbox-pulse server")
     parser.add_argument("--game", nargs=argparse.REMAINDER, metavar="ARG",
                         help="run a trusted native game instead of the cube. "
                              "Use --game DIR /game/PROGRAM [ARGS...] last")
     args = parser.parse_args()
+    args.pulse_socket = None
+    if args.audio:
+        if not args.game:
+            parser.error("--audio requires --game")
+        if not (HERE / "gvisor/pulse.py").is_file():
+            parser.error("--audio needs virtual-gpu/gvisor/pulse.py")
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        if not runtime or not Path(runtime).is_absolute():
+            parser.error("--audio requires XDG_RUNTIME_DIR")
+        pulse = Path(runtime) / "sandbox-pulse" / "native"
+        if pulse.parent.is_symlink() or pulse.is_symlink() or not pulse.is_socket():
+            parser.error(f"--audio needs the playback-only sandbox-pulse socket at {pulse}")
+        try:
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(2)
+                probe.connect(str(pulse))
+        except OSError as exc:
+            parser.error(f"cannot connect to sandbox-pulse at {pulse}: {exc}")
+        args.pulse_socket = pulse
     if args.check_frames and not args.game:
         parser.error("--check-frames requires --game")
     if args.check_frames and not (HERE / "dri3_open_probe.py").is_file():

@@ -196,9 +196,16 @@ PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --gamescope \
 ```
 
 The client gets system binaries, libraries, fonts and X11 data. Its home
-is on a private tmpfs. There is no host audio or network. Quit within
-five minutes. All settings and saves disappear on exit. Games that write
-beside their executable may fail. OpenGL can fall back to software.
+is on a private tmpfs. Networking is off and the game is silent by default.
+Quit within five minutes. All settings and saves disappear on exit. Games
+that write beside their executable may fail. OpenGL can fall back to software.
+
+For playback, put `--audio` before `--game`. This requires the project's
+[playback-only audio setup](installation.md) and a running `sandbox-pulse`.
+Only its socket is mounted for audio. The probe never falls back to the
+desktop's Pulse or PipeWire socket. SDL and OpenAL use Pulse with shared
+memory disabled. A relay inside gVisor forwards the byte stream because
+the rootless Sentry refuses to send the client's credentials to the host.
 
 For a repeatable Vulkan test with the openSUSE `supertuxkart` package,
 run a short automatically driven race.
@@ -214,6 +221,17 @@ Check for `Vulkan renderer: Virtio-GPU Venus` with the expected GPU,
 a moving race and a nonzero frame count. Exit status zero alone says
 nothing about the displayed image. For keyboard control, replace
 `--profile-time=5` with `--race-now`. Without a GPU, add `--lavapipe`.
+
+The profiling race can be silent even with a working audio connection.
+For a sound check, start a normal race and listen for the countdown
+and engines. Quit from the game menu.
+
+```sh
+PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --xwayland --audio \
+    --game /usr/share/supertuxkart /usr/bin/supertuxkart \
+    --render-driver=vulkan --screensize=800x600 --numkarts=2 \
+    --track=lighthouse --no-start-screen
+```
 
 To investigate flashing without opening a desktop window, replace
 `--gamescope` with `--gamescope headless --check-frames`. The probe
