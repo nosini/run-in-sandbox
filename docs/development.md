@@ -112,6 +112,48 @@ The optional KVM microVM backend lives under `microvm/`:
   read-only `virtiofs` enforcement, and bidirectional `bwrap` ↔ `microvm`
   capture conversion.
 
+## Venus under gVisor
+
+This standalone test runs a Vulkan client under rootless gVisor with systrap
+and no network. Only the render server in its own bubblewrap sandbox gets
+render nodes. The test runs bundled probes and vkcube. It is separate from
+`sandbox-game`.
+
+On x86-64 openSUSE the build needs Go 1.27.4 or newer, gcc, patch and Python 3.
+The test needs bubblewrap, vulkan-devel, libvulkan_virtio and
+virglrenderer-test-server. For `--display` add xorg-x11-server-Xvfb,
+vulkan-tools and libvulkan_lvp. Run as an ordinary user from the checkout.
+The build downloads pinned gVisor sources and Go dependencies and puts
+the test runtime in a new directory. Keep `gvisor-bin` beside `runsc`.
+
+```sh
+out="$(mktemp -d)/venus"
+virtual-gpu/gvisor/build-runsc.sh "$out"
+PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --display
+```
+
+With a physical GPU, check the device name in the output. To test without
+one, add `--lavapipe` to use libvulkan_lvp on the server. That needs read
+and write access to `/dev/udmabuf` and also tests descriptor rejection and
+mapping permissions with `--dmabuf`. Omit `--display` for offscreen tests
+alone. A fence can pass even when mapping a buffer fails, so the readback
+test checks every pixel of 32 alternating red and green images. The display
+test checks for changing pixels on a private Xvfb screen using XCB and CPU
+copies. It does not test Wayland, zero-copy presentation or game performance.
+
+Omitting `--dmabuf` leaves the patch off and also works as a comparison
+with stock runsc. Expect a failed readback with `vkMapMemory` returning
+`-5` when the runtime rejects a DMA-BUF.
+
+The patch adds `--venus-dmabuf` for systrap with `--host-uds=open`.
+It affects **every reachable host Unix socket**. Only expose trusted
+peers. A buffer can reach the host driver's mapping code and the Sentry
+can map its pages for system call copies. The patch checks the DMA-BUF
+filesystem type and size, accepts shared non-executable mappings from
+offset zero, and provides no device ioctl forwarding. It assumes coherent
+memory. Checkpointing imported buffers is unsupported. Keep this build
+for tests with trusted programs.
+
 ## Probes for the systemd backend
 
 [`systemd-backend/probes/`](../systemd-backend/probes/) holds standalone

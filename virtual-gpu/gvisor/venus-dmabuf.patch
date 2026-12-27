@@ -1,0 +1,148 @@
+diff --git orig/pkg/sentry/fsimpl/host/host.go mod/pkg/sentry/fsimpl/host/host.go
+index 3762d6d..24f2c8a 100644
+--- orig/pkg/sentry/fsimpl/host/host.go
++++ mod/pkg/sentry/fsimpl/host/host.go
+@@ -304,0 +305,3 @@ type NewFDOptions struct {
++	// ReceivedRights is set only by the SCM_RIGHTS receive path.
++	ReceivedRights bool
++
+@@ -383,0 +387,3 @@ func NewFD(ctx context.Context, mnt *vfs.Mount, hostFD int, opts *NewFDOptions)
++	if fileType == 0 && opts.ReceivedRights && fs.venusDMABuf {
++		return importVenusBuffer(ctx, mnt.Filesystem().VirtualFilesystem(), hostFD, flags, stat.Size)
++	}
+@@ -432 +438 @@ func (filesystemType) Release(ctx context.Context) {}
+-func NewFilesystem(vfsObj *vfs.VirtualFilesystem) (*vfs.Filesystem, error) {
++func NewFilesystem(vfsObj *vfs.VirtualFilesystem, venusDMABuf bool) (*vfs.Filesystem, error) {
+@@ -438 +444,2 @@ func NewFilesystem(vfsObj *vfs.VirtualFilesystem) (*vfs.Filesystem, error) {
+-		devMinor: devMinor,
++		devMinor:    devMinor,
++		venusDMABuf: venusDMABuf,
+@@ -450 +457,2 @@ type filesystem struct {
+-	devMinor uint32
++	devMinor    uint32
++	venusDMABuf bool `state:"nosave"`
+diff --git mod/pkg/sentry/fsimpl/host/venus.go mod/pkg/sentry/fsimpl/host/venus.go
+new file mode 100644
+index 0000000..47c8f9c
+--- /dev/null
++++ mod/pkg/sentry/fsimpl/host/venus.go
+@@ -0,0 +1,87 @@
++package host
++
++import (
++	"golang.org/x/sys/unix"
++	"gvisor.dev/gvisor/pkg/abi/linux"
++	"gvisor.dev/gvisor/pkg/context"
++	"gvisor.dev/gvisor/pkg/errors/linuxerr"
++	"gvisor.dev/gvisor/pkg/hostarch"
++	"gvisor.dev/gvisor/pkg/sentry/fsutil"
++	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
++	"gvisor.dev/gvisor/pkg/sentry/memmap"
++	"gvisor.dev/gvisor/pkg/sentry/vfs"
++)
++
++// A vtest client maps exported buffers into its application address space.
++// Keep the host FD out of the regular host file and device ioctl paths.
++// XCB sends pixels with writev. The sentry must be able to map those exact
++// pages for syscall copies without extending a mapping past the buffer.
++type venusBuffer struct {
++	vfs.FileDescriptionDefaultImpl
++	vfs.DentryMetadataFileDescriptionImpl
++	vfs.NoLockFD
++	memmap.MappableNoTrackMappings
++	memmap.MappableNoHugepages
++
++	fd   vfs.FileDescription
++	file fsutil.MmapPreciseFile
++	size uint64
++}
++
++// importVenusBuffer consumes the received FD even on failure. A zero file
++// type alone doesn't identify a DMA-BUF. Require the kernel's dma_buf fs.
++func importVenusBuffer(ctx context.Context, vfsObj *vfs.VirtualFilesystem, hostFD int, flags uint32, size int64) (*vfs.FileDescription, error) {
++	var fs unix.Statfs_t
++	if unix.Fstatfs(hostFD, &fs) != nil || fs.Type != unix.DMA_BUF_MAGIC ||
++		flags&unix.O_ACCMODE != unix.O_RDWR || size <= 0 || uint64(size)%hostarch.PageSize != 0 {
++		unix.Close(hostFD)
++		return nil, linuxerr.EPERM
++	}
++	vd := vfsObj.NewAnonVirtualDentry("[venus-dmabuf]")
++	defer vd.DecRef(ctx)
++	b := &venusBuffer{size: uint64(size)}
++	if err := b.fd.Init(b, linux.O_RDWR, auth.CredentialsFromContext(ctx), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
++		UseDentryMetadata: true, DenyPRead: true, DenyPWrite: true,
++	}); err != nil {
++		unix.Close(hostFD)
++		return nil, err
++	}
++	b.file.SetFD(hostFD)
++	return &b.fd, nil
++}
++
++func (b *venusBuffer) Release(context.Context) {
++	b.file.MappableRelease()
++}
++
++func (b *venusBuffer) ConfigureMMap(_ context.Context, opts *memmap.MMapOpts) error {
++	if opts.Private || opts.Perms.Execute || opts.Offset != 0 || opts.Length > b.size {
++		return linuxerr.EACCES
++	}
++	opts.MaxPerms.Execute = false
++	opts.DontFork = true
++	return vfs.GenericProxyDeviceConfigureMMap(&b.fd, b, opts)
++}
++
++// Recheck the range on expansion via mremap.
++func (b *venusBuffer) AddMapping(_ context.Context, _ memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, _ bool) error {
++	if offset > b.size || uint64(ar.Length()) > b.size-offset {
++		return linuxerr.EINVAL
++	}
++	return nil
++}
++
++func (b *venusBuffer) CopyMapping(ctx context.Context, ms memmap.MappingSpace, _, dst hostarch.AddrRange, offset uint64, writable bool) error {
++	return b.AddMapping(ctx, ms, dst, offset, writable)
++}
++
++func (b *venusBuffer) Translate(_ context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
++	if required.End > b.size || at.Execute {
++		return nil, &memmap.BusError{Err: linuxerr.EFAULT}
++	}
++	return []memmap.Translation{{Source: required, File: &b.file, Offset: required.Start, Perms: hostarch.ReadWrite}}, nil
++}
++
++func (*venusBuffer) InvalidateUnsavable(context.Context) error {
++	return linuxerr.EOPNOTSUPP
++}
+diff --git orig/pkg/sentry/syscalls/linux/sys_socket.go mod/pkg/sentry/syscalls/linux/sys_socket.go
+index 0ab4838..5fe46d3 100644
+--- orig/pkg/sentry/syscalls/linux/sys_socket.go
++++ mod/pkg/sentry/syscalls/linux/sys_socket.go
+@@ -794 +794 @@ func fdsToHostFiles(ctx context.Context, fds []int) ([]*vfs.FileDescription, boo
+-		file, err := host.NewFD(ctx, kernel.KernelFromContext(ctx).HostMount(), fd, &host.NewFDOptions{})
++		file, err := host.NewFD(ctx, kernel.KernelFromContext(ctx).HostMount(), fd, &host.NewFDOptions{ReceivedRights: true})
+diff --git orig/runsc/boot/loader.go mod/runsc/boot/loader.go
+index bfc9908..31310b7 100644
+--- orig/runsc/boot/loader.go
++++ mod/runsc/boot/loader.go
+@@ -1023 +1023 @@ func New(args Args) (*Loader, error) {
+-	hostFilesystem, err := host.NewFilesystem(l.k.VFS())
++	hostFilesystem, err := host.NewFilesystem(l.k.VFS(), args.Conf.VenusDMABuf)
+diff --git orig/runsc/config/config.go mod/runsc/config/config.go
+index c3a41d8..6e1b3e4 100644
+--- orig/runsc/config/config.go
++++ mod/runsc/config/config.go
+@@ -114,0 +115,3 @@ type Config struct {
++	// VenusDMABuf enables DMA-BUF import from host sockets.
++	VenusDMABuf bool `flag:"venus-dmabuf"`
++
+@@ -720,0 +724,3 @@ func (c *Config) Validate() error {
++	if c.VenusDMABuf && (c.Platform != "systrap" || c.HostUDS != HostUDSOpen) {
++		return fmt.Errorf("venus-dmabuf requires --platform=systrap and --host-uds=open")
++	}
+diff --git orig/runsc/config/flags.go mod/runsc/config/flags.go
+index 1710a14..289c338 100644
+--- orig/runsc/config/flags.go
++++ mod/runsc/config/flags.go
+@@ -160,0 +161 @@ func RegisterFlags(flagSet *flag.FlagSet) {
++	flagSet.Bool("venus-dmabuf", false, "allow shared non-executable mappings of DMA-BUFs received from trusted host sockets")

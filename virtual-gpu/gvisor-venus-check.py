@@ -7,17 +7,22 @@ bubblewrap, gcc, vulkan-devel, libvulkan_virtio and virglrenderer-test-server.
 Xvfb, vkcube and libvulkan_lvp. Only the bundled tests run here.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import fcntl
 import json
+import mmap
 import os
 from pathlib import Path
 import secrets
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -48,7 +53,7 @@ def display(tmp):
     auth = tmp / "Xauthority"
     auth.write_bytes(struct.pack(">HHHH18sH16s", 65535, 0, 0, 18, b"MIT-MAGIC-COOKIE-1",
                                  16, secrets.token_bytes(16)))
-    command = ["Xvfb", "-displayfd", "1", "-screen", "0", "640x480x24",
+    command = ["Xvfb", "-fbdir", str(tmp), "-displayfd", "1", "-screen", "0", "640x480x24",
                "-nolisten", "tcp", "-auth", auth]
     with (tmp / "xvfb.log").open("w") as log, service(
             command, stdout=subprocess.PIPE, stderr=log) as xvfb:
@@ -71,8 +76,6 @@ def renderer(tmp, software):
             "--setenv", "HOME", "/tmp", "--setenv", "XDG_RUNTIME_DIR", "/tmp"]
     if software:
         args += ["--setenv", "VK_DRIVER_FILES", LVP]
-        if not os.access("/dev/udmabuf", os.R_OK | os.W_OK):
-            raise RuntimeError("Lavapipe needs read/write access to /dev/udmabuf for DMA-BUF export")
         args += ["--dev-bind", "/dev/udmabuf", "/dev/udmabuf"]
     else:
         nodes = list(Path("/dev/dri").glob("renderD*"))
@@ -85,7 +88,7 @@ def renderer(tmp, software):
                    "--socket-path", "/socket/venus"]
 
 
-def sandbox(tmp, label, command, env, mounts):
+def sandbox(tmp, label, command, env, mounts, dmabuf=False):
     # runsc bwrap in release-20261226.0 loses --host-uds=open when it
     # re-execs runsc. Use the rootless OCI path with an empty root instead.
     paths = {"/usr/lib64": "/usr/lib64", "/lib64": "/lib64",
@@ -106,34 +109,113 @@ def sandbox(tmp, label, command, env, mounts):
     logs.mkdir()
     runsc = [str(Path(shutil.which("runsc")).resolve()), f"--root={tmp}/state", "--rootless", "--ignore-cgroups",
              "--platform=systrap", "--network=none", "--host-uds=open"]
+    if dmabuf:
+        runsc.append("--venus-dmabuf")
+    code = None
     try:
-        return subprocess.run([*runsc, f"--debug-log={logs}/", "run", label],
+        code = subprocess.run([*runsc, f"--debug-log={logs}/", "run", label],
                               cwd=tmp, timeout=30).returncode
+        return code
     finally:
         if any((tmp / "state").glob(f"{label}_*.state")):
             subprocess.run([*runsc, "delete", "--force", label], cwd=tmp, timeout=10)
-        for log in logs.glob("*.txt"):
+        for log in logs.glob("*.txt") if code != 0 else ():
             for line in log.read_text(errors="replace").splitlines():
                 if any(msg in line for msg in ("cannot import host fd", "Error creating file from host FD",
                                                "FATAL ERROR")):
                     print(line)
 
 
+def check_imports(tmp):
+    # A pidfd from a dead process has no file type on pidfs, like a DMA-BUF.
+    # It must still be refused. Send it first so a failed import cannot
+    # masquerade as success by just dropping the connection.
+    fixture = tmp / "fixture"
+    fixture.mkdir()
+    with contextlib.ExitStack() as stack:
+        def owned(fd):
+            stack.callback(os.close, fd)
+            return fd
+
+        with subprocess.Popen(["/usr/bin/true"]) as child:
+            pidfd = owned(os.pidfd_open(child.pid))
+        mem = owned(os.memfd_create("pixels", os.MFD_ALLOW_SEALING))
+        length = 2 * mmap.PAGESIZE
+        os.ftruncate(mem, length)
+        fcntl.fcntl(mem, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK)
+        os.pwrite(mem, bytes([42]), 0)
+        device = owned(os.open("/dev/udmabuf", os.O_RDWR))
+        # linux/udmabuf.h UDMABUF_CREATE on x86-64.
+        request = bytearray(struct.pack("IIQQ", mem, 1, 0, length))
+        dma = owned(fcntl.ioctl(device, 0x40187542, request))
+        server = stack.enter_context(socket.socket(socket.AF_UNIX))
+        server.bind(str(fixture / "import"))
+        server.listen()
+        server.settimeout(5)
+
+        def serve():
+            conn, _ = server.accept()
+            with conn:
+                socket.send_fds(conn, [b"p"], [pidfd])
+                socket.send_fds(conn, [b"d"], [dma])
+
+        with ThreadPoolExecutor(1) as pool:
+            for enabled in (False, True):
+                mode = "enabled" if enabled else "disabled"
+                task = pool.submit(serve)
+                code = sandbox(tmp, "import-" + mode, ["/test/import", mode], {},
+                               {"/fixture": fixture}, dmabuf=enabled)
+                if code:
+                    raise RuntimeError(f"Import test failed with flag {mode} ({code})")
+                task.result()
+                if os.pread(mem, 1, length - 1) != bytes([77 if enabled else 0]):
+                    raise RuntimeError(f"Incorrect shared memory contents with flag {mode}")
+                print(f"import-{mode}: PASS", flush=True)
+
+
+def watch_pixels(path, done):
+    # Xvfb -fbdir stores an XWD header, colour table and the screen pixels.
+    # Sample the centre of the cube. Ignore blank and flat-colour frames.
+    samples = set()
+    while not done.wait(.01):
+        try:
+            frame = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        if len(frame) < 100:
+            continue
+        header = struct.unpack_from(">25I", frame)
+        stride = header[12]
+        start = header[0] + 12 * header[19] + 180 * stride
+        if header[11] != 32 or stride < 1280 or len(frame) < start + 80 * stride:
+            continue
+        region = frame[start:start + 80 * stride]
+        sample = b"".join(region[i + 720:i + 1280:4] for i in range(0, len(region), stride * 4))
+        if len(set(sample)) >= 4:
+            samples.add(sample)
+            if len(samples) >= 3:
+                return True
+    return False
+
+
 def checks(tmp, args):
     failures = []
+    if args.dmabuf and args.lavapipe:
+        check_imports(tmp)
     common = dict(HOME="/tmp", XDG_RUNTIME_DIR="/tmp", PATH="/usr/bin",
                   MESA_SHADER_CACHE_DISABLE="true", VK_DRIVER_FILES=str(VENUS), VN_DEBUG="vtest")
-    socket = tmp / "socket" / "venus"
+    venus_socket = tmp / "socket" / "venus"
     guest = dict(common, VTEST_SOCKET_NAME="/socket/venus")
 
-    def check(label, command, *, native=False, env=guest, mounts=None):
+    def check(label, command, *, native=False, env=guest, mounts=None, dmabuf=args.dmabuf):
         print(f"\n== {label}", flush=True)
         try:
             if native:
-                code = subprocess.run(command, env=dict(env, VTEST_SOCKET_NAME=str(socket)),
+                code = subprocess.run(command, env=dict(env, VTEST_SOCKET_NAME=str(venus_socket)),
                                       timeout=30).returncode
             else:
-                code = sandbox(tmp, label, command, env, mounts or {"/socket": socket.parent})
+                code = sandbox(tmp, label, command, env, mounts or {"/socket": venus_socket.parent},
+                               dmabuf=dmabuf)
         except subprocess.TimeoutExpired:
             code = "timeout"
         print(f"{label}: " + (f"FAIL ({code})" if code else "PASS"), flush=True)
@@ -144,7 +226,7 @@ def checks(tmp, args):
     with (tmp / "server.log").open("w") as log, service(renderer(tmp, args.lavapipe),
                                                         stdout=log, stderr=log) as server:
         for _ in range(100):
-            if socket.is_socket():
+            if venus_socket.is_socket():
                 break
             if server.poll() is not None:
                 raise RuntimeError("vtest server exited")
@@ -157,16 +239,31 @@ def checks(tmp, args):
         check("gvisor-fence", ["/test/fence"])
         mapped = check("gvisor-readback", ["/test/readback"])
         if args.display:
-            with display(tmp) as (mounts, xenv):
-                cube = ["/usr/bin/vkcube", "--wsi", "xcb", "--c", "60"]
-                check("gvisor-software-cube", cube, mounts=mounts,
-                      env=dict(xenv, VK_DRIVER_FILES=str(LVP), HOME="/tmp", XDG_RUNTIME_DIR="/tmp",
-                               MESA_SHADER_CACHE_DISABLE="true"))
-                if mapped:
-                    check("gvisor-venus-cube", cube, env=dict(guest, **xenv),
-                          mounts={**mounts, "/socket": socket.parent})
-                else:
+            for software in (True, False):
+                if not software and not mapped:
                     print("Skipping Venus cube because readback failed", flush=True)
+                    continue
+                label = "gvisor-software-cube" if software else "gvisor-venus-cube"
+                with display(tmp) as (mounts, xenv), ThreadPoolExecutor(1) as pool:
+                    cube = ["/usr/bin/vkcube", "--wsi", "xcb", "--c", "60"]
+                    if software:
+                        env = dict(xenv, VK_DRIVER_FILES=str(LVP), HOME="/tmp", XDG_RUNTIME_DIR="/tmp",
+                                   MESA_SHADER_CACHE_DISABLE="true")
+                    else:
+                        mounts["/socket"] = venus_socket.parent
+                        env = dict(guest, **xenv)
+                    done = threading.Event()
+                    samples = pool.submit(watch_pixels, tmp / "Xvfb_screen0", done)
+                    try:
+                        passed = check(label, cube, mounts=mounts, env=env,
+                                       dmabuf=args.dmabuf and not software)
+                    finally:
+                        done.set()
+                    if passed and not samples.result():
+                        print(f"{label}: no changing pixels detected", flush=True)
+                        failures.append(label + "-pixels")
+                    elif passed:
+                        print(f"{label}: verified changing pixels", flush=True)
     if failures:
         raise RuntimeError("Failed: " + ", ".join(failures))
 
@@ -175,6 +272,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lavapipe", action="store_true", help="use a software Vulkan server")
     parser.add_argument("--display", action="store_true", help="also try 60 frames on private Xvfb")
+    parser.add_argument("--dmabuf", action="store_true",
+                        help="enable DMA-BUF import in a locally patched runsc")
     args = parser.parse_args()
     if os.getuid() == 0:
         parser.error("run as an ordinary user")
@@ -188,6 +287,13 @@ def main():
         if not icd.is_file():
             parser.error(f"missing {icd}")
     subprocess.run(["runsc", "--version"], check=True)
+    if args.dmabuf:
+        flags = subprocess.run(["runsc", "flags"], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True)
+        if "-venus-dmabuf" not in flags.stdout:
+            parser.error("--dmabuf needs the runsc built by virtual-gpu/gvisor/build-runsc.sh")
+    if args.lavapipe and not os.access("/dev/udmabuf", os.R_OK | os.W_OK):
+        parser.error("Lavapipe needs read/write access to /dev/udmabuf for DMA-BUF export")
     with tempfile.TemporaryDirectory(prefix="gv-", dir=os.environ.get("XDG_RUNTIME_DIR")) as folder:
         tmp = Path(folder).resolve()
         for name in ("rootfs", "state", "socket"):
@@ -196,6 +302,8 @@ def main():
         subprocess.run([*cc, HERE.parent / "microvm/sandbox-vm-gpu-probe.c", "-ldl",
                         "-o", tmp / "fence"], check=True)
         subprocess.run([*cc, HERE / "venus-readback.c", "-lvulkan", "-o", tmp / "readback"], check=True)
+        if args.dmabuf and args.lavapipe:
+            subprocess.run([*cc, HERE / "gvisor/check-import.c", "-o", tmp / "import"], check=True)
         try:
             checks(tmp, args)
         except RuntimeError as exc:
