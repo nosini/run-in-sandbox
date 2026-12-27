@@ -136,13 +136,24 @@ def sandbox(tmp, label, command, env, mounts, dmabuf=False, debug=False):
     logging = [f"--debug-log={logs}/", f"--panic-log={logs}/panic.txt"]
     if debug:
         logging.append("--debug")
-    code = None
+    code = output = None
     try:
-        code = subprocess.run([*runsc, *logging, "run", label], cwd=tmp, timeout=30).returncode
+        # A terminal opened with TIOCGPTPEER can return O_CLOEXEC in
+        # F_GETFL. The Sentry copies it into F_SETFL to enable nonblocking
+        # I/O and its seccomp filter kills it. These tests need no terminal.
+        result = subprocess.run([*runsc, *logging, "run", label], cwd=tmp, timeout=30,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT)
+        code, output = result.returncode, result.stdout
         return code
+    except subprocess.TimeoutExpired as exc:
+        output = exc.stdout
+        raise
     finally:
         if any((tmp / "state").glob(f"{label}_*.state")):
             subprocess.run([*runsc, "delete", "--force", label], cwd=tmp, timeout=10)
+        if output:
+            print(output.decode(errors="replace"), end="", flush=True)
         if code != 0:
             report_failure(logs, debug)
 
