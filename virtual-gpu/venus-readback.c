@@ -34,9 +34,62 @@ static VkDeviceMemory allocate(VkPhysicalDevice gpu, VkDevice dev,
     exit(1);
 }
 
+static void clear_frame(VkDevice dev, VkQueue queue, VkCommandBuffer cmd, VkFence fence,
+                        VkImage image, VkExtent3D extent, VkBuffer buffer, int red)
+{
+    VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(vkBeginCommandBuffer(cmd, &begin));
+    VkImageMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .image = image,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &barrier);
+    VkClearColorValue colour = {.float32 = {red, 1 - red, 0, 1}};
+    vkCmdClearColorImage(cmd, image, barrier.newLayout, &colour, 1, &barrier.subresourceRange);
+    if (buffer) {
+        barrier.oldLayout = barrier.newLayout;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &barrier);
+        VkBufferImageCopy copy = {
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = extent,
+        };
+        vkCmdCopyImageToBuffer(cmd, image, barrier.newLayout, buffer, 1, &copy);
+        VkMemoryBarrier host = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &host, 0, NULL, 0, NULL);
+    }
+    CHECK(vkEndCommandBuffer(cmd));
+    VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd,
+    };
+    CHECK(vkQueueSubmit(queue, 1, &submit, fence));
+    CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ULL));
+    CHECK(vkResetFences(dev, 1, &fence));
+}
+
+#ifdef TIMING
+#include "venus-timing.h"
+int main(int argc, char **argv)
+{
+    int width, height;
+    if (argc != 2 || sscanf(argv[1], "%4dx%4d", &width, &height) != 2 ||
+        width < 1 || height < 1 || width > 4096 || height > 4096) return 2;
+    int pixels = width * height;
+#else
 int main(void)
 {
-    enum { side = 64, pixels = side * side, frames = 32 };
+    enum { width = 64, height = 64, pixels = width * height, frames = 32 };
+#endif
     setbuf(stdout, NULL);
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2,
@@ -98,7 +151,7 @@ int main(void)
     VkImageCreateInfo image_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
-        .extent = {side, side, 1}, .mipLevels = 1, .arrayLayers = 1,
+        .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
     };
@@ -122,44 +175,24 @@ int main(void)
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence;
     CHECK(vkCreateFence(dev, &fci, NULL, &fence));
+#ifdef TIMING
+    for (int pass = 0; pass < 2; ++pass) {
+        double start = 0;
+        int frame = -4;
+        do {
+            if (!frame) start = now();
+            clear_frame(dev, queue, cmd, fence, image, image_info.extent,
+                        pass ? buffer : VK_NULL_HANDLE, frame & 1);
+            ++frame;
+        } while (frame < 10 || now() - start < .75);
+        report(pass ? "clear + readback" : "offscreen clear", pixels * 4, frame, start);
+        if (!pass) continue;
+        int red = (frame - 1) & 1;
+#else
     for (int frame = 0; frame < frames; ++frame) {
-        VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        CHECK(vkBeginCommandBuffer(cmd, &begin));
-        VkImageMemoryBarrier barrier = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .image = image,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-        };
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, NULL, 0, NULL, 1, &barrier);
-        int red = frame % 2;
-        VkClearColorValue colour = {.float32 = {red, 1 - red, 0, 1}};
-        vkCmdClearColorImage(cmd, image, barrier.newLayout, &colour, 1, &barrier.subresourceRange);
-        barrier.oldLayout = barrier.newLayout;
-        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 0, NULL, 0, NULL, 1, &barrier);
-        VkBufferImageCopy copy = {
-            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = image_info.extent,
-        };
-        vkCmdCopyImageToBuffer(cmd, image, barrier.newLayout, buffer, 1, &copy);
-        VkMemoryBarrier host = {
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-        };
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                             0, 1, &host, 0, NULL, 0, NULL);
-        CHECK(vkEndCommandBuffer(cmd));
-        VkSubmitInfo submit = {
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd,
-        };
-        CHECK(vkQueueSubmit(queue, 1, &submit, fence));
-        CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ULL));
-        CHECK(vkResetFences(dev, 1, &fence));
+        int red = frame & 1;
+        clear_frame(dev, queue, cmd, fence, image, image_info.extent, buffer, red);
+#endif
         const unsigned char *p = mapped;
         for (int i = 0; i < pixels; ++i, p += 4) {
             if (p[0] != red * 255 || p[1] != (1 - red) * 255 || p[2] || p[3] != 255) {
@@ -169,6 +202,11 @@ int main(void)
             }
         }
     }
+#ifdef TIMING
+    transfers(mapped, width, height);
+#else
+    printf("Verified %d frames of %d pixels\n", frames, pixels);
+#endif
     vkDestroyFence(dev, fence, NULL);
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyImage(dev, image, NULL);
@@ -178,6 +216,5 @@ int main(void)
     vkFreeMemory(dev, dst, NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(instance, NULL);
-    printf("Verified %d frames of %d pixels\n", frames, pixels);
     return 0;
 }

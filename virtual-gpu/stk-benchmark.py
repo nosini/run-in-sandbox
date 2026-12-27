@@ -40,7 +40,7 @@ ENV = dict(MESA_VK_WSI_PRESENT_MODE="immediate",
            MESA_SHADER_CACHE_DISABLE="true", MESA_VK_WSI_DEBUG="sw", LANG="C.UTF-8")
 
 
-def launch(mode, tmp, software, capture, size, game):
+def launch(mode, tmp, software, capture, size, game, binary=None):
     if mode == "microvm":
         cmd = ["sandbox-game", "--microvm", "--require", "microvm", "--wayland", "--name", capture]
         for key, value in ENV.items():
@@ -58,6 +58,8 @@ def launch(mode, tmp, software, capture, size, game):
             mounts["/socket"] = tmp / "socket"
             env.update(VK_DRIVER_FILES=str(probe.VENUS), VN_DEBUG="vtest",
                        VTEST_SOCKET_NAME="/socket/venus")
+        if binary:
+            mounts["/timing"] = binary
         if mode == "gvisor":
             return probe.sandbox(tmp, "stk", game, env, mounts, dmabuf=True, game_dir=DATA, timeout=300)
 
@@ -111,6 +113,26 @@ def metrics(samples):
             1000 * times[math.ceil(count * .99) - 1], 1000 * times[-1])
 
 
+def probes(out, sizes, software):
+    binary = out / "timing"
+    source = Path(__file__).with_name("venus-readback.c")
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-DTIMING", source,
+                    "-lvulkan", "-lxcb", "-o", binary], check=True)
+    failed = False
+    for size in sizes:
+        for mode in ("venus", "gvisor"):
+            print(f"== {size} {mode}", flush=True)
+            with tempfile.TemporaryDirectory(dir=os.environ["XDG_RUNTIME_DIR"]) as folder:
+                tmp = Path(folder)
+                with (out / f"{size}-{mode}.log").open("w") as log, contextlib.redirect_stdout(log):
+                    code = launch(mode, tmp, software, out.name, size, ["/timing", size], binary)
+                print((out / f"{size}-{mode}.log").read_text(), end="", flush=True)
+                if code:
+                    print(f"FAILED (exit {code})")
+                    failed = True
+    return int(failed)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=3, help="measured rounds after one warm-up")
@@ -118,6 +140,7 @@ def main():
     parser.add_argument("--lavapipe", action="store_true", help="software smoke test, excludes microVM")
     parser.add_argument("--heavy", action="store_true", help="1920x1080 with 16 karts and higher detail")
     parser.add_argument("--seconds", type=int, default=10, choices=range(5, 31), metavar="5-30")
+    parser.add_argument("--probe", action="store_true", help="time offscreen clears, memory copies and X11 uploads")
     parser.add_argument("--sizes", nargs="+", choices=SIZES,
                         help="vary resolution only, keeping the selected race preset")
     args = parser.parse_args()
@@ -131,6 +154,8 @@ def main():
     out = Path(tempfile.mkdtemp(prefix="stk-", dir=".")).resolve()
     print(f"Results in {out}", flush=True)
     sizes = list(dict.fromkeys(args.sizes or ["1920x1080" if args.heavy else "800x600"]))
+    if args.probe:
+        return probes(out, sizes, args.lavapipe)
     failed = False
     summary = []
     for size in sizes:

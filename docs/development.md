@@ -207,6 +207,29 @@ desktop's Pulse or PipeWire socket. SDL and OpenAL use Pulse with shared
 memory disabled. A relay inside gVisor forwards the byte stream because
 the rootless Sentry refuses to send the client's credentials to the host.
 
+### Timing Venus and X11 separately
+
+With the patched runsc above, Vulkan headers and `libxcb-devel`, run
+this in a Wayland session. The probe needs no game files.
+
+```sh
+PATH="$out:$PATH" virtual-gpu/stk-benchmark.py --probe --sizes 800x600 1280x720 1920x1080
+```
+
+Each size runs under bwrap and then gVisor. Add `--lavapipe` for the
+software server. The first two measurements time a Vulkan image clear
+and fence wait, then include a full copy to a host-visible buffer.
+These exercise submission and transfer without drawing a game scene.
+The copy tests reuse the same buffers and can benefit from CPU caches.
+
+The X11 tests send a full 32-bit image to private Xwayland via XCB
+PutImage, then read one changing pixel back to confirm server processing.
+They measure no physical display refresh. Compare uploads from ordinary
+RAM, directly from mapped Venus memory, and from Venus via an extra
+timed copy to RAM. No GPU commands run during these uploads. MB/s uses
+one frame's pixel count times four per iteration, even for clears and
+multi-step operations. It does not measure bus traffic.
+
 ### Comparing SuperTuxKart race FPS
 
 Install the openSUSE `supertuxkart` package and use the patched runsc
