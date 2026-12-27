@@ -1287,7 +1287,7 @@ class CompletionTests(ScriptTestCase):
                           "--nwjs-version", "--pgmmv", "--renpy", "--godot", "--kiri", "--dotnet", "--with-proton",
                           "--net", "--allow-lan", "--lan", "--mac-vendor", "--hosts",
                           "--add-host", "--hosts-writable", "--ro", "--ro-folder", "--require",
-                          "--name", "--env", "--mangohud", "--hdr", "--virtual-gpu", "--microvm", "--vm-memory", "--vm-cpus", "--discord", "--discord-app-id", "--list", "--stop",
+                          "--name", "--env", "--mangohud", "--hdr", "--virtual-gpu", "--gvisor", "--microvm", "--vm-memory", "--vm-cpus", "--discord", "--discord-app-id", "--list", "--stop",
                           "--stop-all", "--reset-install", "--remove-prefix", "--delete", "--print-name",
                           "--list-proton", "--list-nwjs", "--check", "--help"])
 
@@ -2255,6 +2255,44 @@ class InstallAdminModeTests(ScriptTestCase):
         self.assertFalse(curl_log.exists(), "the removal downloaded a source tree")
         self.assertFalse(pw_log.exists(),
                          "the removal asked the sound server for its version")
+
+    def test_gvisor_is_built_only_when_asked_for(self):
+        checkout, home = self.base / "checkout", self.base / "home"
+        home.mkdir()
+        shutil.copytree(ROOT, checkout, ignore=shutil.ignore_patterns(
+            ".git", "__pycache__", "handoff", "runtime"))
+        build = checkout / "virtual-gpu/gvisor/build-runsc.sh"
+        build.write_text('#!/bin/sh\n[ ! -e "$(dirname "$0")/broken" ] || exit 1\n'
+                         'mkdir -m 700 "$1" && echo one > "$1/runsc"\n')
+        env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+               "XDG_DATA_HOME": str(home / ".local/share"), "XDG_RUNTIME_DIR": str(self.base)}
+
+        def install(*options, code=0):
+            result = subprocess.run([str(checkout / "install.sh"), *options], env=env, text=True,
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, code, result.stderr)
+            return result.stdout + result.stderr
+        folder = home / ".local/lib/sandbox-game/virtual-gpu/gvisor"
+        runtime = folder / "runtime"
+        self.assertNotIn("gVisor", install())
+        self.assertTrue((folder / "sandbox-gvisor").is_file())
+        self.assertFalse(runtime.exists())
+        install("--gvisor")
+        self.assertEqual((runtime / "runsc").read_text(), "one\n")
+        self.assertEqual(runtime.stat().st_mode & 0o777, 0o755)
+        self.assertNotIn("gVisor", install())
+        # A failed build leaves the one there is, and nothing else.
+        (build.parent / "broken").touch()
+        self.assertIn("could not build gVisor", install("--gvisor", code=1))
+        self.assertEqual((runtime / "runsc").read_text(), "one\n")
+        self.assertEqual({path.name for path in folder.iterdir()}, {"runtime", "sandbox-gvisor", "pulse.py"})
+        # Patched differently since, the one there is keeps working.
+        with (build.parent / "venus-dmabuf.patch").open("a") as patch:
+            patch.write("changed\n")
+        self.assertIn("--gvisor rebuilds it", install())
+        self.assertTrue(runtime.exists())
+        install("--uninstall")
+        self.assertFalse(folder.exists())
 
     def test_selinux_mode_leaves_the_sound_server_alone(self):
         # From a checkout, so the source is there to be read: the policy mode

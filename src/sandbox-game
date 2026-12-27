@@ -1442,6 +1442,15 @@ check_host() {
         _check_line -- venus "--virtual-gpu unavailable: needs ${out%, }"
     fi
 
+    _gvisor="$(helper virtual-gpu/gvisor/runtime/runsc)"
+    if [ -z "$_gvisor" ]; then
+        _check_line -- gvisor "--gvisor unavailable: needs the project's build of gVisor (./install.sh --gvisor)"
+    elif [ "${#_venus_missing[@]}" != 0 ]; then
+        _check_line -- gvisor "--gvisor unavailable: needs --virtual-gpu"
+    else
+        _check_line ok gvisor "--gvisor possible ($("$_gvisor" --version | sed -n 's/^runsc version //p'))"
+    fi
+
     _mvm_missing=()
     { [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || _mvm_missing+=( "writable /dev/kvm" )
     [ -r "/usr/lib/modules/$(uname -r)/vmlinuz" ] || _mvm_missing+=( "readable host kernel vmlinuz" )
@@ -1566,8 +1575,8 @@ check_host() {
         else
             # Only stdout lists unmet protections. Helpers' warnings remain on
             # stderr and do not turn a satisfied requirement into a refusal.
-            out="$(NAME="$name"; MICROVM=0; VENUS=0; NET="$(cfg_get net 0)"
-                   case "$(cfg_isolation)" in microvm) MICROVM=1 ;; vtest) VENUS=1 ;; esac
+            out="$(NAME="$name"; MICROVM=0; VENUS=0; GVISOR=0; NET="$(cfg_get net 0)"
+                   case "$(cfg_isolation)" in microvm) MICROVM=1 ;; vtest) VENUS=1 ;; gvisor) VENUS=1; GVISOR=1 ;; esac
                    security_prefs || exit
                    # As a launch does: a sandbox keeps the uid it has had.
                    if [ -n "$name" ] && [ -z "${SANDBOX_SEPARATE_UID:-}" ]; then
@@ -1580,6 +1589,7 @@ check_host() {
                        [ "${#_mvm_missing[@]}" = 0 ] || echo "isolation: --microvm is unavailable"
                    elif [ "$VENUS" = 1 ]; then
                        [ "${#_venus_missing[@]}" = 0 ] || echo "isolation: --virtual-gpu is unavailable"
+                       [ "$GVISOR" = 0 ] || [ -n "$_gvisor" ] || echo "isolation: --gvisor is unavailable"
                    fi
                    requirement_failures $R_REQUIRE)"
             for key in seccomp allowlist; do
@@ -1610,7 +1620,11 @@ requirement_failures() {
     for r in "$@"; do
         case "$r" in
             landlock)
-                [ "$abi" -ge 1 ] || echo "landlock: this kernel has no Landlock, or it is not in its lsm= list" ;;
+                if [ "${GVISOR:-0}" = 1 ]; then
+                    echo "landlock: gVisor cannot run under Landlock; a second bubblewrap sandbox takes its place"
+                elif [ "$abi" -lt 1 ]; then
+                    echo "landlock: this kernel has no Landlock, or it is not in its lsm= list"
+                fi ;;
             scoped)
                 [ "$abi" -ge 6 ] || echo "scoped: signal and abstract socket scoping need Landlock ABI 6 (Linux 6.12); this kernel has $abi" ;;
             private-display)
@@ -1641,7 +1655,7 @@ requirement_failures() {
                 # on it rather than pass as a separate uid of its own. Set up
                 # but not running, there is no sound either.
                 [ -e "$PULSE_UNIT" ] || [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/sandbox-pulse/native" ] \
-                    || [ "${MICROVM:-0}" = 1 ] \
+                    || [ "${MICROVM:-0}" = 1 ] || [ "${GVISOR:-0}" = 1 ] \
                     || case "${SEPARATE_UID:-${SANDBOX_SEPARATE_UID:-0}}" in
                            1|systemd) ;;
                            0|"") echo "audio: no playback-only sound server (./install.sh --restrict-audio sets one up)" ;;
@@ -1673,6 +1687,8 @@ requirement_failures() {
             allowlist)
                 if [ "${MICROVM:-0}" = 1 ]; then
                     echo "allowlist: in a microVM the game's calls go to a kernel of its own, without this filter"
+                elif [ "${GVISOR:-0}" = 1 ]; then
+                    echo "allowlist: gVisor answers the game's calls itself, without this filter"
                 elif [ "${SANDBOX_SECCOMP_POLICY:-}" != allowlist ]; then
                     echo "allowlist: the denylist is selected (seccomp_policy=allowlist or SANDBOX_SECCOMP_POLICY=allowlist)"
                 elif [ "${SANDBOX_SECCOMP:-}" = log ]; then
@@ -1685,7 +1701,7 @@ requirement_failures() {
                 esac ;;
             virtual-gpu)
                 [ "${VENUS:-0}" = 1 ] || [ "${MICROVM:-0}" = 1 ] \
-                    || echo "virtual-gpu: the game would have the GPU itself (--virtual-gpu or --microvm, or isolation=vtest or microvm)" ;;
+                    || echo "virtual-gpu: the game would have the GPU itself (--virtual-gpu, --gvisor or --microvm, or isolation=vtest, gvisor or microvm)" ;;
             microvm)
                 [ "${MICROVM:-0}" = 1 ] || echo "microvm: this launch is not in a microVM (--microvm, or isolation=microvm)" ;;
         esac
@@ -1779,6 +1795,10 @@ Other
                         launch's own, never its device nodes: Vulkan only
                         (OpenGL draws on the CPU, 32-bit programs too); not
                         with --host-x11 or SANDBOX_GPU_CARD=1
+  --gvisor              --virtual-gpu, and run the game under gVisor, whose own
+                        kernel answers its system calls: 64-bit games on
+                        gamescope's private X display or --headless, no
+                        sandbox-attach (./install.sh --gvisor builds gVisor)
   --microvm             run inside a KVM microVM (libkrun) with virtio-gpu
                         Venus through an independently confined render server;
                         not with --virtual-gpu, --host-x11, --wayland-x11,
@@ -1854,6 +1874,7 @@ RO_FOLDERS=()
 REQUIRE_CLI=""
 DISCORD="off"; DISCORD_APP_ID=""; DISCORD_APP_ID_SET=0
 VENUS=0                                   # --virtual-gpu
+GVISOR=0                                  # --gvisor
 MICROVM=0; VM_MEMORY=""; VM_CPUS=""       # --microvm / --vm-memory / --vm-cpus
 [ "${MANGOHUD:-0}" = 1 ] && MHUD=1        # an inherited MANGOHUD=1 opts in too
 while [ "$#" -gt 0 ]; do
@@ -1874,6 +1895,7 @@ while [ "$#" -gt 0 ]; do
         --mangohud)  MHUD=1; shift ;;
         --hdr)       HDR=1; shift ;;
         --virtual-gpu) VENUS=1; shift ;;
+        --gvisor)    GVISOR=1; shift ;;
         --microvm)   MICROVM=1; shift ;;
         --vm-memory) need_args "$#" 2 "--vm-memory needs a size (e.g. 16G or 8192M)"
                      need_value "$2" "--vm-memory needs a size (e.g. 16G or 8192M)"
@@ -1984,6 +2006,15 @@ case "$X11_BACKEND" in gamescope|satellite) ;; *)
     echo "--x11-backend needs --wayland-x11" >&2; exit 1; }
 [ "$X11_BACKEND" != satellite ] || [ "$GS_SET" = 0 ] || {
     echo "--gamescope cannot be used with --x11-backend=satellite" >&2; exit 1; }
+if [ "$GVISOR" = 1 ]; then
+    [ "$MICROVM" = 0 ] || { echo "--gvisor and --microvm are mutually exclusive" >&2; exit 1; }
+    # gVisor passes no descriptors of the game's to the host, and Wayland
+    # clients hand theirs to the compositor with every window.
+    [ "$WAYLAND" = 0 ] && [ "$WAYLAND_X11" = 0 ] || {
+        echo "--gvisor needs gamescope's private X display or --headless: Wayland does not work through it" >&2
+        exit 1; }
+    VENUS=1                                # its only way to the GPU
+fi
 [ "$MICROVM" = 0 ] || [ "$WAYLAND_X11" = 0 ] || {
     echo "--microvm does not support --wayland-x11 split display" >&2; exit 1; }
 [ "$WAYLAND_X11" = 0 ] || [ -n "$PROTON_SPEC" ] || {
@@ -2255,6 +2286,8 @@ SAVED_ISOLATION="$(cfg_isolation)" || exit 1
 case "$SAVED_ISOLATION" in
     microvm) [ "$MICROVM" = 1 ] \
         || echo "sandbox-game: warning: the preferences run $NAME in a microVM; this launch does not (add --microvm)" >&2 ;;
+    gvisor) [ "$GVISOR" = 1 ] || [ "$MICROVM" = 1 ] \
+        || echo "sandbox-game: warning: the preferences run $NAME under gVisor; this launch does not (add --gvisor)" >&2 ;;
     vtest) [ "$VENUS" = 1 ] || [ "$MICROVM" = 1 ] \
         || echo "sandbox-game: warning: the preferences give $NAME a virtual GPU; this launch does not (add --virtual-gpu)" >&2 ;;
 esac
@@ -2557,6 +2590,16 @@ if [ "$VENUS" = 1 ]; then
         echo "Unix-socket filtering, which this kernel lacks: without it the game could go" >&2
         echo "around the filter on DRI3" >&2
         exit 1; }
+fi
+if [ "$GVISOR" = 1 ]; then
+    GVISOR_HELPER="$(helper virtual-gpu/gvisor/sandbox-gvisor)"
+    GVISOR_PULSE="$(helper virtual-gpu/gvisor/pulse.py)"
+    [ -n "$GVISOR_HELPER" ] && [ -n "$GVISOR_PULSE" ] || {
+        echo "sandbox-gvisor not found; run install.sh" >&2; exit 1; }
+    GVISOR_RUNTIME="$(helper virtual-gpu/gvisor/runtime/runsc)"
+    [ -x "$GVISOR_RUNTIME" ] || {
+        echo "--gvisor needs the project's build of gVisor (./install.sh --gvisor)" >&2; exit 1; }
+    GVISOR_RUNTIME="$(dirname -- "$GVISOR_RUNTIME")"
 fi
 if [ "$MICROVM" = 1 ]; then
     [ "$HOST_X11" = 0 ] || {
@@ -4685,6 +4728,11 @@ elif [ -e "$PULSE_UNIT" ] || [ -S "$SANDBOX_PULSE" ]; then
     [ "$SEPARATE_UID" != 0 ] || [ "$MICROVM" = 1 ] || {     # those say so themselves
     echo "sandbox-game: warning: no playback-only sound server, so no sound" >&2
     echo "                       ($PULSE_HINT)" >&2; }
+elif [ "$GVISOR" = 1 ] && [ "$SEPARATE_UID" = 0 ]; then
+    # Its relay is for that server. The desktop's own sockets stay out.
+    AUDIO_ARGS=()
+    echo "sandbox-game: warning: no playback-only sound server, so no sound under --gvisor" >&2
+    echo "                       ($PULSE_HINT)" >&2
 else
     [ "$SEPARATE_UID" != 0 ] || [ "$MICROVM" = 1 ] || ! required audio || {
         echo "sandbox-game: not starting $NAME: it requires playback-only sound, and there is no sandbox sound server" >&2
@@ -4969,7 +5017,11 @@ if [ "$VENUS" = 1 ]; then
         done
         if [ "${#_dev[@]}" -gt 0 ]; then DEVICE_ARGS=( "${_dev[@]}" ); else DEVICE_ARGS=(); fi
     fi
-    echo "sandbox-game: 32-bit programs get no GPU this way; there is no 32-bit Venus driver" >&2
+    if [ "$GVISOR" = 1 ]; then
+        echo "sandbox-game: 32-bit programs do not run under gVisor" >&2
+    else
+        echo "sandbox-game: 32-bit programs get no GPU this way; there is no 32-bit Venus driver" >&2
+    fi
 fi
 
 # ---- desktop settings ------------------------------------------------------
@@ -5098,7 +5150,7 @@ if [ -e /etc/hostname ]; then
 fi
 IFS= read -r SANDBOX_BOOT_ID < /proc/sys/kernel/random/uuid
 exec 8<<<"$SANDBOX_BOOT_ID"
-ID_ARGS+=( --ro-bind-data 8 /proc/sys/kernel/random/boot_id )
+[ "$GVISOR" = 1 ] || ID_ARGS+=( --ro-bind-data 8 /proc/sys/kernel/random/boot_id )
 # Each covered with an empty file. Only what any user can read is worth
 # hiding; the rest (DMI serials, most VPD pages) is root-only already. Among
 # what is not: a monitor's EDID carries its serial number, SCSI and SATA
@@ -5121,7 +5173,11 @@ ID_ARGS+=( --ro-bind-data 8 /proc/sys/kernel/random/boot_id )
 # reads those.
 : > "$CAP/.empty"
 ID_FILES=()
-for f in /proc/cmdline /proc/modules /proc/config.gz /proc/keys /proc/bus/input/devices /proc/asound/oss/sndstat \
+# With gVisor the game gets no /proc of the kernel's, and an incomplete one
+# would keep the runtime from mounting its own.
+ID_PROC=( /proc/cmdline /proc/modules /proc/config.gz /proc/keys /proc/bus/input/devices /proc/asound/oss/sndstat )
+[ "$GVISOR" = 0 ] || ID_PROC=()
+for f in ${ID_PROC[@]+"${ID_PROC[@]}"} \
          /sys/class/net/*/bridge/bridge_id /sys/class/net/*/bridge/root_id \
          /sys/class/net/*/brforward /sys/class/net/*/bonding_slave/perm_hwaddr \
          /sys/class/net/*/bonding/ad_partner_mac /sys/class/power_supply/*/uevent \
@@ -5184,7 +5240,7 @@ done
 # has an address in -- bar what --allow-lan names, or all but this machine's
 # own addresses with --lan. The game cannot undo them: that takes CAP_NET_ADMIN over
 # a namespace owned by the outer user namespace, and the game only ever runs
-# in the nested one --disable-userns creates.
+# in the nested one --disable-userns creates, or gVisor's second sandbox does.
 #
 # bwrap is told to wait (--block-fd) until all of that is in place, and tells
 # us (--info-fd) which process to attach to. The helper finds the user
@@ -5621,7 +5677,14 @@ LANDLOCK="$(helper sandbox-landlock)"
 [ -n "$LANDLOCK" ] || { echo "sandbox-landlock not found; run install.sh" >&2; exit 1; }
 if [ "$MICROVM" = 0 ]; then
     SECCOMP_BPF="$(mktemp)"
-    "$SECCOMP" > "$SECCOMP_BPF" || { rm -f "$SECCOMP_BPF"
+    SECCOMP_MODE=()
+    if [ "$GVISOR" = 1 ]; then
+        # The runtime's own, for all of the sandbox. The display server and the
+        # sound relay get the usual one on top (see "gVisor").
+        SECCOMP_MODE=( --gvisor )
+        [ "$NET" = 0 ] || SECCOMP_MODE=( --gvisor-net )
+    fi
+    "$SECCOMP" ${SECCOMP_MODE[@]+"${SECCOMP_MODE[@]}"} > "$SECCOMP_BPF" || { rm -f "$SECCOMP_BPF"
         echo "could not build the seccomp filter; not starting unconfined" >&2; exit 1; }
     exec 9< "$SECCOMP_BPF"; rm -f "$SECCOMP_BPF"
 fi
@@ -6707,8 +6770,12 @@ fi
 # host Wayland access).
 BWRAP_ENV_ARGS=()
 [ "$OUTER_DISPLAY" = 1 ] || BWRAP_ENV_ARGS=( "${ENV_ARGS[@]}" )
+# gVisor makes user namespaces for itself. The game's own only ever exist in
+# gVisor's kernel, and the filter refuses the display server any.
+NO_USERNS=( --disable-userns )
+[ "$GVISOR" = 0 ] || NO_USERNS=()
 BWRAP=( "${SCOPE[@]}" ${VENUS_LAUNCH[@]+"${VENUS_LAUNCH[@]}"} env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwrap)"
-    --unshare-all --unshare-user --disable-userns --seccomp 9
+    --unshare-all --unshare-user ${NO_USERNS[@]+"${NO_USERNS[@]}"} --seccomp 9
     --die-with-parent --new-session
     "${BASE_ENV[@]}"
     "${USR_ARGS[@]}"
@@ -6870,7 +6937,63 @@ EXTRA_RO_SOCKETS=()
 for ((i = 0; i + 2 < ${#EXTRA_RO[@]}; i += 3)); do
     [ ! -S "${EXTRA_RO[i+1]}" ] || EXTRA_RO_SOCKETS+=( --unix-connect "${EXTRA_RO[i+2]}" )
 done
-if [ "$OUTER_DISPLAY" = 1 ]; then
+if [ "$GVISOR" = 1 ]; then
+    # ---- gVisor ------------------------------------------------------------
+    # sandbox-gvisor takes sandbox-landlock's place as what bwrap starts, since
+    # Landlock would refuse the mounts gVisor makes (see there). The display
+    # server gets the usual filter and rules, and is told of nothing of
+    # gVisor's. The game gets only the sockets named here.
+    BWRAP+=( --ro-bind "$GVISOR_HELPER" /run/sandbox-gvisor/sandbox-gvisor
+             --ro-bind "$GVISOR_PULSE" /run/sandbox-gvisor/pulse.py
+             --ro-bind "$SECCOMP" /run/sandbox-gvisor/sandbox-seccomp
+             --ro-bind "$GVISOR_RUNTIME" /run/sandbox-gvisor/runtime
+             --perms 0700 --tmpfs /run/sandbox-gvisor/work )
+    GVISOR_ARGS=( --socket /run/sandbox-venus/venus.sock )
+    if [ "$OUTER_DISPLAY" = 1 ]; then
+        GVISOR_DISPLAY=( env )
+        for key in SANDBOX_SECCOMP SANDBOX_SECCOMP_POLICY; do
+            [ -z "${!key:-}" ] || GVISOR_DISPLAY+=( "$key=${!key}" )
+        done
+        GVISOR_DISPLAY+=( /run/sandbox-gvisor/sandbox-seccomp /run/sandbox-landlock "${LL_ARGS[@]}"
+                          ${LL_GPU[@]+"${LL_GPU[@]}"} -- "${GS_CMD[@]}" -- )
+        GVISOR_ARGS+=( --display "${#GVISOR_DISPLAY[@]}" "${GVISOR_DISPLAY[@]}" )
+    fi
+    [ "$NET" = 0 ] || GVISOR_ARGS+=( --network )
+    [ "${#AUDIO_ARGS[@]}" = 0 ] || GVISOR_ARGS+=( --sound )
+    [ "${#DISCORD_ARGS[@]}" = 0 ] || GVISOR_ARGS+=( --socket "$RT/discord-ipc-0" )
+    [ "$HOSTS_RW" = 0 ] || GVISOR_ARGS+=( --share /run/sandbox-bin )
+    for ((i = 0; i + 2 < ${#EXTRA_RO[@]} + ${#RO_FOLDER_ARGS[@]}; i += 3)); do
+        if [ "$i" -lt "${#EXTRA_RO[@]}" ]; then
+            ro_src="${EXTRA_RO[i+1]}"; ro_dest="${EXTRA_RO[i+2]}"
+        else
+            ro_src="${RO_FOLDER_ARGS[i - ${#EXTRA_RO[@]} + 1]}"; ro_dest="${RO_FOLDER_ARGS[i - ${#EXTRA_RO[@]} + 2]}"
+        fi
+        if [ -S "$ro_src" ]; then
+            GVISOR_ARGS+=( --socket "$ro_dest" )
+        else
+            case "$(realpath -ms -- "$ro_dest")" in
+                /run/*|/tmp/*) GVISOR_ARGS+=( --share "$ro_dest" ) ;;
+            esac
+        fi
+    done
+    # No memory can be shared with the X server, so frames are copied to it.
+    # Mesa never reports a frame copied like that as shown. DXVK and
+    # VKD3D-Proton would wait for it forever, and are told not to. Mesa's
+    # present thread can use a queue the game is submitting to, and crash.
+    gvisor_dxvk="dxgi.syncInterval = 0; d3d9.presentInterval = 0"
+    GVISOR_ENV=( env MESA_VK_WSI_DEBUG=sw VN_PERF=no_async_present "DXVK_CONFIG=$gvisor_dxvk"
+                 "VKD3D_DISABLE_EXTENSIONS=VK_KHR_present_wait,VK_KHR_present_wait2" "${VENUS_ENV[@]}" )
+    # fsync waits in a system call gVisor does not have.
+    [ -z "$PROTON$WITH_PROTON" ] || GVISOR_ENV+=( PROTON_NO_FSYNC=1 PROTON_USE_XALIA=0 )
+    for ((i = 0; i < ${#ENV_ARGS[@]}; i += 3)); do
+        case "${ENV_ARGS[i + 1]}" in
+            DXVK_CONFIG) GVISOR_ENV+=( "DXVK_CONFIG=$gvisor_dxvk; ${ENV_ARGS[i + 2]}" ) ;;
+            *)           GVISOR_ENV+=( "${ENV_ARGS[i + 1]}=${ENV_ARGS[i + 2]}" ) ;;
+        esac
+    done
+    BWRAP+=( --remount-ro / )
+    set -- /run/sandbox-gvisor/sandbox-gvisor "${GVISOR_ARGS[@]}" -- "${GVISOR_ENV[@]}" "$@"
+elif [ "$OUTER_DISPLAY" = 1 ]; then
     # The private display server in the outer domain, the game inside it:
     # Landlock then keeps the game from connecting to the desktop's socket,
     # and from reaching into gamescope -- ptrace, /proc/PID/fd, pidfd_getfd --

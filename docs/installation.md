@@ -31,6 +31,11 @@ additionally makes games' sound playback only; see [Sound](isolation.md#sound).
 It changes the user's sound setup, so it is not done unless asked, and once done
 every later install keeps it current. `--uninstall` takes it out again.
 
+`./install.sh --gvisor` also builds the patched gVisor that `--gvisor` needs,
+which takes a few minutes and downloads its source; see
+[gVisor](advanced-isolation.md#gvisor). It is not rebuilt by later installs,
+which say when it should be. `--uninstall` removes it.
+
 On SELinux systems, `sudo ./install.sh --selinux` also loads a policy module that
 confines the `pasta` behind `--net`; see [Network](isolation.md#network).
 
@@ -45,6 +50,7 @@ confines the `pasta` behind `--net`; see [Network](isolation.md#network).
 | Engine helpers: `nwjs-casefold.js`, `nwjs-save-slots.js`, `nwjs-text-hook.js`, `sandbox-evb-unpack`, `sandbox-godot-pack`, `sandbox-kirikiri-prep` | `~/.local/lib/sandbox-game/` |
 | Release keys for runtime downloads: `renpy-release-key.asc`, `kirikiri-release-mldsa87.pub`, `kirikiri-release-ed448.pub` | `~/.local/lib/sandbox-game/` |
 | `xwayland-no-glamor` and `xwayland-dri3-filter`, for the virtualized GPU | `~/.local/lib/sandbox-game/virtual-gpu/` |
+| `sandbox-gvisor` and `pulse.py`, and `runtime/` after `./install.sh --gvisor` | `~/.local/lib/sandbox-game/virtual-gpu/gvisor/` |
 | MicroVM helpers: `sandbox-vm-supervisor`, `sandbox-vm-initramfs`, `sandbox-vm-guest-agent`, `build-sommelier.sh`, and `sandbox-vm`, `sandbox-vm-init` and `sandbox-vm-gpu-probe` when they are built | `~/.local/lib/sandbox-game/microvm/` |
 | `eu.nosini.SandboxManager.desktop` | `~/.local/share/applications/` |
 | `Sandbox game`, `Sandbox game preferences`, `Stop sandboxed game` | `~/.local/share/nautilus/scripts/` |
@@ -132,6 +138,7 @@ the working directory.
 | `--dotnet` | a .NET runtime | the distribution's package, or Microsoft's install script into `~/.dotnet` |
 | playback-only sound (`install.sh --restrict-audio`) | PipeWire 1.6.6 or later with `pipewire-pulse`, WirePlumber 0.5 with permission managers, a systemd user session | checked with PipeWire 1.6.9 and WirePlumber 0.5.17; the tests use `pactl`, `pacat` and `parec` (`pulseaudio-utils`) |
 | `--virtual-gpu` | `virgl_test_server`, Mesa's Venus driver, Landlock ABI 6 | openSUSE: `virglrenderer-test-server` and `libvulkan_virtio`; see [Virtualized GPU](advanced-isolation.md#virtualized-gpu) |
+| `--gvisor` | the same, and at install time Go 1.27.4 or later, `gcc`, `patch` | x86-64 only; `./install.sh --gvisor` builds it; see [gVisor](advanced-isolation.md#gvisor) |
 | `--microvm` | `/dev/kvm`, `libkrun`, `virgl_render_server`, Mesa's Venus driver, `fuse-overlayfs`, `sommelier` | the full list is under [MicroVM](advanced-isolation.md#microvm) |
 
 `bwrap --overlay` is the preferred path and is compiled in on most

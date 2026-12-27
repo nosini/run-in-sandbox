@@ -727,6 +727,14 @@ class PreferencePolicyTests(unittest.TestCase):
         editor.choose("isolation", "microvm")
         self.assertIn("separate host uids", editor.error())
 
+    def test_gvisor_needs_a_private_x_display(self):
+        state = Preferences({"engine": "proton", "values": {"isolation": "gvisor"}})
+        self.assertIsNone(state.error())
+        self.assertEqual(state.result()["isolation"], "gvisor")
+        for display in ("wayland", "wayland-x11", "host-x11"):
+            state.display = display
+            self.assertRegex(state.error(), "gVisor does not|host X11", display)
+
     def test_gpu_dri3_only_for_split_display_under_the_virtual_gpu(self):
         own = {"wayland": "1", "wayland_x11": "1", "isolation": "vtest"}
         def state_of(game=own, **defaults):
@@ -1587,7 +1595,11 @@ class RequiredProtectionTests(unittest.TestCase):
                 ("microvm", {"isolation": "vtest"}, {"isolation": "microvm"}),
                 ("virtual-gpu", {"isolation": "bwrap"}, {"isolation": "vtest"}),
                 ("allowlist", {"isolation": "microvm"}, {"isolation": "bwrap"}),
-                ("separate-uid", {"isolation": "microvm"}, {"isolation": "bwrap"}),
+                ("allowlist", {"isolation": "gvisor"}, {"isolation": "vtest"}),
+                ("landlock", {"isolation": "gvisor"}, {"isolation": "vtest"}),
+                ("microvm", {"isolation": "gvisor"}, {"isolation": "microvm"}),
+                ("virtual-gpu", {"isolation": "bwrap"}, {"isolation": "gvisor"}),
+                ("separate-uid", {"isolation": "microvm"}, {"isolation": "gvisor"}),
                 ("offline", {"net": "1"}, {"net": "0"})):
             with self.subTest(require=require):
                 self.assertRegex(Preferences({"values": {"require": require, **contradicts}}).error(), "required")

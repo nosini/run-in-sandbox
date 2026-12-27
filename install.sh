@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install.sh [--restrict-audio | --uninstall]
+# install.sh [--restrict-audio | --gvisor | --uninstall]
 # sudo ./install.sh --systemd-backend UID...
 # sudo ./install.sh --uninstall-systemd-backend
 # sudo ./install.sh --selinux | --uninstall-selinux
@@ -24,6 +24,11 @@
 #   setup beyond ~/.local -- files in ~/.config/pipewire, ~/.config/wireplumber
 #   and ~/.config/systemd/user, and a WirePlumber restart -- so it is asked for.
 #
+#   --gvisor also builds the patched gVisor that sandbox-game --gvisor runs
+#   games under, into ~/.local/lib/sandbox-game. That needs Go, gcc and patch,
+#   and downloads gVisor's source and its dependencies. It is built once and
+#   not updated by itself: run this again to rebuild it.
+#
 #   Run from a checkout, it installs that checkout. Run on its own -- as in
 #     curl -fsSL https://raw.githubusercontent.com/nosini/run-in-sandbox/main/install.sh | bash
 #   -- it downloads the branch named by $REF (default main) first. A root run
@@ -42,6 +47,7 @@ BIN="$HOME/.local/bin"
 # Private helpers: nothing anyone runs by hand, so not on PATH. sandbox-game
 # looks here after its own folder (see helper() there).
 HELPERS="$HOME/.local/lib/sandbox-game"
+GVISOR_RUNTIME="$HELPERS/virtual-gpu/gvisor/runtime"
 SCRIPTS="$DATA/nautilus/scripts"
 # Must match sandbox-game's default, which mounts this folder at /tools.
 TOOLS="${SANDBOX_TOOLS_DIR:-$DATA/sandbox-game/tools}"
@@ -80,6 +86,11 @@ each() {
     # Older source archives predate the DRI3 filter.
     if [ "$UNINSTALL" = 1 ] || [ -f "$SRC/virtual-gpu/xwayland-dri3-filter" ]; then
         "$@" 755 virtual-gpu/xwayland-dri3-filter        "$HELPERS"           virtual-gpu/xwayland-dri3-filter
+    fi
+    # Nor the gVisor backend.
+    if [ "$UNINSTALL" = 1 ] || [ -f "$SRC/virtual-gpu/gvisor/sandbox-gvisor" ]; then
+        "$@" 755 virtual-gpu/gvisor/sandbox-gvisor       "$HELPERS"           virtual-gpu/gvisor/sandbox-gvisor
+        "$@" 644 virtual-gpu/gvisor/pulse.py             "$HELPERS"           virtual-gpu/gvisor/pulse.py
     fi
     "$@" 755 microvm/sandbox-vm-supervisor               "$HELPERS"           microvm/sandbox-vm-supervisor
     "$@" 755 microvm/sandbox-vm-initramfs                "$HELPERS"           microvm/sandbox-vm-initramfs
@@ -201,6 +212,7 @@ case "${1:-}" in
         fi ;;
 esac
 AUDIO=0
+GVISOR=0
 UNINSTALL=0
 SYSTEMD_MODE=""
 SELINUX_MODE=""
@@ -211,9 +223,10 @@ case "${1:-}" in
     --uninstall-selinux) SELINUX_MODE=uninstall; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --restrict-audio) AUDIO=1; shift ;;
+    --gvisor) GVISOR=1; shift ;;
 esac
 if [ -z "$SYSTEMD_MODE" ] && [ "$#" -ne 0 ]; then
-    echo "usage: install.sh [--restrict-audio | --uninstall | --systemd-backend UID... | --uninstall-systemd-backend | --selinux | --uninstall-selinux]" >&2
+    echo "usage: install.sh [--restrict-audio | --gvisor | --uninstall | --systemd-backend UID... | --uninstall-systemd-backend | --selinux | --uninstall-selinux]" >&2
     exit 1
 fi
 if [ "$UNINSTALL" = 1 ]; then
@@ -227,6 +240,8 @@ if [ "$UNINSTALL" = 1 ]; then
     remove_one - microvm/sandbox-vm-gpu-probe "$HELPERS"
     remove_one - sommelier "$HELPERS"
     rmdir "$HELPERS/microvm" 2>/dev/null || true
+    if [ -d "$GVISOR_RUNTIME" ]; then rm -rf -- "$GVISOR_RUNTIME"; say "removed $GVISOR_RUNTIME"; fi
+    rmdir "$HELPERS/virtual-gpu/gvisor" 2>/dev/null || true
     rmdir "$HELPERS/virtual-gpu" 2>/dev/null || true
     rmdir "$HELPERS" 2>/dev/null || true
     each_completion remove_one
@@ -367,6 +382,25 @@ if [ -f "$SRC/microvm/Makefile" ]; then
             install_one 755 "$_mvm_bin" "$HELPERS"
         fi
     done
+fi
+# gVisor's runtime. What it was built from is kept beside it, to tell when a
+# newer version of this project patches it differently.
+gvisor_source() { cat "$SRC"/virtual-gpu/gvisor/{build-runsc.sh,*.patch} | sha256sum | cut -d' ' -f1; }
+if [ "$GVISOR" = 1 ]; then
+    say "building gVisor; this downloads its source and takes a few minutes the first time"
+    BUILD="$(mktemp -d "$HELPERS/virtual-gpu/gvisor/.build.XXXXXX")"; CLEANUP_DIRS+=("$BUILD")
+    "$SRC/virtual-gpu/gvisor/build-runsc.sh" "$BUILD/runtime" || {
+        warn "could not build gVisor -- needs Go 1.27.4 or later, gcc and patch"; exit 1; }
+    gvisor_source > "$BUILD/runtime/source"
+    # Under a uid of its own (SANDBOX_SEPARATE_UID) the game is another user.
+    chmod -R a+rX "$BUILD/runtime"
+    # A running game keeps the one it started with.
+    rm -rf -- "$GVISOR_RUNTIME"
+    mv -- "$BUILD/runtime" "$GVISOR_RUNTIME"
+    say "installed $GVISOR_RUNTIME"
+elif [ -d "$GVISOR_RUNTIME" ] && [ -f "$SRC/virtual-gpu/gvisor/build-runsc.sh" ] \
+     && [ "$(cat "$GVISOR_RUNTIME/source" 2>/dev/null)" != "$(gvisor_source)" ]; then
+    warn "the installed gVisor was built from another version of this project -- ./install.sh --gvisor rebuilds it"
 fi
 each_completion install_completion
 mkdir -p "$TOOLS"

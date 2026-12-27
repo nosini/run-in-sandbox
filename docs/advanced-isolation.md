@@ -200,9 +200,11 @@ and `sandbox-uid` both keep the number of cold workers a launch meets low; see
 
 ## Virtualized GPU and MicroVM
 
-Both modes keep the game away from the host's GPU driver. The virtualized GPU
-moves driver access into a process of its own; the microVM also gives the game a
-kernel of its own. Both cost speed, and neither is on by default.
+These modes keep the game away from the host's GPU driver. The virtualized GPU
+moves driver access into a process of its own. gVisor adds a kernel in a
+process, which answers the game's system calls, and the microVM a virtual
+machine with a whole kernel. All cost speed, and none is on by default. For a
+game that is not trusted, the microVM is the strongest of them.
 
 ### Virtualized GPU
 
@@ -328,6 +330,70 @@ sandbox alone. It ends with the game, and the game with it. Its log is
 `~/game-sandboxes/NAME/venus-server.log`, and its shader cache, kept so
 pipelines are not compiled again on every launch, is
 `~/game-sandboxes/NAME/venus-cache`.
+
+### gVisor
+
+With **gVisor with virtual GPU** in the preferences (`isolation=gvisor`,
+`--gvisor`), the game runs under [gVisor](https://gvisor.dev). A process of
+gVisor's, the Sentry, takes the game's system calls and answers them itself, so
+the game hardly reaches the host's kernel. The GPU is virtualized as above.
+Saves, Proton prefixes, sound, `--net`, `--ro`, Discord and gamescope work as
+usual, and the capture is the same one the other modes use.
+
+It needs a build of gVisor with this project's patches, and what the virtualized
+GPU needs. Building takes Go 1.27.4 or later, gcc, patch and Python 3 on x86-64
+(openSUSE: `sudo zypper in go gcc patch`), and downloads gVisor's source and the
+Go modules it uses:
+
+```sh
+./install.sh --gvisor
+```
+
+**It gets no updates by itself.** The source is pinned to one version, and fixes
+in later ones arrive only when this project moves to one and `./install.sh
+--gvisor` is run again. An ordinary `./install.sh` says when the installed build
+no longer matches the project. `sandbox-game --check` shows the version on its
+`gvisor` line.
+
+#### What protects what
+
+gVisor runs in a second bubblewrap sandbox inside the usual one. That one has
+the game's files, the render server's socket and the sockets the launch gives
+the game. gamescope and the sound relay run outside it, each under the usual
+syscall filter and Landlock. A game that breaks out of gVisor finds no GPU
+device, no desktop socket and no gamescope to attack, but it does reach the
+host's kernel: through a syscall filter that has to allow namespaces, mounts and
+`ptrace` for gVisor, and without Landlock, which would refuse those mounts. By
+default it is then also still the user. [A uid of its own](#a-uid-of-its-own)
+changes that and works with both backends, so it is worth turning on here.
+
+The render server stays exposed as it is with the virtualized GPU alone, and
+gVisor maps the GPU driver's buffers for the game.
+
+#### What does not work
+
+- **32-bit programs**, including 32-bit Windows games and launchers.
+- **Wayland and host X11.** The game gets gamescope's private X display, or none
+  with `--headless`.
+- **`sandbox-attach`**, and so Cheat Engine and `--put`.
+- **Sound without the playback-only server** (`./install.sh --restrict-audio`).
+  The desktop's own sound sockets are never given to the game.
+- **`require=landlock`, `all` and `allowlist`**, which refuse the launch.
+- **`SANDBOX_GPU_CARD=1`.**
+
+#### Frames
+
+Every frame is copied to the X server through the CPU, which costs more the
+larger the window is. Mesa does not hold such frames back to the display's rate,
+and never reports them as shown, which DXVK and vkd3d-proton would wait for. The
+launcher turns those waits off, so vsync has no effect in Windows games:
+
+- Direct3D 8 to 11 games are limited to the refresh rate of gamescope's display.
+  `--env DXVK_FRAME_RATE=N` sets another limit and `0` none.
+- Direct3D 12 and native Vulkan games are not limited. Use the limit in the
+  game's own settings, or MangoHud's.
+
+A `DXVK_CONFIG` given with `--env` is added to the launcher's own.
 
 ### MicroVM
 

@@ -151,6 +151,23 @@ class SeccompLowTests(unittest.TestCase):
             mock.call(self.seccomp.signal.SIGXFSZ, self.seccomp.signal.SIG_DFL)])
 
 
+class SeccompGvisorTests(unittest.TestCase):
+    def test_internet_sockets_only_with_the_network(self):
+        probe = ("import socket, sys\n"
+                 "for family in (socket.AF_UNIX, socket.AF_INET, socket.AF_INET6, socket.AF_VSOCK, socket.AF_ALG):\n"
+                 "    try: socket.socket(family, socket.SOCK_SEQPACKET if family == socket.AF_ALG else socket.SOCK_STREAM)\n"
+                 "    except PermissionError: print(family.name)\n"
+                 "    except OSError as exc: print(family.name, exc.errno)\n")
+        for mode, refused in (("--gvisor", {"AF_INET", "AF_INET6"}), ("--gvisor-net", set())):
+            with self.subTest(mode=mode):
+                result = subprocess.run([str(repo_path("sandbox-seccomp")), mode, sys.executable, "-c", probe],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                out = {line.split()[0] for line in result.stdout.splitlines()}
+                self.assertEqual(out & {"AF_UNIX", "AF_INET", "AF_INET6"}, refused, result.stdout)
+                self.assertTrue({"AF_VSOCK", "AF_ALG"} <= out, result.stdout)
+
+
 class SeccompAllowlistTests(unittest.TestCase):
     reclaim = Security["reclaim"]
     cli = Security["cli"]

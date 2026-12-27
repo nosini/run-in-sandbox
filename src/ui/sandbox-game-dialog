@@ -32,6 +32,7 @@ SECURITY_CHOICES = {
 ISOLATION_CHOICES = [
     ("bwrap", "Bubblewrap — direct GPU"),
     ("vtest", "Bubblewrap with virtual GPU — Vulkan render server, no GPU device"),
+    ("gvisor", "gVisor with virtual GPU — a kernel of its own for system calls, 64-bit games only"),
     ("microvm", "MicroVM with virtual GPU — KVM guest, Vulkan render server"),
 ]
 
@@ -87,7 +88,7 @@ PLAIN_BOOLEAN = tuple(key for key in PLAIN if key not in PLAIN_TEXT)
 
 def isolation_of(values):
     iso = values.get("isolation", "")
-    if iso in ("bwrap", "vtest", "microvm"):
+    if iso in ("bwrap", "vtest", "gvisor", "microvm"):
         return iso
     if values.get("virtual_gpu") == "1":
         return "vtest"
@@ -394,9 +395,9 @@ REQUIREMENTS = (
     ("seccomp", "Syscall filter enforced, not logging: the game will not start without it"),
     ("offline", "No network: the game will not start with internet access"),
     ("pasta-domain", "Internet through pasta in its SELinux domain, or no network"),
-    ("allowlist", "Seccomp allowlist (not possible in a microVM)"),
+    ("allowlist", "Seccomp allowlist (not possible in a microVM or gVisor)"),
     ("separate-uid", "Separate uid (not possible in a microVM)"),
-    ("virtual-gpu", "Virtualized GPU or microVM"),
+    ("virtual-gpu", "Virtualized GPU, gVisor or microVM"),
     ("microvm", "MicroVM"),
 )
 # What "all" stands for: the ones that ask for no choice of their own.
@@ -783,13 +784,15 @@ class Preferences:
         if folders_error(self.values["ro_folders"]):
             return folders_error(self.values["ro_folders"])
         iso = self.values.get("isolation", "bwrap")
-        if iso in ("vtest", "microvm"):
+        if iso in ("vtest", "gvisor", "microvm"):
             # sandbox-game refuses these; saying so here beats a game that
             # will not start.
             if self.display == "host-x11":
                 return ("The virtualized GPU cannot be used with host X11: the desktop's X server "
                         "would hand the game the GPU anyway. Choose another display.")
             uid = self.values.get("separate_uid") or self.security_default("separate_uid")[0]
+            if iso == "gvisor" and self.display in ("wayland", "wayland-x11"):
+                return "gVisor does not support Wayland for the game. Choose gamescope."
             if iso == "microvm":
                 if self.display == "wayland-x11":
                     return ("The microVM backend does not support split Wayland + private X11 display. "
@@ -803,10 +806,14 @@ class Preferences:
                     return vm_cpus_error(self.values.get("vm_cpus", ""))
         if "microvm" in required and iso != "microvm":
             return "A microVM is required, which the chosen isolation does not give."
-        if "virtual-gpu" in required and iso not in ("vtest", "microvm"):
+        if "virtual-gpu" in required and iso not in ("vtest", "gvisor", "microvm"):
             return "A virtualized GPU is required, which the chosen isolation does not give."
         if "allowlist" in required and iso == "microvm":
             return "The seccomp allowlist is required, which does not apply in a microVM."
+        if "allowlist" in required and iso == "gvisor":
+            return "The seccomp allowlist is required, which does not apply under gVisor."
+        if "landlock" in required and iso == "gvisor":
+            return "Landlock is required, which gVisor cannot run under."
         if "separate-uid" in required and iso == "microvm":
             return "A separate uid is required, which the microVM backend does not support."
         if "offline" in required and self.values.get("net") == "1":

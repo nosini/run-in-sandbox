@@ -116,7 +116,7 @@ cfg_wayland_x11() {
     printf '0\n'
 }
 
-# Canonical isolation backend (bwrap, vtest, microvm) with scoped legacy
+# Canonical isolation backend (bwrap, vtest, gvisor, microvm) with scoped legacy
 # virtual_gpu=1 compatibility: per-game settings override defaults completely,
 # so a per-game isolation=microvm never activates a default virtual_gpu=1 too.
 # Fails on a value it does not know, which may have meant a stronger one.
@@ -125,9 +125,9 @@ cfg_isolation() {
     for f in "$CFGDIR/games/$NAME" "$CFGDIR/defaults"; do
         if v="$(file_get "$f" isolation)"; then
             case "$v" in
-                bwrap|vtest|microvm) printf '%s\n' "$v"; return ;;
+                bwrap|vtest|gvisor|microvm) printf '%s\n' "$v"; return ;;
                 "") ;;
-                *) echo "sandbox-game: invalid isolation=$v preference for ${NAME:-defaults} (use bwrap, vtest or microvm)" >&2
+                *) echo "sandbox-game: invalid isolation=$v preference for ${NAME:-defaults} (use bwrap, vtest, gvisor or microvm)" >&2
                    return 1 ;;
             esac
         fi
@@ -1459,6 +1459,7 @@ pref_flags() {
     isolation="$(cfg_isolation 2>/dev/null)" || true   # the launch says what is wrong with it
     case "$isolation" in
         vtest) FLAG+=( --virtual-gpu ) ;;
+        gvisor) FLAG+=( --gvisor ) ;;
         microvm)
             FLAG+=( --microvm )
             vm_memory="$(cfg_get vm_memory '')"
@@ -1596,7 +1597,7 @@ if values.get("vm_memory"):
 assert re.fullmatch(r"(?:[1-9][0-9]*)?", values.get("vm_cpus", ""))
 if values.get("vm_cpus"):
     assert 1 <= int(values["vm_cpus"]) <= 255
-for key, choices in (("isolation", {"", "bwrap", "vtest", "microvm"}),
+for key, choices in (("isolation", {"", "bwrap", "vtest", "gvisor", "microvm"}),
                      ("discord", {"", "off", "detect", "full"}),
                      ("separate_uid", {"", "0", "1", "systemd"}),
                      ("seccomp_policy", {"", "denylist", "allowlist"}),

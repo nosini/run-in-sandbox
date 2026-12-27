@@ -181,7 +181,7 @@ def audio_relay(tmp, pulse):
     command = confined(tmp, base_sandbox() + [
         "--ro-bind", pulse, "/sandbox-pulse", "--bind", folder, "/audio",
         "--ro-bind", HERE / "gvisor/pulse.py", "/pulse.py"], [
-        "/usr/bin/python3", "-I", "-S", "/pulse.py", "--serve", "/audio/native"])
+        "/usr/bin/python3", "-I", "-S", "/pulse.py", "--serve", "/sandbox-pulse", "/audio/native"])
     with (tmp / "audio.log").open("w") as log, service(
             command, stdin=subprocess.DEVNULL, stdout=log, stderr=log) as relay:
         for _ in range(100):

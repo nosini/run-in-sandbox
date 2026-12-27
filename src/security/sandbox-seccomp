@@ -152,7 +152,8 @@ NESTED_BLOCK = ("setns", "chroot", "sethostname", "setdomainname", "userfaultfd"
                 "fanotify_init", "pidfd_getfd", "memfd_secret")
 # gVisor's runtime, for --gvisor, sets up namespaces like bwrap and then locks
 # itself in an empty directory. It traces the program it runs. Its own filters
-# follow once that is done.
+# follow once that is done. With --gvisor-net it may also make the game's
+# internet sockets.
 GVISOR = {"chroot"}
 NESTED_NETLINK_PROTOCOLS = (0,)         # NETLINK_ROUTE, for bwrap to bring lo up
 
@@ -627,6 +628,7 @@ def main():
     vmm = False
     nested = False
     gvisor = False
+    network = False
     if args[:1] == ["--venus"]:
         venus = True
         args = args[1:]
@@ -636,8 +638,9 @@ def main():
     elif args[:1] == ["--nested"]:
         nested = True
         args = args[1:]
-    elif args[:1] == ["--gvisor"]:
+    elif args[:1] in (["--gvisor"], ["--gvisor-net"]):
         nested = gvisor = True
+        network = args[0] == "--gvisor-net"
         args = args[1:]
     lib = load_lib()
     if venus:
@@ -649,7 +652,7 @@ def main():
     elif vmm or nested:
         allowlist = False
         ctx = build(lib, compat=False, nested=nested, gvisor=gvisor,
-                    socket_families=NESTED_SOCKET_FAMILIES if nested else SOCKET_FAMILIES)
+                    socket_families=NESTED_SOCKET_FAMILIES if nested and not network else SOCKET_FAMILIES)
         for name in ("process_vm_readv", "process_vm_writev") if gvisor else (
                 "ptrace", "process_vm_readv", "process_vm_writev"):
             add_rule(lib, ctx, act_errno(EPERM), name)

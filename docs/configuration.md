@@ -43,7 +43,8 @@ see [Choosing the monitor](proton.md#choosing-the-monitor).
 
 **Isolation** chooses what stands between the game and the graphics driver:
 **Bubblewrap**, with the GPU used directly (the default); **Bubblewrap with
-virtual GPU**; or **MicroVM with virtual GPU**, which adds **MicroVM memory**
+virtual GPU**; **gVisor with virtual GPU**, for 64-bit games in gamescope; or
+**MicroVM with virtual GPU**, which adds **MicroVM memory**
 and **MicroVM vCPUs**. See [Virtualized GPU and
 MicroVM](advanced-isolation.md#virtualized-gpu-and-microvm). With split display,
 the virtual GPU also offers **X11 windows can use the GPU too**; see [Split
@@ -115,7 +116,7 @@ x11_backend=gamescope|satellite
 x11_exe=Launcher.exe
 mangohud=0|1
 hdr=0|1
-isolation=bwrap|vtest|microvm
+isolation=bwrap|vtest|gvisor|microvm
 vm_memory=
 vm_cpus=
 virtual_gpu=0|1   # legacy alias for isolation=bwrap|vtest
@@ -192,7 +193,8 @@ X11 windows. It sets `WAYLANDDRV_PRIMARY_MONITOR` and wins over the same variabl
 in `env`.
 
 `hdr` does nothing with `host_x11=1`. `isolation=vtest` (or legacy
-`virtual_gpu=1`) and `isolation=microvm` do not start with `host_x11=1`;
+`virtual_gpu=1`), `isolation=gvisor` and `isolation=microvm` do not start with
+`host_x11=1`; `isolation=gvisor` also refuses `wayland=1` and `wayland_x11=1`;
 `isolation=microvm` also refuses `wayland_x11=1`, `hosts_writable=1` and
 `separate_uid=1|systemd`. `vm_memory` (e.g. `16G`, `8192M`) and `vm_cpus`
 (`1..255`) apply only when `isolation=microvm`; empty values use the defaults
@@ -200,7 +202,8 @@ in `env`.
 `isolation=vtest` and split display, and overrides `SANDBOX_GPU_DRI3` the way
 the protection settings below override theirs; unset, the window's **Default**
 names the value that applies. See [Virtualized
-GPU](advanced-isolation.md#virtualized-gpu) and
+GPU](advanced-isolation.md#virtualized-gpu),
+[gVisor](advanced-isolation.md#gvisor) and
 [MicroVM](advanced-isolation.md#microvm). `dotnet` applies only to a native
 program recognised as needing a .NET runtime. `with_proton` applies only when
 the game runs natively; empty means none. It mounts the runner at `/proton` and
@@ -246,7 +249,7 @@ enforced denylist. Log only allows the blocked calls through and cannot satisfy
 sandbox-game [--wayland] [--name NAME] [--mangohud] [--gamescope[=ARGS]]
              [--wayland-x11 [--x11-backend=gamescope|satellite] [--x11-exe EXE]]
              [--host-x11|--headless] [--hdr] [--env K=V] [--ro SRC DST] [--ro-folder DIR]
-             [--virtual-gpu|--microvm [--vm-memory SIZE] [--vm-cpus N]]
+             [--virtual-gpu|--gvisor|--microvm [--vm-memory SIZE] [--vm-cpus N]]
              [--discord MODE] [--discord-app-id ID]
              [--dotnet[=DIR]] [--with-proton[=VER]] [--net [--allow-lan LIST|--lan] [--mac-vendor]]
              [--hosts] [--add-host "ADDR NAME..."] [--hosts-writable]
@@ -299,6 +302,7 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--mangohud` | the MangoHud overlay. Exporting `MANGOHUD=1` opts in identically. |
 | `--hdr` | HDR for games that offer it; see [HDR](display.md#hdr) |
 | `--virtual-gpu` | Vulkan through a render server of the launch's own, keeping GPU device nodes out of the game's reach; see [Virtualized GPU](advanced-isolation.md#virtualized-gpu) |
+| `--gvisor` | `--virtual-gpu`, with the game under gVisor, which answers its system calls in place of the host's kernel; 64-bit games only, built by `./install.sh --gvisor`; see [gVisor](advanced-isolation.md#gvisor) |
 | `--microvm` | run inside a KVM microVM (`libkrun`) with `virtio-gpu` Venus; see [MicroVM](advanced-isolation.md#microvm) |
 | `--vm-memory SIZE` | with `--microvm`: guest RAM size (e.g. `16G`, `8192M`; default: half of host RAM) |
 | `--vm-cpus N` | with `--microvm`: guest vCPU count (`1..255`; default: host CPUs minus 2) |
@@ -323,7 +327,7 @@ sandbox-game --gamescope='-f -W 2560 -H 1440' --mangohud ~/Games/Unity /game/gam
 | `--print-name` | print the sandbox name for a directory and exit |
 | `--list-proton` | list the Proton installs found, newest first |
 | `--list-nwjs` | list the NW.js builds found, newest first |
-| `--check` | which protections and features work on this machine, one line each: seccomp and its socket-family filter (`seccomp`), the lock that keeps a sandbox to one launch (`flock`), the sandbox itself (`sandbox`), Landlock (`landlock`), memory, CPU and task limits (`limits`), playback-only sound (`sound`) and the PipeWire version it depends on (`pipewire`), GPU render nodes (`gpu`), `--virtual-gpu` (`venus`), `--microvm` (`microvm`), gamescope (`gamescope`), the desktop's Wayland security context (`wayland`), the satellite X11 backend (`satellite`), `--net` (`network`) and the SELinux domain of its `pasta` (`pasta-domain`), NTSYNC (`ntsync`), and the 32-bit libraries Proton needs (`32-bit`). Then come the required protections of the defaults and of each game (`require`), and any invalid saved settings (`preferences`). `!!` marks something a sandbox here goes without (exit status 1), `--` something optional or not available by design |
+| `--check` | which protections and features work on this machine, one line each: seccomp and its socket-family filter (`seccomp`), the lock that keeps a sandbox to one launch (`flock`), the sandbox itself (`sandbox`), Landlock (`landlock`), memory, CPU and task limits (`limits`), playback-only sound (`sound`) and the PipeWire version it depends on (`pipewire`), GPU render nodes (`gpu`), `--virtual-gpu` (`venus`), `--gvisor` (`gvisor`), `--microvm` (`microvm`), gamescope (`gamescope`), the desktop's Wayland security context (`wayland`), the satellite X11 backend (`satellite`), `--net` (`network`) and the SELinux domain of its `pasta` (`pasta-domain`), NTSYNC (`ntsync`), and the 32-bit libraries Proton needs (`32-bit`). Then come the required protections of the defaults and of each game (`require`), and any invalid saved settings (`preferences`). `!!` marks something a sandbox here goes without (exit status 1), `--` something optional or not available by design |
 | `--stop NAME` | end a running sandbox and everything in it (the game, Wine, anything attached); for a game that hangs or holds on to the screen. Names as `sandbox-attach --list` shows them. The launch it ends exits cleanly, so no failure dialog. |
 | `--stop-all` | the same, for every running sandbox |
 | `--list` | every sandbox: size, time played, when last played, whether running |

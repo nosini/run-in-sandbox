@@ -16,3 +16,6 @@ __pycache__/
 microvm/sandbox-vm
 microvm/sandbox-vm-init
 microvm/sandbox-vm-gpu-probe
+
+# The patched gVisor, when built into the checkout.
+virtual-gpu/gvisor/runtime/

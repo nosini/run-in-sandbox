@@ -117,7 +117,9 @@ The optional KVM microVM backend lives under `microvm/`:
 This standalone test runs a Vulkan client under rootless gVisor with systrap
 and no network. The render server and optional gamescope run in separate
 bubblewrap sandboxes with GPU access. The gVisor client has no GPU device
-nodes. The probes, vkcube and optional game run separately from `sandbox-game`.
+nodes. The probes, vkcube and optional game run separately from `sandbox-game`,
+whose own `--gvisor` is described under
+[gVisor](advanced-isolation.md#gvisor) and [below](#gvisor-in-the-launcher).
 
 gVisor itself runs in a bubblewrap sandbox that holds only the runtime, the
 mounts for the client and a folder for logs. Breaking out of gVisor
@@ -218,15 +220,57 @@ device memory. Each piece carries the client's credentials when the receiver
 asks for them, and descriptors go with the first. Another writer's data can
 land between pieces. Writes from ordinary memory are unchanged.
 
-Keep this build for tests with trusted programs. Before it can run untrusted
-games it needs at least:
+Two more patches are for `sandbox-game --gvisor`. `user-files.patch` adds
+`--user-files`, for a root folder that is the user's own files rather than a
+container image. It refuses connections to sockets found in there, which
+`--host-uds=open` would otherwise allow, and leaves access through groups and
+ACLs to the host. The Sentry only sees the mode bits, and would refuse a file
+that is open to the user through a group or an ACL.
 
-- a separate user ID, as `sandbox-game` offers. Everything runs as the user
-- a way to get gVisor security updates, since the source is pinned and patched
-- a compositor with `security-context-v1`, or no window without one
+`fault-details.patch` fills in the trap number and error code that Linux gives a
+signal handler after a fault. gVisor leaves them at zero
+([issue 159](https://github.com/google/gvisor/issues/159)), and Wine tells a
+page fault from an illegal instruction by them. Without it, a Windows program
+that catches its own memory faults crashes.
 
-The GPU driver stays exposed either way: the render server passes on what the
-client asks for, and gVisor maps the driver's buffers.
+Use this test only with trusted programs. Everything in it runs as the user,
+and it has none of the launcher's other protections. The GPU driver stays
+exposed either way: the render server passes on what the client asks for, and
+gVisor maps the driver's buffers.
+
+### gVisor in the launcher
+
+`sandbox-game --gvisor` has bwrap start `virtual-gpu/gvisor/sandbox-gvisor`
+where it starts `sandbox-landlock` otherwise. That starts gamescope and the
+sound relay under `sandbox-seccomp` and `sandbox-landlock`, and gVisor in a
+second bwrap sandbox. The whole sandbox runs under the filter of
+`sandbox-seccomp --gvisor`, or `--gvisor-net` with `--net`, which also allows
+internet sockets.
+
+- bwrap's `--disable-userns` is left out, since gVisor makes a user namespace.
+  So are the empty files over parts of `/proc`: the kernel refuses a new `/proc`
+  mount where the one there is partly covered. The game sees gVisor's `/proc`.
+- The capture and the game's folder are gVisor's root, entry by entry, without
+  `/run`, `/tmp`, `/dev`, `/proc` and `/sys`. Something needed from those has to
+  be named to `sandbox-gvisor` with `--socket` or `--share`.
+- In gVisor the first process is `sandbox-gvisor --guest`, with the user's files
+  mapped to id 0. It makes a user namespace in the Sentry, so that the game
+  has the user's id and no capabilities.
+- `runsc run` does not pass SIGTERM on. When gamescope's window closes,
+  `sandbox-gvisor` closes the first process's input, which then sends SIGTERM to
+  every process of the game. What is left after 3 seconds is killed.
+- No shared memory reaches the X server, so Mesa copies frames with `PutImage`
+  (`MESA_VK_WSI_DEBUG=sw`). In that path `vkWaitForPresentKHR` never returns,
+  since Mesa's `x11_present_to_x11_sw` does not report the frame. DXVK uses the
+  wait with vsync and vkd3d-proton always, which `DXVK_CONFIG` and
+  `VKD3D_DISABLE_EXTENSIONS` avoid. vkd3d-proton applies `VKD3D_FRAME_RATE` in
+  the thread that waits, so it has no frame limit here.
+- `VN_PERF=no_async_present` keeps Venus from presenting on a thread of its own,
+  which can submit to a queue while the game does and crash in
+  `vkQueueSubmit2`.
+
+`tests/test_gvisor.py` covers `sandbox-gvisor`, and the `gvisor` tests in
+`tests/test_security.py` what the launcher gives it. Neither needs the runtime.
 
 ### A native Linux game under gVisor
 

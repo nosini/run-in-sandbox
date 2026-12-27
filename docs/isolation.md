@@ -7,7 +7,7 @@ graphics drivers and exposed display services remain shared.
 
 The stronger, optional layers have a page of their own: [a uid of its
 own](advanced-isolation.md#a-uid-of-its-own) for each game, and [a virtualized
-GPU or a microVM](advanced-isolation.md#virtualized-gpu-and-microvm).
+GPU, gVisor or a microVM](advanced-isolation.md#virtualized-gpu-and-microvm).
 
 ## Folders a game can read
 
@@ -766,7 +766,7 @@ them, and `--require LIST` adds to them for one launch:
 
 | Requirement | The game cannot … | Needs |
 |---|---|---|
-| `landlock` | reach past its mounts | Landlock in the kernel |
+| `landlock` | reach past its mounts | Landlock in the kernel; not with `--gvisor` |
 | `scoped` | signal, or connect to abstract sockets of, anything outside its own Landlock domain | Landlock ABI 6 (Linux 6.12) |
 | `private-display` | reach the desktop's display server | a private display (the default gamescope, or `--headless`), not `--host-x11`, plain `--wayland` or split display; and a kernel whose Landlock can restrict connecting to sockets |
 | `limits` | take more than 80% of memory, half the swap, all cores or 4096 tasks | the memory, CPU and pids controllers delegated to the user manager, each limit verified in force |
@@ -774,9 +774,9 @@ them, and `--require LIST` adds to them for one launch:
 | `seccomp` | make the calls the filter blocks | not `SANDBOX_SECCOMP=log` |
 | `offline` | reach any network | no `--net` |
 | `pasta-domain` | get past `pasta`, which connects it to the internet, into the user's session | `sudo ./install.sh --selinux` and SELinux enforcing, or no `--net` |
-| `allowlist` | make any call the [allowlist](seccomp-allowlist.md) does not name | `seccomp_policy=allowlist`; not with `--microvm` |
+| `allowlist` | make any call the [allowlist](seccomp-allowlist.md) does not name | `seccomp_policy=allowlist`; not with `--gvisor` or `--microvm` |
 | `separate-uid` | act as the user | `separate_uid=1` or `systemd`; not with `--microvm` |
-| `virtual-gpu` | open the GPU's device nodes | `--virtual-gpu` or `--microvm` |
+| `virtual-gpu` | open the GPU's device nodes | `--virtual-gpu`, `--gvisor` or `--microvm` |
 | `microvm` | reach the host's kernel directly | `--microvm` |
 
 `all` stands for the first six, which need no choice that rules out another. The

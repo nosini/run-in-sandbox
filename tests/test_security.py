@@ -15,6 +15,7 @@ import ipaddress
 import json
 import os
 import re
+import runpy
 import resource
 from pathlib import Path
 import shlex
@@ -676,7 +677,7 @@ subprocess.Popen(child_argv)
         return subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True,
                               text=True, timeout=20)
 
-    def fake_sandbox(self, name):
+    def fake_sandbox(self, name, *options):
         """An outer bwrap of ours, with a child bwrap in a user namespace."""
         capture = self.home / "game-sandboxes" / name / "home"
         capture.mkdir(parents=True)
@@ -687,7 +688,10 @@ subprocess.Popen(child_argv)
                                 'exec sleep 30\n')
         child_script.chmod(0o755)
         proc = subprocess.Popen(
-            [sys.executable, "-c", self.FAKE_OUTER, str(capture), str(self.home),
+            [sys.executable, "-c", self.FAKE_OUTER.replace(
+                'home.encode() + b"\\0"', 'home.encode() + b"\\0" + ' + repr(
+                    b"".join(os.fsencode(option) + b"\0" for option in options)), 1),
+             str(capture), str(self.home),
              "unshare", "--user", "/bin/bash", "-c",
              'exec -a bwrap /bin/bash "$1" "$2"', "sh",
              str(child_script), str(trigger)],
@@ -882,6 +886,16 @@ subprocess.Popen(child_argv)
         result = self.run_bash(script, path=str(fakebin) + os.pathsep + os.environ["PATH"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(name, result.stdout)
+
+    def test_attach_refuses_a_sandbox_under_gvisor(self):
+        name = "gvisor-" + self.base.name
+        self.fake_sandbox(name, "--ro-bind", "/x", "/run/sandbox-gvisor/runtime")
+        result = subprocess.run(
+            [str(repo_path("sandbox-attach")), "--name", name, "--exec", "true"],
+            env={**os.environ, "HOME": str(self.home)}, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"'{name}' runs under gVisor", result.stderr)
 
     def test_scan_skips_a_child_whose_command_line_is_empty(self):
         # An outer that does not wait keeps a child that ended as a zombie,
@@ -4606,7 +4620,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
         # pasta's SELinux domain is reported only where SELinux is on.
         selinux = ["pasta-domain"] if os.access("/sys/fs/selinux/context", os.W_OK) else []
         self.assertEqual(list(marks), ["flock", "sandbox", "seccomp", "landlock", "limits", "sound",
-                                       "pipewire", "gpu", "venus", "microvm", "gamescope", "wayland",
+                                       "pipewire", "gpu", "venus", "gvisor", "microvm", "gamescope", "wayland",
                                        "satellite", "network", *selinux, "ntsync", "32-bit"], result.stdout)
         self.assertTrue(set(marks.values()) <= {"ok", "--", "!!"}, result.stdout)
         # Exit status 1 exactly when something a sandbox should have is missing:
@@ -4653,7 +4667,7 @@ main().catch((error) => { console.error(error); process.exit(1); });
             start = source.index('SANDBOX_PULSE="$RT/sandbox-pulse/native"')
             code = source[start:source.index("\n# ---- Discord ---", start)]
             for uid, linked in (("0", True), ("1", False), ("systemd", False)):
-                out = subprocess.run(["bash", "-c", "set -eu; RT=$1; SEPARATE_UID=$2; MICROVM=0; NAME=x; PULSE_UNIT=/none\n"
+                out = subprocess.run(["bash", "-c", "set -eu; RT=$1; SEPARATE_UID=$2; MICROVM=0; GVISOR=0; NAME=x; PULSE_UNIT=/none\n"
                                       'required() { false; }; pulse_answers() { false; }\n'
                                       'runtime_socket() { echo "linked $1"; SOCKET_BIND=$1; }\n' + code,
                                       "test", str(self.runtime), uid], capture_output=True, text=True, check=True).stdout
@@ -8859,7 +8873,7 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
             (root / name).write_text("x\n")
         code = "ID_FILES=()" + repo_path("sandbox-game").read_text().split("\nID_FILES=()", 1)[1].split("\nBATTERIES=()", 1)[0]
         code = re.sub(r"(?<=[ (])/(proc|sys)/", rf"{root}/\1/", code)
-        covered = subprocess.run(["bash", "-euc", 'ID_ARGS=(); CAP=/cap\n' + code + '\nprintf "%s\\n" "${ID_ARGS[@]}"'],
+        covered = subprocess.run(["bash", "-euc", 'ID_ARGS=(); CAP=/cap; GVISOR=0\n' + code + '\nprintf "%s\\n" "${ID_ARGS[@]}"'],
                                  capture_output=True, text=True, check=True).stdout.split()
         self.assertEqual({p for p in covered if p.startswith(str(root))}, {str(root / f) for f in files})
 
@@ -10136,6 +10150,181 @@ time.sleep(600)
         inner_pairs = list(zip(inner_tokens, inner_tokens[1:]))
         self.assertIn(("--unix-connect", "/run/sandbox-venus/venus.sock"), inner_pairs)
         self.assertIn(("--unix-connect", f"{self.runtime}/discord-ipc-0"), inner_pairs)
+
+    def gvisor_stub(self):
+        """venus_stub, and a launcher beside a stand-in for gVisor's runtime."""
+        self.venus_stub()
+        if self.sandbox_game == repo_path("sandbox-game"):
+            scripts = self.base / "gvisor-scripts"
+            (scripts / "virtual-gpu").mkdir(parents=True)
+            for name in ("sandbox-game", "sandbox-game-lib", "sandbox-seccomp",
+                         "sandbox-landlock", "sandbox-attach", "sandbox-uid"):
+                shutil.copy2(repo_path(name), scripts / name)
+            shutil.copy2(ROOT / "virtual-gpu/xwayland-no-glamor",
+                         scripts / "virtual-gpu/xwayland-no-glamor")
+            self.sandbox_game = scripts / "sandbox-game"
+        folder = self.sandbox_game.parent / "virtual-gpu/gvisor"
+        (folder / "runtime").mkdir(parents=True)
+        for name in ("sandbox-gvisor", "pulse.py"):
+            shutil.copy2(ROOT / "virtual-gpu/gvisor" / name, folder / name)
+        runsc = folder / "runtime/runsc"
+        runsc.write_text("#!/bin/sh\necho runsc version test\n")
+        runsc.chmod(0o755)
+        return runsc
+
+    def gvisor_args(self, *options):
+        """bwrap's options, and the options and command sandbox-gvisor gets."""
+        args = self.recorded_args("--gvisor", *options)
+        helper = "/run/sandbox-gvisor/sandbox-gvisor"
+        at = args.index(helper, args.index(helper) + 1)
+        parse = runpy.run_path(str(ROOT / "virtual-gpu/gvisor/sandbox-gvisor"))["parse"]
+        return args[:at], *parse(args[at + 1:])
+
+    def test_gvisor_starts_the_game_in_place_of_landlock(self):
+        self.gvisor_stub()
+        outer, options, command = self.gvisor_args()
+        folder = str(self.sandbox_game.parent / "virtual-gpu/gvisor")
+        triples = list(zip(outer, outer[1:], outer[2:]))
+        for name in ("sandbox-gvisor", "pulse.py", "runtime"):
+            self.assertIn(("--ro-bind", f"{folder}/{name}", f"/run/sandbox-gvisor/{name}"), triples)
+        self.assertNotIn(("--bind", folder, folder), triples)
+        self.assertEqual(outer[-2:], ["--remount-ro", "/"])
+        # gVisor has to make a user namespace, and to mount a /proc of its own,
+        # which the kernel refuses where parts of the outer one are covered.
+        self.assertIn("--unshare-user", outer)
+        self.assertNotIn("--disable-userns", outer)
+        for option, _, dest in triples:
+            if option.startswith("--ro-bind"):
+                self.assertFalse(dest.startswith("/proc/"), dest)
+
+        # Outside gVisor, and so under the usual filter and Landlock: gamescope.
+        display = options["display"]
+        self.assertEqual(display[-1], "--")
+        self.assertIn("gamescope", display)
+        starters = [display.index("/run/sandbox-gvisor/sandbox-seccomp"),
+                    display.index("/run/sandbox-landlock"), display.index("gamescope")]
+        self.assertEqual(starters, sorted(starters))
+        rules = display[starters[1]:starters[2]]
+        self.assertIn(("--require", "fs,scope"), list(zip(rules, rules[1:])))
+        self.assertFalse([word for word in display if "sandbox-gvisor" in word
+                          and not word.endswith("/sandbox-seccomp")])
+        self.assertFalse([word for word in display if word.startswith(("VN_", "VTEST_", "VK_DRIVER"))])
+
+        # The game reaches the render server, and nothing else it did not ask for.
+        self.assertEqual(options["socket"], ["/run/sandbox-venus/venus.sock"])
+        self.assertEqual((options["share"], options["network"], options["sound"]), ([], False, False))
+        self.assertEqual(command[0], "env")
+        self.assertEqual(command[-1], "/bin/true")
+        for value in ("VN_DEBUG=vtest", "VTEST_SOCKET_NAME=/run/sandbox-venus/venus.sock",
+                      "MESA_VK_WSI_DEBUG=sw"):
+            self.assertIn(value, command)
+        self.assertNotIn("/run/sandbox-landlock", command)
+
+    def test_gvisor_gets_what_the_launch_allows(self):
+        self.gvisor_stub()
+        shared = self.base / "shared"
+        shared.mkdir()
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(self.base / "service"))
+        _, options, command = self.gvisor_args(
+            "--headless", "--ro", self.base / "service", "/run/service", "--ro", shared, "/tmp/shared",
+            "--ro", shared, "/srv/shared", "--hosts-writable", "--env", "GAME_SETTING=a b",
+            "--env", "DXVK_CONFIG=dxgi.maxFrameRate = 30", "--env", "VN_PERF=")
+        self.assertEqual(options["display"], [])
+        self.assertEqual(options["socket"], ["/run/sandbox-venus/venus.sock", "/run/service"])
+        # /srv is there already, with the rest of the file system.
+        self.assertEqual(options["share"], ["/run/sandbox-bin", "/tmp/shared"])
+        self.assertIn("GAME_SETTING=a b", command)
+        # --env wins, but keeps what DXVK can't do without.
+        last = dict(word.split("=", 1) for word in command[1:-1] if "=" in word)
+        self.assertEqual(last["VN_PERF"], "")
+        self.assertEqual(last["DXVK_CONFIG"], "dxgi.syncInterval = 0; d3d9.presentInterval = 0; "
+                                              "dxgi.maxFrameRate = 30")
+        self.assertIn("VK_KHR_present_wait2", last["VKD3D_DISABLE_EXTENSIONS"])
+
+    def test_gvisor_filter_follows_the_network(self):
+        self.gvisor_stub()
+        seccomp = self.sandbox_game.parent / "sandbox-seccomp"
+        log = self.base / "seccomp-modes"
+        seccomp.rename(seccomp.with_name("sandbox-seccomp-real"))
+        seccomp.write_text(f'#!/bin/sh\necho "$*" >> {log}\nexec "$0-real" "$@"\n')
+        seccomp.chmod(0o755)
+        self.assertFalse(self.gvisor_args("--headless")[1]["network"])
+        self.assertIn("--gvisor", log.read_text().splitlines())
+        self.assertNotIn("--gvisor-net", log.read_text())
+        pasta = self.base / "bin/pasta"
+        pasta.write_text('#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n')
+        pasta.chmod(0o755)
+        res = self.cli("--gvisor", "--headless", "--net", self.game, "/bin/true", check=False)
+        self.assertIn("--gvisor-net", log.read_text().splitlines(), res.stderr)
+
+    def test_gvisor_refuses_what_it_cannot_do(self):
+        runsc = self.gvisor_stub()
+        proton = self.base / "proton"
+        proton.mkdir()
+        (proton / "proton").write_text("#!/bin/sh\nexit 0\n")
+        (proton / "proton").chmod(0o755)
+
+        def refused(*options):
+            res = self.cli("--gvisor", *options, self.game, "/bin/true", check=False)
+            self.assertNotEqual(res.returncode, 0, options)
+            self.assertEqual(self.venus_servers(), [])
+            return res.stderr
+        self.assertIn("--microvm are mutually exclusive", refused("--microvm"))
+        self.assertIn("Wayland does not work", refused("--wayland"))
+        self.assertIn("Wayland does not work", refused("--wayland-x11", f"--proton={proton}"))
+        self.assertIn("--host-x11", refused("--host-x11"))
+        self.assertIn("cannot run under Landlock", refused("--headless", "--require", "landlock"))
+        self.env["SANDBOX_GPU_CARD"] = "1"
+        self.assertIn("SANDBOX_GPU_CARD=1", refused("--headless"))
+        del self.env["SANDBOX_GPU_CARD"]
+        self.env["SANDBOX_SECCOMP_POLICY"] = "allowlist"
+        self.assertIn("answers the game's calls itself", refused("--headless", "--require", "allowlist"))
+        del self.env["SANDBOX_SECCOMP_POLICY"]
+        self.gvisor_args("--headless", "--require", "virtual-gpu")
+        runsc.unlink()
+        self.assertIn("./install.sh --gvisor", refused("--headless"))
+
+    def test_gvisor_never_gets_the_desktop_sound_server(self):
+        self.gvisor_stub()
+        for name in ("pulse", "pipewire-0"):
+            path = self.runtime / name
+            if name == "pulse":
+                path.mkdir()
+                path = path / "native"
+            listener = socket.socket(socket.AF_UNIX)
+            self.addCleanup(listener.close)
+            listener.bind(str(path))
+        outer, options, _ = self.gvisor_args("--headless")
+        self.assertFalse(options["sound"])
+        self.assertFalse([word for word in outer if word.startswith(str(self.runtime / "p"))])
+        # The playback-only one goes through the relay.
+        (self.runtime / "sandbox-pulse").mkdir()
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(str(self.runtime / "sandbox-pulse/native"))
+        listener.listen()
+        outer, options, _ = self.gvisor_args("--headless")
+        self.assertTrue(options["sound"])
+        self.assertIn(str(self.runtime / "sandbox-pulse/native"), outer)
+
+    def test_gvisor_saved_as_the_isolation(self):
+        self.gvisor_stub()
+        games = self.home / ".config/sandbox-game/games"
+        games.mkdir(parents=True)
+        (games / "game").write_text("isolation=gvisor\n")
+        res = self.cli("--headless", "--print-name", self.game, check=False)
+        self.assertEqual(res.stdout.strip(), "game", res.stderr)
+        lib = self.sandbox_game.parent / "sandbox-game-lib"
+        flags = subprocess.run(
+            ["bash", "-c", '. "$1"; NAME=game; pref_flags 0; printf "%s\\n" "${FLAG[@]}"', "test", str(lib)],
+            env=self.env, capture_output=True, text=True, check=True).stdout.splitlines()
+        self.assertIn("--gvisor", flags)
+        self.assertNotIn("--virtual-gpu", flags)
+        self.recorded_args("--headless", "--gvisor")
+        res = self.cli("--headless", "--virtual-gpu", self.game, "/bin/true", check=False)
+        self.assertIn("this launch does not (add --gvisor)", res.stderr)
 
     def test_virtualized_gpu_launches_can_start_together(self):
         # Another launch makes the folder both use after this one looked.

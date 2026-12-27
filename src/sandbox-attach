@@ -128,7 +128,8 @@ scan() {
         [ -n "$child" ] && ! [[ "/proc/$child/ns/user" -ef /proc/self/ns/user ]] || continue
         SB_PIDS+=( "$child" ); SB_NAMES+=( "$name" )
         [[ " ${args[*]} " == *" STEAM_COMPAT_DATA_PATH "* ]] && SB_PROTON+=( 1 ) || SB_PROTON+=( 0 )
-        SB_OUTERS+=( "$p" ); SB_BACKEND+=( bwrap ); SB_ATTACH_SOCK+=( "" ); SB_HAS_TOOLS+=( 0 )
+        [[ " ${args[*]} " == *" /run/sandbox-gvisor/runtime "* ]] && SB_BACKEND+=( gvisor ) || SB_BACKEND+=( bwrap )
+        SB_OUTERS+=( "$p" ); SB_ATTACH_SOCK+=( "" ); SB_HAS_TOOLS+=( 0 )
     done
     local sp vp vname vproton vtools vsock
     while IFS=$'\t' read -r sp vp vname vproton vtools vsock; do
@@ -226,6 +227,8 @@ fi
 # before using its name or reading anything through them.
 verify_target "$TOUTER" "$TARGET" "$TNAME" "$TBACKEND" "$TATTACH_SOCK" || {
     echo "$SELF: '$TNAME' is no longer running" >&2; exit 1; }
+[ "$TBACKEND" != gvisor ] || {
+    echo "$SELF: '$TNAME' runs under gVisor, where nothing can be attached" >&2; exit 1; }
 
 [ "$MODE" != wine ] || [ "$TPROTON" = 1 ] || {
     echo "$SELF: '$TNAME' is not a Proton sandbox; use --exec for a native command" >&2

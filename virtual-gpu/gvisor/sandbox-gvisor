@@ -1,0 +1,355 @@
+#!/usr/bin/env -S python3 -I
+"""sandbox-gvisor [OPTION]... -- CMD...
+   sandbox-gvisor --guest [--sound] UID GID -- CMD...
+
+Runs inside the sandbox in place of sandbox-landlock when sandbox-game is given
+--gvisor: starts the game's command under gVisor, whose own kernel, the Sentry,
+then answers the game's system calls.
+
+--display N WORD...   start the display server first. WORD... are the N words of
+                      its command. It gets one more argument, the program to run
+                      on its display, and ends the game when it exits
+--sound               relay sound between the game and $XDG_RUNTIME_DIR/pulse/native
+--socket PATH         let the game connect to this socket, under the same path
+--share PATH          let the game read this path below /run or /tmp
+--network             give the game the sandbox's network, instead of none
+
+The game sees the files sandbox-game mounted, under the same paths, but not /run,
+/tmp, /dev, /proc and /sys: gVisor provides those, empty or emulated. What the
+game may use from there is named by the options above.
+
+gVisor sets up namespaces and mounts of its own, which Landlock forbids. In its
+place a second bubblewrap sandbox holds the runtime to the files and sockets the
+game has. The display server and the sound relay stay outside of that one, under
+the usual syscall filter and Landlock. So a game that breaks out of gVisor
+finds neither them nor the desktop's Wayland socket nor a GPU device.
+
+--guest is the first process inside gVisor. It takes on the user's id, relays
+sound, starts the game, and collects processes the game leaves behind.
+"""
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+from threading import Thread
+import time
+
+HERE = Path("/run/sandbox-gvisor")      # sandbox-game mounts this folder
+WORK = HERE / "work"
+SELF, PULSE = str(HERE / "sandbox-gvisor"), str(HERE / "pulse.py")
+SOUND = str(HERE / "sound")             # the relay's socket, inside gVisor
+OWN = ("dev", "proc", "run", "sys", "tmp")
+PYTHON = ["/usr/bin/python3", "-I", "-S"]
+START_TIMEOUT, STOP_TIMEOUT = 30, 3
+
+
+class Failure(Exception):
+    pass
+
+
+def parse(args):
+    options = {"display": [], "sound": False, "socket": [], "share": [], "network": False}
+    while args and args[0] != "--":
+        name = args.pop(0).removeprefix("--")
+        if name == "display":
+            count = int(args.pop(0))
+            options["display"], args = args[:count], args[count:]
+        elif name in ("sound", "network"):
+            options[name] = True
+        elif name in ("socket", "share"):
+            options[name].append(args.pop(0))
+        else:
+            raise Failure(f"unknown option --{name}")
+    if len(args) < 2:
+        raise Failure("no command given")
+    return options, args[1:]
+
+
+def wait_for(process, what, ready):
+    """Wait until ready() returns something, and return it."""
+    deadline = time.monotonic() + START_TIMEOUT
+    while time.monotonic() < deadline:
+        found = ready()
+        if found:
+            return found
+        if process.poll() is not None:
+            raise Failure(f"{what} exited ({process.returncode})")
+        time.sleep(.02)
+    raise Failure(f"{what} did not start within {START_TIMEOUT} seconds")
+
+
+def start_display(command):
+    # The display server names its display in the environment of what it runs.
+    # Connecting to see whether it is up would end an Xwayland that quits with
+    # its last client.
+    marker = Path("/tmp/.sandbox-gvisor-display")
+    process = subprocess.Popen(
+        [*command, "/bin/sh", "-c", f'printf %s "$DISPLAY" > {marker}.new && mv {marker}.new {marker}; '
+         "exec sleep infinity"], stdin=subprocess.DEVNULL)
+    wait_for(process, "the display server", marker.is_file)
+    number = marker.read_text().removeprefix(":")
+    if not number.isdecimal():
+        raise Failure("the display server named no display")
+    path = Path(f"/tmp/.X11-unix/X{number}")
+    if path.is_symlink() or not path.is_socket():
+        raise Failure(f"the display server has no socket at {path}")
+    return process, f":{number}", str(path)
+
+
+def refresh_rate(path):
+    """The refresh rate of the X display at this socket, or 0 if it has none."""
+    def read(size):
+        data = b""
+        while len(data) < size:
+            part = connection.recv(size - len(data))
+            if not part:
+                raise OSError("the X server closed the connection")
+            data += part
+        return data
+
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(5)
+            connection.connect(path)
+            connection.sendall(struct.pack("<BxHHHHxx", ord("l"), 11, 0, 0, 0))
+            accepted, words = struct.unpack("<B5xH", read(8))
+            setup = read(words * 4)
+            if accepted != 1:
+                return 0
+            vendor, formats = struct.unpack_from("<H", setup, 16)[0], setup[21]
+            root, = struct.unpack_from("<I", setup, 32 + (vendor + 3 & ~3) + 8 * formats)
+            connection.sendall(struct.pack("<BxHHxx", 98, 4, 5) + b"RANDR\0\0\0")    # QueryExtension
+            _, present, opcode = struct.unpack("<B7xBB22x", read(32))
+            if not present:
+                return 0
+            connection.sendall(struct.pack("<BBHI", opcode, 5, 2, root))    # RRGetScreenInfo
+            kind, rate = struct.unpack("<B25xH4x", read(32))
+            return rate if kind == 1 else 0
+    except (OSError, struct.error, IndexError):
+        return 0
+
+
+def start_sound(source):
+    folder = WORK / "sound"
+    folder.mkdir(mode=0o700)
+    process = subprocess.Popen(
+        [str(HERE / "sandbox-seccomp"), "/run/sandbox-landlock", "--ls", "/",
+         "--ro", "/usr", "--ro", "/run/sandbox-landlock", "--ro", PULSE, "--rw", source,
+         "--rw", str(folder), "--require", "fs,scope", "--",
+         *PYTHON, PULSE, "--serve", source, str(folder / "native")], stdin=subprocess.DEVNULL)
+    path = folder / "native"
+    wait_for(process, "the sound relay", path.is_socket)
+    return process, str(path)
+
+
+def runtime(command, env, options, sockets):
+    """The bubblewrap command that runs gVisor, and gVisor's configuration."""
+    outer = ["bwrap", "--unshare-all", "--unshare-user", "--die-with-parent", "--clearenv",
+             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/state",
+             "--ro-bind", str(HERE / "runtime"), "/runtime"]
+    if options["network"]:
+        outer.append("--share-net")
+    # Entry by entry, so that nothing of /run and /tmp is ever mounted in there.
+    # runsc makes the places it mounts the game's own ones on.
+    for entry in sorted(Path("/").iterdir()):
+        if entry.name in OWN:
+            outer += ["--tmpfs", f"/rootfs/{entry.name}"]
+        elif entry.is_symlink():
+            outer += ["--symlink", os.readlink(entry), f"/rootfs/{entry.name}"]
+        else:
+            outer += ["--bind", str(entry), f"/rootfs/{entry.name}"]
+
+    def tmpfs(path, mode, size=None):
+        limit = [f"size={size}"] if size else []
+        return {"destination": path, "type": "tmpfs", "source": "tmpfs",
+                "options": ["nosuid", "nodev", f"mode={mode}", *limit]}
+
+    mounts = [{"destination": "/proc", "type": "proc", "source": "proc"},
+              tmpfs("/dev", "755"), tmpfs("/dev/shm", "1777"),
+              {"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["ro"]},
+              tmpfs("/tmp", "1777"), tmpfs("/run", "755"), tmpfs(env["XDG_RUNTIME_DIR"], "700")]
+    shared = {SELF: SELF, PULSE: PULSE, **{path: path for path in options["share"]}, **sockets}
+    for number, (inside, source) in enumerate(shared.items()):
+        # With what is mounted in it: the kernel won't bind a folder without that.
+        outer += ["--ro-bind", source, f"/mounts/{number}"]
+        mounts.append({"destination": inside, "type": "bind", "source": f"/mounts/{number}",
+                       "options": ["rbind", "ro", "nosuid", "nodev"]})
+
+    # Capabilities inside gVisor only. The first process needs them to change
+    # its user id, and the game's own user id has none.
+    caps = ["CAP_SETUID", "CAP_SETGID", "CAP_SETFCAP"]
+    spec = {
+        "ociVersion": "1.0.2",
+        "root": {"path": "/rootfs", "readonly": False},
+        "hostname": os.uname().nodename,
+        "process": {"args": command, "env": [f"{k}={v}" for k, v in env.items()], "cwd": os.getcwd(),
+                    "noNewPrivileges": True, "user": {"uid": 0, "gid": 0},
+                    "capabilities": {kind: caps for kind in ("bounding", "effective", "permitted")}},
+        "mounts": mounts,
+        "linux": {"namespaces": [{"type": kind} for kind in ("mount", "pid", "ipc", "uts")
+                                 + (() if options["network"] else ("network",))]},
+    }
+    bundle, logs = WORK / "bundle", WORK / "logs"
+    bundle.mkdir()
+    logs.mkdir()
+    (bundle / "config.json").write_text(json.dumps(spec))
+    outer += ["--ro-bind", str(bundle), "/bundle", "--bind", str(logs), "/logs",
+              "--remount-ro", "/", "--chdir", "/bundle", "--"]
+    network = "host" if options["network"] else "none"
+    return [*outer, "/runtime/runsc", "--root=/state", "--rootless", "--ignore-cgroups", "--platform=systrap",
+            f"--network={network}", "--host-uds=open", "--user-files", "--venus-dmabuf", "--overlay2=none",
+            "--debug-log=/logs/", "--panic-log=/logs/panic.txt", "run", "game"], logs
+
+
+def report(logs):
+    """Say why gVisor itself failed. Its logs are gone once the sandbox is."""
+    for log in sorted(logs.glob("*.txt")):
+        # gVisor can write here. Don't follow a link it made.
+        if log.is_symlink() or not log.is_file():
+            continue
+        with log.open(errors="replace") as lines:
+            if log.name == "panic.txt":
+                found = [line for line, _ in zip(lines, range(30))]
+            else:
+                found = [line for line in lines if any(
+                    text in line for text in ("FATAL ERROR", "panic:", "fatal error:"))][:5]
+        for line in found:
+            print("gvisor:", line.rstrip()[:500], file=sys.stderr)
+
+
+def run(argv, display):
+    """Run gVisor and pass on the game's output until it ends."""
+    # A terminal opened with TIOCGPTPEER can return O_CLOEXEC in F_GETFL. The
+    # Sentry copies it into F_SETFL and its own filter kills it, so gVisor gets
+    # pipes in place of the game's output and never the terminal.
+    # Its input is for --guest alone, which ends the game when it closes.
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"})
+    poll = select.poll()
+    ends = {process.stdout.fileno(): 1, process.stderr.fileno(): 2}
+    exits = {os.pidfd_open(process.pid): process}
+    if display:
+        exits[os.pidfd_open(display.pid)] = display
+    for fd in (*ends, *exits):
+        poll.register(fd, select.POLLIN)
+    deadline = None
+    while True:
+        if process.returncode is not None:
+            timeout = 0                 # only what is still in the pipes
+        elif deadline is not None:
+            timeout = max(0, deadline - time.monotonic()) * 1000
+        else:
+            timeout = None
+        events = poll.poll(timeout)
+        if not events:
+            if process.returncode is not None:
+                return process.returncode
+            process.kill()              # and with it all of its sandbox
+            deadline = None
+        for fd, _ in events:
+            if fd in exits:
+                poll.unregister(fd)
+                exits[fd].wait()
+                if exits[fd] is display and process.returncode is None:
+                    process.stdin.close()
+                    deadline = time.monotonic() + STOP_TIMEOUT
+                continue
+            data = os.read(fd, 65536)
+            if not data:
+                poll.unregister(fd)
+            try:
+                while data:
+                    data = data[os.write(ends[fd], data):]
+            except OSError:             # nobody reads it any more
+                pass
+
+
+def host(args):
+    options, command = parse(args)
+    env, sockets = dict(os.environ), {path: path for path in options["socket"]}
+    display = None
+    if options["display"]:
+        display, env["DISPLAY"], path = start_display(options["display"])
+        sockets[path] = path
+        # Copied frames are not held back to the display's rate, vsync or not.
+        # VKD3D-Proton only limits its rate where it can wait for a frame to be
+        # shown, which it can't here (see sandbox-game).
+        rate = refresh_rate(path)
+        if rate:
+            env.setdefault("DXVK_FRAME_RATE", str(rate))
+    guest = [*PYTHON, SELF, "--guest"]
+    if options["sound"]:
+        source = str(Path(env["XDG_RUNTIME_DIR"]) / "pulse/native")
+        _, sockets[SOUND] = start_sound(source)
+        guest.append("--sound")
+    guest += [str(os.getuid()), str(os.getgid()), "--", *command]
+    argv, logs = runtime(guest, env, options, sockets)
+    code = run(argv, display)
+    if display and display.returncode is not None:
+        return display.returncode       # its window was closed, or it crashed
+    if code:
+        report(logs)
+    return code
+
+
+def guest(args):
+    sound = args[0] == "--sound"
+    uid, gid, _, *command = args[sound:]
+    os.unshare(os.CLONE_NEWUSER)
+    Path("/proc/self/setgroups").write_text("deny")
+    Path("/proc/self/uid_map").write_text(f"{uid} 0 1")
+    Path("/proc/self/gid_map").write_text(f"{gid} 0 1")
+    if sound:
+        folder = Path(os.environ["XDG_RUNTIME_DIR"]) / "pulse"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        # Shared memory can't cross to the sound server. Stay on the socket.
+        config = folder / "client.conf"
+        config.write_text("enable-shm = no\nautospawn = no\n")
+        os.environ.setdefault("PULSE_CLIENTCONFIG", str(config))
+        listener = folder / "native"
+        relay = subprocess.Popen([*PYTHON, PULSE, "--serve", SOUND, str(listener)], stdin=subprocess.DEVNULL)
+        wait_for(relay, "the sound relay", listener.is_socket)
+    close = os.dup(0)
+    null = os.open("/dev/null", os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    game = os.fork()
+    if game == 0:
+        # Python ignores these, and what it ignores stays ignored after exec.
+        for number in (signal.SIGPIPE, signal.SIGXFSZ):
+            signal.signal(number, signal.SIG_DFL)
+        try:
+            os.execvp(command[0], command)
+        except OSError as exc:
+            print(f"sandbox-gvisor: {command[0]}: {exc.strerror}", file=sys.stderr)
+        os._exit(127)
+
+    def end():
+        # As gamescope does with what it started when its window is closed.
+        os.read(close, 1)
+        os.kill(-1, signal.SIGTERM)
+
+    Thread(target=end, daemon=True).start()
+    while True:
+        pid, status = os.wait()
+        if pid == game:
+            code = os.waitstatus_to_exitcode(status)
+            return code if code >= 0 else 128 - code
+
+
+def main():
+    args = sys.argv[1:]
+    try:
+        return guest(args[1:]) if args[:1] == ["--guest"] else host(args)
+    except (Failure, OSError) as exc:
+        print(f"sandbox-gvisor: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -106,7 +106,7 @@ sandbox-game --stop SomeGame
 - [Isolation](docs/isolation.md): what a game can reach, network, sound, and
   requiring protections per game
 - [Stronger isolation](docs/advanced-isolation.md): a uid of its own for each game,
-  the virtualized GPU and the microVM
+  the virtualized GPU, gVisor and the microVM
 
 [Development](docs/development.md) covers running the tests and how the pieces
 behave.
