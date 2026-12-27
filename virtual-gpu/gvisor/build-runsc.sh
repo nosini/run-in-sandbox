@@ -29,7 +29,9 @@ PY
 cp -R "$source_dir" src
 chmod -R u+w src
 cd src
-patch -p1 --batch --fuzz=0 < "$here/venus-dmabuf.patch"
+for name in venus-dmabuf safecopy-send; do
+    patch -p1 --batch --fuzz=0 < "$here/$name.patch"
+done
 mkdir "$out/gvisor-bin"
 helper() {
     cc -O2 -nostdlib -static -ffreestanding -fno-stack-protector \

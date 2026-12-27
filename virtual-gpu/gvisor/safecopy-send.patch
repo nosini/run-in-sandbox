@@ -1,0 +1,56 @@
+diff --git orig/pkg/sentry/socket/unix/io.go mod/pkg/sentry/socket/unix/io.go
+--- orig/pkg/sentry/socket/unix/io.go
++++ mod/pkg/sentry/socket/unix/io.go
+@@ -17,0 +18 @@
++	"gvisor.dev/gvisor/pkg/abi/linux"
+@@ -18,0 +20 @@
++	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+@@ -43,0 +46,4 @@
++// maxSafecopyWrite bounds how much is buffered for one send from memory that
++// needs safecopy.
++const maxSafecopyWrite = 64 << 10
++
+@@ -44,0 +51,4 @@
++//
++// Blocks that need safecopy are buffered in full before each send, while a
++// stream socket takes at most one send buffer. Sending a large mapping whole
++// copies the unsent rest again on every retry, so send it in small pieces.
+@@ -45,0 +56,38 @@
++	if w.Endpoint.Type() != linux.SOCK_STREAM || w.Control.Rights != nil ||
++		srcs.NumBytes() <= maxSafecopyWrite || !needSafecopy(srcs) {
++		return w.writeOnce(srcs)
++	}
++	var done uint64
++	var notify func()
++	for !srcs.IsEmpty() {
++		piece := srcs.TakeFirst64(maxSafecopyWrite)
++		n, err := w.writeOnce(piece)
++		done += n
++		if w.Notify != nil {
++			notify = w.Notify
++		}
++		w.Notify = notify
++		if err != nil {
++			if done > 0 && err != linuxerr.ErrWouldBlock {
++				err = nil // Report the partial write, as Linux does.
++			}
++			return done, err
++		}
++		if n < piece.NumBytes() {
++			break
++		}
++		srcs = srcs.DropFirst64(n)
++	}
++	return done, nil
++}
++
++func needSafecopy(srcs safemem.BlockSeq) bool {
++	for ; !srcs.IsEmpty(); srcs = srcs.Tail() {
++		if srcs.Head().NeedSafecopy() {
++			return true
++		}
++	}
++	return false
++}
++
++func (w *EndpointWriter) writeOnce(srcs safemem.BlockSeq) (uint64, error) {

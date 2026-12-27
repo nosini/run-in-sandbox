@@ -181,6 +181,14 @@ offset zero, and provides no device ioctl forwarding. It assumes coherent
 memory. Checkpointing imported buffers is unsupported. Keep this build
 for tests with trusted programs.
 
+A second patch, `safecopy-send.patch`, speeds up large socket writes from
+such buffers. The Sentry copies device memory before sending it. Without
+the patch it copies the whole unsent rest of a frame for every part the
+socket accepts, so the cost grows with the square of the frame size. The
+patch copies and sends at most 64 KiB at a time. It applies to all stream
+Unix sockets, also without `--venus-dmabuf`, and leaves writes from
+ordinary memory and writes that pass descriptors unchanged.
+
 ### A native Linux game under gVisor
 
 Use a **trusted x86-64 Linux game** with an X11 Vulkan renderer. Put
@@ -232,7 +240,8 @@ They measure no physical display refresh. Compare uploads from ordinary
 RAM, directly from mapped Venus memory, and from Venus via an extra
 timed copy to RAM. No GPU commands run during these uploads. MB/s uses
 one frame's pixel count times four per iteration, even for clears and
-multi-step operations. It does not measure bus traffic.
+multi-step operations. It does not measure bus traffic. After each upload
+test, the probe compares the whole last frame on the X server.
 
 ### Comparing SuperTuxKart race FPS
 

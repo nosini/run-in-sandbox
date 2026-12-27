@@ -288,7 +288,7 @@ def check_imports(tmp, debug):
         with subprocess.Popen(["/usr/bin/true"]) as child:
             pidfd = owned(os.pidfd_open(child.pid))
         mem = owned(os.memfd_create("pixels", os.MFD_ALLOW_SEALING))
-        length = 2 * mmap.PAGESIZE
+        length = 256 * mmap.PAGESIZE  # as in check-import.c
         os.ftruncate(mem, length)
         fcntl.fcntl(mem, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK)
         os.pwrite(mem, bytes([42]), 0)
@@ -306,6 +306,16 @@ def check_imports(tmp, debug):
             with conn:
                 socket.send_fds(conn, [b"p"], [pidfd])
                 socket.send_fds(conn, [b"d"], [dma])
+                conn.settimeout(10)
+                data = bytearray()
+                # Pause before each send so the client fills the socket buffer.
+                for end in (length, None):
+                    time.sleep(.2)
+                    while end is None or len(data) < end:
+                        part = conn.recv(65536 if end is None else min(65536, end - len(data)))
+                        if not part:
+                            return data
+                        data += part
 
         with ThreadPoolExecutor(1) as pool:
             for enabled in (False, True):
@@ -315,9 +325,12 @@ def check_imports(tmp, debug):
                                {"/fixture": fixture}, dmabuf=enabled, debug=debug)
                 if code:
                     raise RuntimeError(f"Import test failed with flag {mode} ({code})")
-                task.result()
-                if os.pread(mem, 1, length - 1) != bytes([77 if enabled else 0]):
+                sent = task.result()
+                shared = os.pread(mem, length, 0)
+                if shared[-1] != (77 if enabled else 0):
                     raise RuntimeError(f"Incorrect shared memory contents with flag {mode}")
+                if sent != (shared + b"head" + shared if enabled else b""):
+                    raise RuntimeError(f"Incorrect socket data with flag {mode}")
                 print(f"import-{mode}: PASS", flush=True)
 
 

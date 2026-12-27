@@ -83,6 +83,20 @@ static void upload(const char *test, unsigned char *src, unsigned char *stage, i
         ++n;
     } while (n < 5 || now() - start < 1);
     report(test, stride * height, n, start);
+    /* The loop checks one pixel. Compare the last whole frame once. */
+    for (int y = 0; y < height; y += rows) {
+        int h = height - y < rows ? height - y : rows;
+        xcb_get_image_reply_t *r = xcb_get_image_reply(c,
+            xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, s->root, 0, y, width, h, ~0u), NULL);
+        int bad = !r || xcb_get_image_data_length(r) < h * stride;
+        for (int i = 0; !bad && i < h * stride; ++i)
+            bad = i % 4 != 3 && xcb_get_image_data(r)[i] != src[y * stride + i];
+        if (bad) {
+            fprintf(stderr, "%s frame mismatch\n", test);
+            exit(1);
+        }
+        free(r);
+    }
     xcb_disconnect(c);
 }
 
