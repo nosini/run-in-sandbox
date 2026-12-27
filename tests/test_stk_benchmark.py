@@ -18,7 +18,7 @@ def race():
 
 
 def parse(log):
-    return benchmark["parse"](log, "gvisor", False, "1920x1080", 5)
+    return benchmark["parse"](log, "gvisor", False, "1920x1080", 5, True)
 
 
 class RaceTiming(unittest.TestCase):
@@ -39,6 +39,18 @@ class RaceTiming(unittest.TestCase):
                     race() + "\nUnsupported MESA_VK_WSI_PRESENT_MODE value!"):
             with self.assertRaises(ValueError):
                 parse(log)
+
+    def test_resolution_independent_of_karts(self):
+        for size in benchmark["SIZES"]:
+            for heavy in (True, False):
+                game = benchmark["workload"](heavy, 5, size)
+                karts = 16 if heavy else 2
+                self.assertIn(f"--numkarts={karts}", game)
+                self.assertIn(f"--screensize={size}", game)
+                log = race().replace("1920x1080", size).replace("karts=16", f"karts={karts}")
+                benchmark["parse"](log, "gvisor", False, size, 5, heavy)
+                with self.assertRaises(ValueError):
+                    benchmark["parse"](log, "gvisor", False, size, 5, not heavy)
 
     def test_insufficient_data_for_low(self):
         with self.assertRaises(ValueError):

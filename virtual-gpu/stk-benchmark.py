@@ -18,8 +18,10 @@ MODES = ("direct", "venus", "gvisor", "microvm")
 DATA = Path("/usr/share/supertuxkart")
 
 
-def workload(heavy, seconds):
-    size = "1920x1080" if heavy else "800x600"
+SIZES = ("640x360", "800x600", "1280x720", "1920x1080", "2560x1440")
+
+
+def workload(heavy, seconds, size):
     game = ["/usr/bin/supertuxkart", "--render-driver=vulkan", f"--screensize={size}",
             "--track=lighthouse", f"--profile-time={seconds}", "--seed=1", "--fps-debug"]
     if heavy:
@@ -28,7 +30,7 @@ def workload(heavy, seconds):
     else:
         game.append("--numkarts=2")
     # Keep per-frame logging off the VM serial console during the race.
-    return size, ["/bin/sh", "-c",
+    return ["/bin/sh", "-c",
                   'cd /game || exit 1; "$@" >/tmp/race.log 2>&1; rc=$?; cat /tmp/race.log; exit "$rc"',
                   "sh", *game]
 
@@ -71,13 +73,13 @@ def launch(mode, tmp, software, capture, size, game):
         return probe.run_client([*cmd, "--chdir", "/game", "--", *game], tmp, 300)
 
 
-def parse(log, mode, software, size, seconds):
+def parse(log, mode, software, size, seconds, heavy):
     gpu = re.search(r"Vulkan renderer: ([^\r\n]+)", log)
     if not gpu or "profile: Number of frames:" not in log:
         raise ValueError("missing Vulkan renderer or completed race")
     if "larger than your screen" in log:
         raise ValueError("game reduced the resolution to fit the display")
-    karts = 16 if size == "1920x1080" else 2
+    karts = 16 if heavy else 2
     if f"choose to use {size}" not in log or f"Nb of karts={karts}," not in log:
         raise ValueError("unexpected race settings")
     if re.search(r"(Invalid|Unsupported) MESA_VK_WSI_PRESENT_MODE", log):
@@ -116,8 +118,9 @@ def main():
     parser.add_argument("--lavapipe", action="store_true", help="software smoke test, excludes microVM")
     parser.add_argument("--heavy", action="store_true", help="1920x1080 with 16 karts and higher detail")
     parser.add_argument("--seconds", type=int, default=10, choices=range(5, 31), metavar="5-30")
+    parser.add_argument("--sizes", nargs="+", choices=SIZES,
+                        help="vary resolution only, keeping the selected race preset")
     args = parser.parse_args()
-    size, game = workload(args.heavy, args.seconds)
     modes = list(dict.fromkeys(args.modes))
     if args.lavapipe and "microvm" in modes:
         modes.remove("microvm")
@@ -127,6 +130,27 @@ def main():
         parser.error("run in a Wayland session")
     out = Path(tempfile.mkdtemp(prefix="stk-", dir=".")).resolve()
     print(f"Results in {out}", flush=True)
+    sizes = list(dict.fromkeys(args.sizes or ["1920x1080" if args.heavy else "800x600"]))
+    failed = False
+    summary = []
+    for size in sizes:
+        folder = out if len(sizes) == 1 else out / size
+        folder.mkdir(exist_ok=True)
+        medians, error = measure(args, modes, folder, size, out.name)
+        failed |= error
+        summary.append((size, medians))
+    if len(sizes) > 1:
+        print("Median FPS and pixel rate by resolution")
+        for size, medians in summary:
+            pixels = math.prod(map(int, size.split("x")))
+            for mode, fps in medians.items():
+                print(f"{size:10} {mode:8} {fps:7.2f} FPS  {1000/fps:6.2f} ms/frame  "
+                      f"{pixels * fps / 1e6:6.1f} MPix/s")
+    return int(failed)
+
+
+def measure(args, modes, out, size, capture):
+    game = workload(args.heavy, args.seconds, size)
     print(f"{size}, {args.seconds}s race, requesting immediate presentation", flush=True)
     (out / "command.txt").write_text(" ".join(game[4:]) + "\n")
     results = {m: [] for m in modes}
@@ -148,14 +172,14 @@ def main():
                         tmp = Path(folder)
                         with path.open("w") as log, contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
                             try:
-                                code = launch(mode, tmp, args.lavapipe, out.name, size, game)
+                                code = launch(mode, tmp, args.lavapipe, capture, size, game)
                             finally:
                                 for extra in tmp.glob("*.log"):
                                     print(extra.read_text(errors="replace")[-2000:])
                     if code:
                         raise ValueError(f"exit {code}")
                     gpu, samples = parse(path.read_text(errors="replace"), mode, args.lavapipe,
-                                         size, args.seconds)
+                                         size, args.seconds, args.heavy)
                     with path.with_suffix(".csv").open("w") as data:
                         frames = csv.writer(data)
                         frames.writerow(["race_seconds", "frame_seconds"])
@@ -184,9 +208,9 @@ def main():
     if "venus" in medians and "gvisor" in medians:
         if renderers["venus"] != renderers["gvisor"]:
             print("Different Venus devices, skipping FPS comparison")
-            return 1
+            return {}, True
         print(f"gVisor vs bwrap Venus: {100 * (medians['gvisor']/medians['venus'] - 1):+.1f}% FPS")
-    return int(bool(failed))
+    return medians, bool(failed)
 
 
 if __name__ == "__main__":

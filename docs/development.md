@@ -223,6 +223,12 @@ two karts. Both use Lighthouse, seed 1, Vulkan, sound off and Mesa's shader
 disk cache disabled. Use `--seconds 20` for a longer sample. The default is
 ten seconds of race time after the countdown.
 
+Compare resolution scaling with `--heavy --modes venus gvisor --sizes
+640x360 800x600 1280x720 1920x1080 2560x1440`. Each resolution gets
+its own warm-up and results directory. The final table multiplies pixels
+per frame by median FPS. A flat pixel rate as resolution increases suggests
+a per-pixel cost. This estimate cannot identify which operation dominates.
+
 Each mode runs a warm-up followed by three measured races. The order
 rotates each round. Leave the windows open until they close themselves.
 Round zero is the warm-up. A failed mode drops out of later rounds and
