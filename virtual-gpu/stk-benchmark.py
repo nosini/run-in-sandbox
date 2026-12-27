@@ -47,8 +47,7 @@ def launch(mode, tmp, software, capture, size, game, binary=None):
             cmd.extend(["--env", f"{key}={value}"])
         return probe.run_client([*cmd, DATA, *game], tmp, 300)
 
-    for name in ("rootfs", "state", "socket"):
-        (tmp / name).mkdir(mode=0o700)
+    (tmp / "socket").mkdir(mode=0o700)
     with contextlib.ExitStack() as stack:
         mounts, display = stack.enter_context(probe.xwayland(tmp, size))
         env = dict(ENV, HOME="/tmp", USER="player", XDG_RUNTIME_DIR="/tmp",
@@ -157,6 +156,7 @@ def main():
         parser.error("need at least one mode and one measured round")
     if not os.getenv("WAYLAND_DISPLAY") or not os.getenv("XDG_RUNTIME_DIR"):
         parser.error("run in a Wayland session")
+    probe.limit()
     probe.confine()
     out = Path(tempfile.mkdtemp(prefix="stk-", dir=".")).resolve()
     print(f"Results in {out}", flush=True)

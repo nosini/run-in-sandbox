@@ -28,6 +28,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -36,6 +37,7 @@ import threading
 import time
 
 HERE = Path(__file__).resolve().parent
+SECURITY = HERE.parent / "src/security"
 ICDS = Path("/usr/share/vulkan/icd.d")
 VENUS = ICDS / "virtio_icd.x86_64.json"
 LVP = ICDS / "lvp_icd.x86_64.json"
@@ -68,10 +70,11 @@ def display(tmp):
     x11, screen = tmp / "xvfb", tmp / "screen"
     for path in (x11, screen):
         path.mkdir(mode=0o700, exist_ok=True)
-    command = base_sandbox() + ["--bind", x11, "/tmp/.X11-unix", "--bind", screen, "/screen",
-               "--ro-bind", auth, "/auth", "--symlink", "usr/bin", "/bin", "--",
-               "Xvfb", "-fbdir", "/screen", "-displayfd", "1", "-screen", "0", "640x480x24",
-               "-nolisten", "tcp", "-auth", "/auth"]
+    command = confined(tmp, base_sandbox() + [
+        "--bind", x11, "/tmp/.X11-unix", "--bind", screen, "/screen",
+        "--ro-bind", auth, "/auth", "--symlink", "usr/bin", "/bin"], [
+        "Xvfb", "-fbdir", "/screen", "-displayfd", "1", "-screen", "0", "640x480x24",
+        "-nolisten", "tcp", "-auth", "/auth"])
     with (tmp / "xvfb.log").open("w") as log, service(
             command, stdout=subprocess.PIPE, stderr=log) as xvfb:
         if not select.select([xvfb.stdout], [], [], 10)[0]:
@@ -85,8 +88,38 @@ def display(tmp):
         yield mounts, dict(DISPLAY=name, XAUTHORITY="/auth", MESA_VK_WSI_DEBUG="sw")
 
 
+def filtered(tmp, args, mode=None):
+    """Run a bwrap command under one of the launcher's syscall filters."""
+    program = tmp / f"seccomp{mode or ''}.bpf"
+    if not program.exists():
+        with program.open("wb") as out:
+            subprocess.run([sys.executable, "-I", SECURITY / "sandbox-seccomp", *([mode] if mode else [])],
+                           env={"PATH": "/usr/bin:/bin"}, stdout=out, check=True)
+    return ["/bin/sh", "-c", 'exec "$@" 9<"$0"', program, args[0], "--seccomp", "9", *args[1:]]
+
+
+def confined(tmp, args, command, mode=None):
+    """Run a helper under a syscall filter, with Landlock for its mounts."""
+    rules, i = ["--ls", "/"], 1
+    while i < len(args):
+        name = args[i]
+        if name in ("--bind", "--dev-bind", "--ro-bind", "--ro-bind-try"):
+            rules += ["--ro" if name.startswith("--ro") else "--rw", args[i + 2]]
+        elif name in ("--dev", "--tmpfs", "--dir"):
+            rules += ["--rw", args[i + 1]]
+        elif name == "--proc":
+            rules += ["--ro", args[i + 1]]
+        i += {"--bind": 3, "--dev-bind": 3, "--ro-bind": 3, "--ro-bind-try": 3, "--symlink": 3,
+              "--setenv": 3, "--dev": 2, "--tmpfs": 2, "--dir": 2, "--proc": 2, "--perms": 2}.get(name, 1)
+    landlock = "/run/sandbox-landlock"
+    return filtered(tmp, [*args, "--ro-bind", SECURITY / "sandbox-landlock", landlock, "--",
+                          "/usr/bin/python3", "-I", landlock, "--ro", landlock, *rules,
+                          "--require", "fs,scope", "--", *command], mode)
+
+
 def base_sandbox():
-    return ["bwrap", "--unshare-all", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+    return ["bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--new-session",
+            "--die-with-parent", "--ro-bind", "/usr", "/usr",
             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
             "--tmpfs", "/tmp", "--clearenv", "--setenv", "PATH", "/usr/bin",
             "--setenv", "HOME", "/tmp", "--setenv", "XDG_RUNTIME_DIR", "/tmp"]
@@ -101,7 +134,9 @@ def gpu_sandbox(software):
         nodes = list(Path("/dev/dri").glob("renderD*"))
         if not nodes:
             raise RuntimeError("No render node. Use --lavapipe for a software server.")
-        args += ["--ro-bind", "/sys", "/sys", "--setenv", "VK_LOADER_DRIVERS_DISABLE", "*lvp*"]
+        for path in ("/sys/bus", "/sys/class/drm", "/sys/dev/char", "/sys/devices"):
+            args += ["--ro-bind-try", path, path]
+        args += ["--setenv", "VK_LOADER_DRIVERS_DISABLE", "*lvp*"]
         for node in nodes:
             args += ["--dev-bind", node, node]
     return args
@@ -109,8 +144,55 @@ def gpu_sandbox(software):
 
 def renderer(tmp, software):
     args = gpu_sandbox(software) + ["--bind", tmp / "socket", "/socket"]
-    return args + ["--", shutil.which("virgl_test_server"), "--venus", "--no-virgl",
-                   "--socket-path", "/socket/venus"]
+    return confined(tmp, args, [shutil.which("virgl_test_server"), "--venus", "--no-virgl",
+                                "--socket-path", "/socket/venus"], "--venus")
+
+
+@contextlib.contextmanager
+def desktop(tmp):
+    """Yield a Wayland socket restricted by security-context-v1."""
+    parent = Path(os.environ["XDG_RUNTIME_DIR"]) / os.environ["WAYLAND_DISPLAY"]
+    if not parent.is_socket():
+        raise RuntimeError(f"No desktop Wayland socket at {parent}")
+    # The launcher holds the client for this protocol as two pieces of Python.
+    text = (HERE.parent / "src/sandbox-game").read_text()
+    code = "\n".join(re.search(rf"^read -r -d '' {name} <<'EOF' \|\| true\n(.*?)^EOF$", text, re.M | re.S)[1]
+                     for name in ("WAYLAND_CLIENT", "SECURITY_CONTEXT"))
+    with subprocess.Popen([sys.executable, "-I", "-c", code, parent, tmp, "sandbox-game-gvisor",
+                           f"gvisor.{os.getpid()}"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as helper:
+        line = helper.stdout.readline().strip()
+        if line.startswith("ready /"):
+            yield Path(line.removeprefix("ready "))
+            helper.stdin.close()
+            return
+    if helper.returncode != 3:
+        raise RuntimeError(f"Could not restrict the Wayland connection: {line}")
+    print("WARNING: this compositor has no security-context-v1. The window's X server "
+          "gets the unrestricted desktop socket.", file=sys.stderr, flush=True)
+    yield parent
+
+
+@contextlib.contextmanager
+def audio_relay(tmp, pulse):
+    """Keep the sound server's own socket out of gVisor."""
+    folder = tmp / "audio"
+    folder.mkdir(mode=0o700)
+    command = confined(tmp, base_sandbox() + [
+        "--ro-bind", pulse, "/sandbox-pulse", "--bind", folder, "/audio",
+        "--ro-bind", HERE / "gvisor/pulse.py", "/pulse.py"], [
+        "/usr/bin/python3", "-I", "-S", "/pulse.py", "--serve", "/audio/native"])
+    with (tmp / "audio.log").open("w") as log, service(
+            command, stdin=subprocess.DEVNULL, stdout=log, stderr=log) as relay:
+        for _ in range(100):
+            if (folder / "native").is_socket():
+                break
+            if relay.poll() is not None:
+                raise RuntimeError("The sound relay exited")
+            time.sleep(.05)
+        else:
+            raise RuntimeError("Timed out waiting for the sound relay")
+        yield folder / "native"
 
 
 def display_sandbox(tmp, cmd, wayland):
@@ -119,13 +201,16 @@ def display_sandbox(tmp, cmd, wayland):
     x11 = tmp / "x11"
     x11.mkdir(mode=0o700)
     cmd += ["--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-            "--ro-bind", "/etc", "/etc", "--bind", x11, "/tmp/.X11-unix",
+            "--bind", x11, "/tmp/.X11-unix",
             "--perms", "0700", "--dir", "/run/gs", "--setenv", "XDG_RUNTIME_DIR", "/run/gs"]
+    for name in ("ld.so.cache", "alternatives", "fonts", "vulkan", "glvnd", "egl", "drirc", "localtime"):
+        cmd += ["--ro-bind-try", f"/etc/{name}", f"/etc/{name}"]
+    # X servers let in the user they run as, and look up its name for that.
+    passwd = tmp / "passwd"
+    passwd.write_text(f"player:x:{os.getuid()}:{os.getgid()}::/tmp:/bin/sh\n")
+    cmd += ["--ro-bind", passwd, "/etc/passwd"]
     if wayland:
-        parent = Path(os.environ["XDG_RUNTIME_DIR"]) / os.environ["WAYLAND_DISPLAY"]
-        if not parent.is_socket():
-            raise RuntimeError(f"No desktop Wayland socket at {parent}")
-        cmd += ["--ro-bind", parent, "/run/gs/parent", "--setenv", "WAYLAND_DISPLAY", "parent"]
+        cmd += ["--ro-bind", wayland, "/run/gs/parent", "--setenv", "WAYLAND_DISPLAY", "parent"]
     return x11
 
 
@@ -134,11 +219,12 @@ def xwayland(tmp, geometry="800x600"):
     # A single root window presented with wl_shm. Only the vtest server
     # needs a GPU in this mode.
     cmd = base_sandbox()
-    x11 = display_sandbox(tmp, cmd, True)
-    cmd += ["--", "Xwayland", "-shm", "-geometry", geometry, "-noreset",
-            "-nolisten", "tcp", "-displayfd", "1"]
-    with (tmp / "xwayland.log").open("w") as log, service(
-            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log) as server:
+    server_command = ["Xwayland", "-shm", "-geometry", geometry, "-noreset",
+                      "-nolisten", "tcp", "-displayfd", "1"]
+    with desktop(tmp) as wayland, (tmp / "xwayland.log").open("w") as log, contextlib.ExitStack() as stack:
+        x11 = display_sandbox(tmp, cmd, wayland)
+        server = stack.enter_context(service(
+            confined(tmp, cmd, server_command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log))
         if not select.select([server.stdout], [], [], 15)[0]:
             raise RuntimeError("Timed out waiting for Xwayland")
         number = server.stdout.readline().strip()
@@ -152,8 +238,13 @@ def xwayland(tmp, geometry="800x600"):
 
 @contextlib.contextmanager
 def gamescope(tmp, backend, software):
+    with desktop(tmp) if backend == "wayland" else contextlib.nullcontext() as wayland:
+        yield from gamescope_window(tmp, backend, software, wayland)
+
+
+def gamescope_window(tmp, backend, software, wayland):
     cmd = gpu_sandbox(software)
-    x11 = display_sandbox(tmp, cmd, backend == "wayland")
+    x11 = display_sandbox(tmp, cmd, wayland)
     cmd += ["--ro-bind", shutil.which("Xwayland"), "/run/xwayland-real",
             "--ro-bind", HERE / "xwayland-no-glamor", "/usr/bin/Xwayland"]
     if not software:
@@ -165,9 +256,10 @@ def gamescope(tmp, backend, software):
 
     # Let gamescope announce its own DISPLAY after Xwayland is ready.
     # Connecting a readiness probe and closing it can terminate Xwayland.
-    cmd += ["--", "gamescope", "--backend", backend, "-W", "800", "-H", "600",
-            "-w", "800", "-h", "600", "-r", "60", "--", "sh", "-c",
-            'touch "/tmp/.X11-unix/ready$DISPLAY"; exec sleep infinity']
+    cmd = confined(tmp, cmd, [
+        "gamescope", "--backend", backend, "-W", "800", "-H", "600",
+        "-w", "800", "-h", "600", "-r", "60", "--", "sh", "-c",
+        'touch "/tmp/.X11-unix/ready$DISPLAY"; exec sleep infinity'])
     with (tmp / "gamescope.log").open("w") as log, service(
             cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log) as gs:
         for _ in range(300):
@@ -188,6 +280,9 @@ def report_failure(logs, debug):
     # The first lines of a Go panic identify the failure before the stacks
     # of unrelated goroutines. Keep the end of the other logs for context.
     for log in sorted(logs.glob("*.txt")):
+        # gVisor can write here. Don't follow a link it made.
+        if log.is_symlink() or not log.is_file():
+            continue
         lines = log.read_text(errors="replace").splitlines()
         if log.name == "panic.txt":
             excerpt = lines[:36]
@@ -202,6 +297,38 @@ def report_failure(logs, debug):
             print(f"--- {log.name} ---", file=sys.stderr)
             for line in excerpt:
                 print(line[:500], file=sys.stderr)
+
+
+def limit():
+    """Continue in a systemd scope with the launcher's memory and task limits."""
+    group = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().rpartition("::")[2].strip())
+    if os.environ.pop("GVISOR_CHECK_SCOPE", None) is None:
+        command = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
+                   "-p", "MemoryHigh=72%", "-p", "MemoryMax=80%", "-p", "MemorySwapMax=4G",
+                   "-p", "TasksMax=4096", "--"]
+        if shutil.which("systemd-run") and not subprocess.run([*command, "true"],
+                                                              stderr=subprocess.DEVNULL).returncode:
+            os.environ["GVISOR_CHECK_SCOPE"] = "1"
+            os.execvp(command[0], [*command, sys.executable, "-I", *sys.argv])
+    missing = []
+    for name in ("memory", "pids"):
+        try:
+            limited = (group / f"{name}.max").read_text().strip() != "max"
+        except OSError:
+            limited = False
+        if not limited:
+            missing.append({"memory": "memory", "pids": "task"}[name])
+    if missing:
+        print(f"WARNING: running without a {' or '.join(missing)} limit. The systemd user manager "
+              "is missing or was not given that controller.", file=sys.stderr, flush=True)
+
+
+def refuse_sockets(folder):
+    """gVisor lets the game connect to any host socket under its mounts."""
+    for path, _, files in os.walk(folder):
+        for name in files:
+            if stat.S_ISSOCK(os.lstat(os.path.join(path, name)).st_mode):
+                raise SystemExit(f"Refusing {folder}: it contains the socket {os.path.join(path, name)}")
 
 
 def confine():
@@ -266,25 +393,40 @@ def sandbox(tmp, label, command, env, mounts, dmabuf=False, debug=False, timeout
     if game_dir is not None:
         spec["mounts"].insert(0, {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
                                   "options": ["mode=1777", "size=4g", "nosuid", "nodev"]})
-    (tmp / "config.json").write_text(json.dumps(spec))
+    # The runtime gets a sandbox of its own, with nothing but these mounts, so
+    # breaking out of gVisor doesn't reach the user's files or the desktop.
+    # It needs user namespaces and mounts, which rules out Landlock here.
+    runtime = Path(shutil.which("runsc")).resolve()
+    outer = ["bwrap", "--unshare-all", "--unshare-user", "--die-with-parent", "--new-session", "--clearenv",
+             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/state"]
+    if runtime.is_relative_to("/usr"):
+        outer += ["--ro-bind", "/usr", "/usr", "--symlink", "usr/lib64", "/lib64"]
+        program = str(runtime)
+    else:
+        outer += ["--ro-bind", runtime.parent, "/runtime"]
+        program = "/runtime/runsc"
+    for number, mount in enumerate(m for m in spec["mounts"] if m["type"] == "bind"):
+        outer += ["--ro-bind", mount["source"], f"/mounts/{number}"]
+        mount["source"] = f"/mounts/{number}"
+    config = tmp / "config.json"
+    config.write_text(json.dumps(spec))
     logs = tmp / label
     logs.mkdir()
-    runsc = [str(Path(shutil.which("runsc")).resolve()), f"--root={tmp}/state", "--rootless", "--ignore-cgroups",
-             "--platform=systrap", "--network=none", "--host-uds=open"]
+    outer += ["--ro-bind", config, "/bundle/config.json", "--tmpfs", "/bundle/rootfs", "--bind", logs, "/logs",
+              "--remount-ro", "/", "--chdir", "/bundle", "--"]
+    runsc = [program, "--root=/state", "--rootless", "--ignore-cgroups", "--platform=systrap",
+             "--network=none", "--host-uds=open", "--debug-log=/logs/", "--panic-log=/logs/panic.txt"]
     if dmabuf:
         runsc.append("--venus-dmabuf")
-    logging = [f"--debug-log={logs}/", f"--panic-log={logs}/panic.txt"]
     if debug:
-        logging.append("--debug")
+        runsc.append("--debug")
     code = None
-    # runsc hands its environment to the Sentry and the gofer.
-    host_env = {"PATH": "/usr/bin:/bin"}
     try:
-        code = run_client([*runsc, *logging, "run", label], tmp, timeout, host_env)
+        # Everything in there ends with bwrap, so no runsc delete is needed.
+        code = run_client(filtered(tmp, [*outer, *runsc, "run", label], "--gvisor"), tmp, timeout,
+                          {"PATH": "/usr/bin:/bin"})
         return code
     finally:
-        if any((tmp / "state").glob(f"{label}_*.state")):
-            subprocess.run([*runsc, "delete", "--force", label], cwd=tmp, timeout=10, env=host_env)
         if code != 0:
             report_failure(logs, debug)
 
@@ -527,7 +669,8 @@ def checks(tmp, args):
         if (args.gamescope or args.xwayland) and not failures:
             mode = "xwayland" if args.xwayland else "gamescope"
             window = xwayland(tmp, args.size) if args.xwayland else gamescope(tmp, args.gamescope, args.lavapipe)
-            with window as (mounts, name):
+            with contextlib.ExitStack() as stack:
+                mounts, name = stack.enter_context(window)
                 mounts["/socket"] = venus_socket.parent
                 env = dict(guest, DISPLAY=name, MESA_VK_WSI_DEBUG="sw")
                 if args.game:
@@ -561,7 +704,7 @@ def checks(tmp, args):
                         config = tmp / "client.conf"
                         config.write_text("enable-shm = no\nautospawn = no\n")
                         mounts["/etc/pulse/client.conf"] = config
-                        mounts["/sandbox-pulse"] = args.pulse_socket
+                        mounts["/sandbox-pulse"] = stack.enter_context(audio_relay(tmp, args.pulse_socket))
                         mounts["/pulse.py"] = HERE / "gvisor/pulse.py"
                         command = ["/usr/bin/python3", "-I", "-S", "/pulse.py", *command]
                         env.update(PULSE_SERVER="unix:/tmp/pulse/native",
@@ -726,6 +869,13 @@ def main():
     for icd in [VENUS] + ([LVP] if args.lavapipe or args.display else []):
         if not icd.is_file():
             parser.error(f"missing {icd}")
+    for path in [SECURITY / "sandbox-seccomp", SECURITY / "sandbox-landlock", HERE.parent / "src/sandbox-game"]:
+        if not path.is_file():
+            parser.error(f"missing {path}")
+    for folder in [args.proton] + (args.game[:1] if args.game else []):
+        if folder:
+            refuse_sockets(folder)
+    limit()
     confine()
     subprocess.run(["runsc", "--version"], check=True)
     if args.dmabuf:
@@ -737,8 +887,7 @@ def main():
         parser.error("Lavapipe needs read/write access to /dev/udmabuf for DMA-BUF export")
     with tempfile.TemporaryDirectory(prefix="gv-", dir=os.environ.get("XDG_RUNTIME_DIR")) as folder:
         tmp = Path(folder).resolve()
-        for name in ("rootfs", "state", "socket"):
-            (tmp / name).mkdir(mode=0o700)
+        (tmp / "socket").mkdir(mode=0o700)
         if args.debug:
             print("\n== gvisor-startup (/usr/bin/true, no GPU or socket)", flush=True)
             try:

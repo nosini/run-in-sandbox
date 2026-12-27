@@ -119,6 +119,17 @@ and no network. The render server and optional gamescope run in separate
 bubblewrap sandboxes with GPU access. The gVisor client has no GPU device
 nodes. The probes, vkcube and optional game run separately from `sandbox-game`.
 
+gVisor itself runs in a bubblewrap sandbox that holds only the runtime, the
+mounts for the client and a folder for logs. Breaking out of gVisor
+therefore does not reach the home folder, the network or the desktop's
+sockets. It
+runs under the `--gvisor` mode of `sandbox-seccomp`, which allows the
+namespaces and mounts it needs to start. Landlock forbids mounts, so it
+cannot be used there. The render server, X server, gamescope and sound relay
+run in sandboxes of their own under the launcher's syscall filters and
+Landlock. Everything shares one systemd scope with the launcher's memory and
+task limits. A warning appears where the user manager cannot apply them.
+
 On x86-64 openSUSE the build needs Go 1.27.4 or newer, gcc, patch and Python 3.
 The test needs bubblewrap, vulkan-headers, vulkan-devel, libvulkan_virtio and
 virglrenderer-test-server. For `--display` add xorg-x11-server-Xvfb,
@@ -163,9 +174,10 @@ To compare the same client without gamescope, replace `--gamescope`
 with `--xwayland`. This opens a private 800×600 Xwayland window on the
 Wayland desktop. For a larger window add `--size 1920x1080` and give the
 game the same resolution. Xwayland uses shared memory (`-shm`) and has no GPU
-devices. Only the render server needs GPU access. This Xwayland gets the
-desktop Wayland socket without restrictions, so a client that takes over
-Xwayland reaches the desktop. There is no window
+devices. Only the render server needs GPU access. Both X servers reach the
+desktop through a Wayland socket restricted with `security-context-v1`. A
+compositor without that protocol gives them its own socket, with a
+warning. There is no window
 manager inside this window, so use a single-window game. Both display
 options require `--dmabuf`.
 
@@ -209,12 +221,12 @@ land between pieces. Writes from ordinary memory are unchanged.
 Keep this build for tests with trusted programs. Before it can run untrusted
 games it needs at least:
 
-- a restricted Wayland connection for the window, as `sandbox-game` sets up
-- seccomp, Landlock and limits on clients, processes and memory for the
-  render server, and seccomp and limits for the X server
-- memory and process limits for gVisor, which runs with `--ignore-cgroups`,
-  and a separate user ID
+- a separate user ID, as `sandbox-game` offers. Everything runs as the user
 - a way to get gVisor security updates, since the source is pinned and patched
+- a compositor with `security-context-v1`, or no window without one
+
+The GPU driver stays exposed either way: the render server passes on what the
+client asks for, and gVisor maps the driver's buffers.
 
 ### A native Linux game under gVisor
 
@@ -223,7 +235,8 @@ Use a **trusted x86-64 Linux game** with an X11 Vulkan renderer. Put
 runs inside gVisor. This runs the game in place of the cube with either
 `--gamescope` or `--xwayland`.
 The folder appears read-only at `/game`, the game's working directory.
-Arguments after the program go straight to it.
+A folder with a Unix socket in it is refused, since the game could connect to
+that. Arguments after the program go straight to it.
 
 ```sh
 PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --gamescope \
@@ -241,8 +254,8 @@ Only its socket is mounted for audio. The probe never falls back to the
 desktop's Pulse or PipeWire socket. SDL and OpenAL use Pulse with shared
 memory disabled. A relay inside gVisor forwards the byte stream because
 the rootless Sentry refuses to send the client's credentials to the host.
-The relay and the shared memory setting are not restrictions: the game can
-connect to the `sandbox-pulse` socket itself.
+A second relay outside passes it to `sandbox-pulse`. The game can connect to
+that one directly. It allows 16 connections and drops descriptors.
 
 ### Timing Venus and X11 separately
 

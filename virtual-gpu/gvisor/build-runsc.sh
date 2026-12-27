@@ -34,7 +34,7 @@ for name in venus-dmabuf safecopy-send; do
 done
 mkdir "$out/gvisor-bin"
 helper() {
-    cc -O2 -nostdlib -static -ffreestanding -fno-stack-protector \
+    cc -O2 -Wl,-z,noexecstack -nostdlib -static -ffreestanding -fno-stack-protector \
         -o "$out/gvisor-bin/$2" "runsc/$1/$1.c"
 }
 helper prewarmer gvisor-sentry-prewarmer
