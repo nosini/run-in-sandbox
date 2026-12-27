@@ -5,43 +5,45 @@ diff --git orig/pkg/sentry/socket/unix/io.go mod/pkg/sentry/socket/unix/io.go
 +	"gvisor.dev/gvisor/pkg/abi/linux"
 @@ -18,0 +20 @@
 +	"gvisor.dev/gvisor/pkg/errors/linuxerr"
-@@ -43,0 +46,4 @@
+@@ -20,0 +23 @@
++	"gvisor.dev/gvisor/pkg/usermem"
+@@ -22,0 +26,4 @@
 +// maxSafecopyWrite bounds how much is buffered for one send from memory that
 +// needs safecopy.
 +const maxSafecopyWrite = 64 << 10
 +
-@@ -44,0 +51,4 @@
+@@ -41,0 +49,40 @@
++
++	// more is set by WriteFromBlocks when it sent all of a shortened write.
++	more bool
++}
++
++// send writes src to the endpoint and calls Notify.
 +//
 +// Blocks that need safecopy are buffered in full before each send, while a
 +// stream socket takes at most one send buffer. Sending a large mapping whole
-+// copies the unsent rest again on every retry, so send it in small pieces.
-@@ -45,0 +56,38 @@
-+	if w.Endpoint.Type() != linux.SOCK_STREAM || w.Control.Rights != nil ||
-+		srcs.NumBytes() <= maxSafecopyWrite || !needSafecopy(srcs) {
-+		return w.writeOnce(srcs)
-+	}
-+	var done uint64
-+	var notify func()
-+	for !srcs.IsEmpty() {
-+		piece := srcs.TakeFirst64(maxSafecopyWrite)
-+		n, err := w.writeOnce(piece)
-+		done += n
++// copies the unsent rest again on every retry, so WriteFromBlocks shortens such
++// writes. Continue here, where no mm locks are held between the pieces.
++func (w *EndpointWriter) send(src usermem.IOSequence) (int64, error) {
++	var done int64
++	for {
++		w.Notify = nil
++		w.more = false
++		n, err := src.CopyInTo(w.Ctx, w)
 +		if w.Notify != nil {
-+			notify = w.Notify
++			w.Notify()
 +		}
-+		w.Notify = notify
-+		if err != nil {
-+			if done > 0 && err != linuxerr.ErrWouldBlock {
-+				err = nil // Report the partial write, as Linux does.
-+			}
++		if done > 0 && err != nil && err != linuxerr.ErrWouldBlock {
++			err = nil // Report the partial write, as Linux does.
++		}
++		done += n
++		if err != nil || !w.more || w.Ctx.Killed() {
 +			return done, err
 +		}
-+		if n < piece.NumBytes() {
-+			break
-+		}
-+		srcs = srcs.DropFirst64(n)
++		// Rights go with the first piece only, as in Linux.
++		w.Control.Rights = nil
++		src = src.DropFirst64(n)
 +	}
-+	return done, nil
 +}
 +
 +func needSafecopy(srcs safemem.BlockSeq) bool {
@@ -51,6 +53,36 @@ diff --git orig/pkg/sentry/socket/unix/io.go mod/pkg/sentry/socket/unix/io.go
 +		}
 +	}
 +	return false
+@@ -45,0 +93,9 @@
++	if w.Endpoint.Type() != linux.SOCK_STREAM || srcs.NumBytes() <= maxSafecopyWrite || !needSafecopy(srcs) {
++		return w.writeOnce(srcs)
++	}
++	n, err := w.writeOnce(srcs.TakeFirst64(maxSafecopyWrite))
++	w.more = err == nil && n == maxSafecopyWrite
++	return n, err
 +}
 +
 +func (w *EndpointWriter) writeOnce(srcs safemem.BlockSeq) (uint64, error) {
+diff --git orig/pkg/sentry/socket/unix/unix.go mod/pkg/sentry/socket/unix/unix.go
+--- orig/pkg/sentry/socket/unix/unix.go
++++ mod/pkg/sentry/socket/unix/unix.go
+@@ -377,6 +377 @@
+-	n, err := src.CopyInTo(ctx, w)
+-	if w.Notify != nil {
+-		w.Notify()
+-	}
+-	return n, err
+-
++	return w.send(src)
+@@ -705,4 +700 @@
+-	n, err := src.CopyInTo(t, &w)
+-	if w.Notify != nil {
+-		w.Notify()
+-	}
++	n, err := w.send(src)
+@@ -727,4 +719 @@
+-		n, err = src.CopyInTo(t, &w)
+-		if w.Notify != nil {
+-			w.Notify()
+-		}
++		n, err = w.send(src)
