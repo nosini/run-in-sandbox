@@ -12885,9 +12885,12 @@ print(json.dumps({"owner": st.st_uid, "mode": stat.S_IMODE(st.st_mode), "peer": 
                 if victim == "launcher":
                     proc.kill()
                 else:
-                    wrapper = str(self.runtime / f"sandbox-venus/n-{name}/server.py")
+                    # Its folder is named after the sandbox, or a hash of that
+                    # where the runtime folder's path is long.
+                    wrappers = list((self.runtime / "sandbox-venus").glob("*/server.py"))
+                    self.assertEqual(len(wrappers), 1)
                     pids = [int(p.name) for p in Path("/proc").glob("[0-9]*")
-                            if wrapper in self.cmdline(p)[:3]]
+                            if str(wrappers[0]) in self.cmdline(p)[:3]]
                     self.assertEqual(len(pids), 1)
                     os.kill(pids[0], signal.SIGKILL)
                 deadline = time.monotonic() + 5
