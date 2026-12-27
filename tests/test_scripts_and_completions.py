@@ -2276,7 +2276,8 @@ class InstallAdminModeTests(ScriptTestCase):
         runtime = folder / "runtime"
         self.assertNotIn("gVisor", install())
         self.assertTrue((folder / "sandbox-gvisor").is_file())
-        self.assertFalse(runtime.exists())
+        preload = {"xwayland-fresh-buffers.so"} if shutil.which("cc") else set()
+        self.assertEqual({path.name for path in folder.iterdir()}, {"sandbox-gvisor", "pulse.py"} | preload)
         install("--gvisor")
         self.assertEqual((runtime / "runsc").read_text(), "one\n")
         self.assertEqual(runtime.stat().st_mode & 0o777, 0o755)
@@ -2285,7 +2286,7 @@ class InstallAdminModeTests(ScriptTestCase):
         (build.parent / "broken").touch()
         self.assertIn("could not build gVisor", install("--gvisor", code=1))
         self.assertEqual((runtime / "runsc").read_text(), "one\n")
-        self.assertEqual({path.name for path in folder.iterdir()}, {"runtime", "sandbox-gvisor", "pulse.py"})
+        self.assertEqual({path.name for path in folder.iterdir()}, {"runtime", "sandbox-gvisor", "pulse.py"} | preload)
         # Patched differently since, the one there is keeps working.
         with (build.parent / "venus-dmabuf.patch").open("a") as patch:
             patch.write("changed\n")

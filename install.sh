@@ -234,6 +234,7 @@ if [ "$UNINSTALL" = 1 ]; then
     each_old remove_one
     remove_one - sandbox-xwayland-satellite "$HELPERS"
     remove_one - gamescope-app-id.so "$HELPERS"
+    remove_one - virtual-gpu/gvisor/xwayland-fresh-buffers.so "$HELPERS"
     remove_one - satellite-LICENSE "$HELPERS"
     remove_one - microvm/sandbox-vm "$HELPERS"
     remove_one - microvm/sandbox-vm-init "$HELPERS"
@@ -367,6 +368,19 @@ if [ -f "$SRC/src/gamescope-app-id.c" ]; then
     else
         remove_one - gamescope-app-id.so "$HELPERS"
         warn "could not build the optional gamescope taskbar helper (needs a C compiler and libc headers)"
+    fi
+fi
+# What keeps --gvisor's windows from flickering in gamescope. No Wayland headers
+# needed either.
+if [ -f "$SRC/virtual-gpu/gvisor/xwayland-fresh-buffers.c" ]; then
+    BUILD="$(mktemp -d)"; CLEANUP_DIRS+=("$BUILD")
+    if command -v cc >/dev/null && cc -O2 -fPIC -shared "$SRC/virtual-gpu/gvisor/xwayland-fresh-buffers.c" \
+            -o "$BUILD/xwayland-fresh-buffers.so"; then
+        install -Dm644 "$BUILD/xwayland-fresh-buffers.so" "$HELPERS/virtual-gpu/gvisor/xwayland-fresh-buffers.so"
+        say "installed $HELPERS/virtual-gpu/gvisor/xwayland-fresh-buffers.so"
+    else
+        remove_one - virtual-gpu/gvisor/xwayland-fresh-buffers.so "$HELPERS"
+        warn "could not build the helper that keeps --gvisor's windows from flickering (needs a C compiler and libc headers)"
     fi
 fi
 # Optional compiled microVM helpers: build when toolchain/libkrun-devel are

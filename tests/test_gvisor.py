@@ -222,5 +222,111 @@ class Guest(unittest.TestCase):
         self.assertIn("/nonexistent/game: No such file", process.stderr.read())
 
 
+# Stands in for libwayland-client and prints the requests it is asked to send;
+# main() makes those Xwayland makes.
+WAYLAND = r"""
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+struct message { const char *name, *signature; const void **types; };
+struct interface {
+    const char *name; int version, methods_n; const struct message *methods;
+    int events_n; const struct message *events;
+};
+union arg { int32_t i; uint32_t u; void *o; };
+struct proxy { const struct interface *interface; int id; void (**listener)(void *, struct proxy *); void *data; };
+static const struct message surface_m[] = {{"destroy", ""}, {"attach", "?oii"}, {"damage", "iiii"}},
+    pool_m[] = {{"create_buffer", "niiiiu"}, {"destroy", ""}, {"resize", "i"}}, buffer_m[] = {{"destroy", ""}};
+static const struct interface surface_i = {"wl_surface", 6, 3, surface_m, 0, 0},
+    pool_i = {"wl_shm_pool", 1, 3, pool_m, 0, 0}, buffer_i = {"wl_buffer", 1, 1, buffer_m, 0, 0};
+static struct proxy *made[99];
+static int count;
+static struct proxy *make(const struct interface *interface)
+{
+    struct proxy *p = calloc(1, sizeof(*p));
+    p->interface = interface; p->id = ++count;
+    return made[p->id] = p;
+}
+struct proxy *wl_proxy_marshal_array_flags(struct proxy *p, uint32_t opcode,
+    const struct interface *interface, uint32_t version, uint32_t flags, union arg *args)
+{
+    const struct message *m = &p->interface->methods[opcode];
+    struct proxy *new = interface ? make(interface) : NULL;
+    int n = 0;
+    printf("%d.%s", p->id, m->name);
+    for (const char *s = m->signature; *s; s++) {
+        if (*s == '?') continue;
+        if (*s == 'n') printf(" new=%d", new->id);
+        else if (*s == 'o') printf(" %d", args[n].o ? ((struct proxy *)args[n].o)->id : 0);
+        else printf(" %d", args[n].i);
+        n++;
+    }
+    puts(flags & 1 ? " gone" : "");
+    (void)version;
+    return new;
+}
+int wl_proxy_add_listener(struct proxy *p, void (**listener)(void *, struct proxy *), void *data)
+{ p->listener = listener; p->data = data; return 0; }
+const void *wl_proxy_get_listener(struct proxy *p) { return p->listener; }
+void *wl_proxy_get_user_data(struct proxy *p) { return p->data; }
+uint32_t wl_proxy_get_version(struct proxy *p) { return p->interface->version; }
+struct proxy *wl_proxy_marshal_flags(struct proxy *, uint32_t, const struct interface *, uint32_t, uint32_t, ...);
+
+static void released(void *data, struct proxy *p) { printf("%s %d released\n", (char *)data, p->id); }
+static void (*listener[])(void *, struct proxy *) = { released };
+static void release(int id) { printf("- release %d\n", id); made[id]->listener[0](made[id]->data, made[id]); }
+static void attach(struct proxy *surface, struct proxy *buffer)
+{ wl_proxy_marshal_flags(surface, 1, NULL, 6, 0, buffer, 0, 0); }
+
+int main(void)
+{
+    struct proxy *surface = make(&surface_i), *pool = make(&pool_i), *other = make(&buffer_i);
+    struct proxy *buffer = wl_proxy_marshal_flags(pool, 0, &buffer_i, 1, 0, NULL, 0, 640, 480, 2560, 1u);
+    wl_proxy_marshal_flags(pool, 1, NULL, 1, 1);
+    wl_proxy_add_listener(buffer, listener, "buffer");
+    attach(surface, buffer);
+    wl_proxy_marshal_flags(surface, 2, NULL, 6, 0, 1, 2, 3, 4);
+    release(5);
+    attach(surface, buffer);
+    attach(surface, buffer);
+    release(6);
+    release(7);
+    attach(surface, NULL);
+    attach(surface, other);
+    attach(surface, buffer);
+    wl_proxy_marshal_flags(buffer, 0, NULL, 1, 1);
+    return 0;
+}
+"""
+
+
+@unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+class FreshBuffers(Folder):
+    def test_each_attach_gets_a_buffer_of_its_own(self):
+        library, program = self.tmp / "fresh.so", self.tmp / "client"
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared", "-o", library,
+                        GVISOR / "xwayland-fresh-buffers.c"], check=True, timeout=60)
+        subprocess.run(["cc", "-rdynamic", "-o", program, "-xc", "-", "-xnone", library], input=WAYLAND,
+                       text=True, check=True, timeout=60)
+        out = subprocess.run([program], text=True, capture_output=True, timeout=10)
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
+        # 1 is the window, 2 the pool, 3 a buffer from elsewhere, 4 Xwayland's.
+        self.assertEqual(out.stdout.splitlines(), [
+            "2.create_buffer new=4 0 640 480 2560 1",
+            # The pool stays for as long as the buffer does.
+            "2.create_buffer new=5 0 640 480 2560 1", "1.attach 5 0 0",
+            "1.damage 1 2 3 4",
+            "- release 5", "5.destroy gone", "buffer 4 released",
+            "2.create_buffer new=6 0 640 480 2560 1", "1.attach 6 0 0",
+            "2.create_buffer new=7 0 640 480 2560 1", "1.attach 7 0 0",
+            # In use until gamescope has given back both.
+            "- release 6", "6.destroy gone",
+            "- release 7", "7.destroy gone", "buffer 4 released",
+            "1.attach 0 0 0", "1.attach 3 0 0",
+            "2.create_buffer new=8 0 640 480 2560 1", "1.attach 8 0 0",
+            "8.destroy gone", "2.destroy gone", "4.destroy gone"])
+
+
 if __name__ == "__main__":
     unittest.main()

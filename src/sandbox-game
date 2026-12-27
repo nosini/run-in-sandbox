@@ -2600,6 +2600,10 @@ if [ "$GVISOR" = 1 ]; then
     [ -x "$GVISOR_RUNTIME" ] || {
         echo "--gvisor needs the project's build of gVisor (./install.sh --gvisor)" >&2; exit 1; }
     GVISOR_RUNTIME="$(dirname -- "$GVISOR_RUNTIME")"
+    GVISOR_BUFFERS="$(helper virtual-gpu/gvisor/xwayland-fresh-buffers.so)"
+    [ "$GS" = 0 ] || [ -n "$GVISOR_BUFFERS" ] || {
+        echo "sandbox-game: warning: without xwayland-fresh-buffers.so the game's window flickers in" >&2
+        echo "                       gamescope; ./install.sh builds it when there is a C compiler" >&2; }
 fi
 if [ "$MICROVM" = 1 ]; then
     [ "$HOST_X11" = 0 ] || {
@@ -4326,6 +4330,11 @@ if [ "$GS" = 1 ]; then
         fi
     fi
     GS_CMD=( env WAYLAND_DISPLAY="$HOST_WL" )
+    # Under gVisor all frames reach gamescope in shared memory, which it reads
+    # only once per buffer. xwayland-no-glamor preloads this into Xwayland.
+    if [ "$GVISOR" = 1 ] && [ -n "$GVISOR_BUFFERS" ]; then
+        GS_CMD+=( SANDBOX_XWAYLAND_PRELOAD=/run/xwayland-fresh-buffers.so )
+    fi
     # Give gamescope this fixed preload. Its constructor drops both variables
     # before gamescope starts any children. Never look up a shared library on
     # PATH.
@@ -4992,6 +5001,9 @@ if [ "$VENUS" = 1 ]; then
                 *)
                     VENUS_BWRAP+=( --ro-bind "$_vg" /usr/bin/Xwayland ) ;;
             esac
+            if [ "$GVISOR" = 1 ] && [ -n "$GVISOR_BUFFERS" ]; then
+                VENUS_BWRAP+=( --ro-bind "$GVISOR_BUFFERS" /run/xwayland-fresh-buffers.so )
+            fi
         fi
     else
         # No private display server, one Landlock domain: the variables go

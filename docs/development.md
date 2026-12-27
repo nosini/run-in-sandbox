@@ -265,12 +265,28 @@ internet sockets.
   wait with vsync and vkd3d-proton always, which `DXVK_CONFIG` and
   `VKD3D_DISABLE_EXTENSIONS` avoid. vkd3d-proton applies `VKD3D_FRAME_RATE` in
   the thread that waits, so it has no frame limit here.
+- Xwayland attaches a shared memory `wl_buffer` again once gamescope has given
+  it back, with the next frame in it. Gamescope copies such a buffer to the GPU
+  only the first time (`s_BufferMemos` in `import_commit()`, checked in 3.16.31)
+  and shows that copy from then on, so a window flickers between a few old
+  frames. `--force-composition` makes no difference, and it needs no gVisor: any
+  Xwayland with `-shm` in gamescope does it. For `--gvisor`, `xwayland-no-glamor`
+  preloads `virtual-gpu/gvisor/xwayland-fresh-buffers.c` into Xwayland, which
+  attaches a new `wl_buffer` over the same memory each time. To check it, paint
+  a window in a color that counts frames and compare with
+  `gamescopectl screenshot`; the X window's own content is right either way.
 - `VN_PERF=no_async_present` keeps Venus from presenting on a thread of its own,
   which can submit to a queue while the game does and crash in
   `vkQueueSubmit2`.
 
 `tests/test_gvisor.py` covers `sandbox-gvisor`, and the `gvisor` tests in
 `tests/test_security.py` what the launcher gives it. Neither needs the runtime.
+To run `--gvisor` from a checkout, build the preload beside its source:
+
+```sh
+cc -O2 -fPIC -shared -o virtual-gpu/gvisor/xwayland-fresh-buffers.so \
+    virtual-gpu/gvisor/xwayland-fresh-buffers.c
+```
 
 ### A native Linux game under gVisor
 

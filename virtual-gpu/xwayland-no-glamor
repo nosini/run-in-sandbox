@@ -20,4 +20,9 @@ while [ "$n" -gt 0 ]; do
         *) set -- "$@" "$arg" ;;
     esac
 done
+# Set by the launcher for this server only, not for gamescope or a game.
+if [ -n "${SANDBOX_XWAYLAND_PRELOAD:-}" ]; then
+    export LD_PRELOAD="$SANDBOX_XWAYLAND_PRELOAD"
+    unset SANDBOX_XWAYLAND_PRELOAD
+fi
 exec /run/xwayland-real "$@" -shm

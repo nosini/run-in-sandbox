@@ -9905,6 +9905,22 @@ time.sleep(600)
         self.assertEqual(json.loads(out.read_text()),
                          [":0", "-listenfd", "5", "with space", "-shm"])
 
+    def test_xwayland_no_glamor_preloads_what_the_launcher_names(self):
+        stub = self.base / "xwayland-real"
+        stub.write_text('#!/bin/sh\necho "${LD_PRELOAD-none} ${SANDBOX_XWAYLAND_PRELOAD-none}"\n')
+        stub.chmod(0o755)
+        def preloaded(**env):
+            return subprocess.run(
+                ["bwrap", "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+                 "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+                 "--ro-bind", str(stub), "/run/xwayland-real",
+                 "--ro-bind", str(ROOT / "virtual-gpu/xwayland-no-glamor"), "/run/xw-wrap",
+                 "--", "/run/xw-wrap", ":0"],
+                env={"PATH": os.environ["PATH"], **env},
+                capture_output=True, text=True, timeout=15, check=True).stdout.strip()
+        self.assertEqual(preloaded(), "none none")
+        self.assertEqual(preloaded(SANDBOX_XWAYLAND_PRELOAD="/run/p.so"), "/run/p.so none")
+
     def test_virtualized_gpu_fails_fast_on_old_landlock_and_deduplicates_require(self):
         # On Landlock ABI < 6, --virtual-gpu must fail before creating
         # venus-cache or starting virgl_test_server.
@@ -10378,6 +10394,29 @@ time.sleep(600)
                       "MESA_VK_WSI_DEBUG=sw"):
             self.assertIn(value, command)
         self.assertNotIn("/run/sandbox-landlock", command)
+
+    def test_gvisor_has_xwayland_attach_new_buffers(self):
+        # Gamescope shows old frames otherwise (see xwayland-fresh-buffers.c).
+        self.gvisor_stub()
+        inside = "/run/xwayland-fresh-buffers.so"
+        setting = "SANDBOX_XWAYLAND_PRELOAD=" + inside
+        _, options, _ = self.gvisor_args()
+        self.assertNotIn(setting, options["display"])
+        result = self.cli("--gvisor", self.game, "/bin/true", check=False)
+        self.assertIn("the game's window flickers", result.stderr)
+
+        preload = self.sandbox_game.parent / "virtual-gpu/gvisor/xwayland-fresh-buffers.so"
+        preload.touch()
+        outer, options, command = self.gvisor_args()
+        self.assertIn(("--ro-bind", str(preload), inside), list(zip(outer, outer[1:], outer[2:])))
+        display = options["display"][:options["display"].index("gamescope")]
+        self.assertIn(setting, display)
+        self.assertIn(("--ro", inside), list(zip(display, display[1:])))   # past Landlock
+        self.assertNotIn(setting, command)
+        self.assertNotIn("flickers", self.cli("--gvisor", self.game, "/bin/true", check=False).stderr)
+        # Nothing else has it.
+        self.assertNotIn(inside, " ".join(self.gvisor_args("--headless")[0]))
+        self.assertNotIn(inside, " ".join(self.recorded_args("--virtual-gpu")))
 
     def test_gvisor_gets_what_the_launch_allows(self):
         self.gvisor_stub()

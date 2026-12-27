@@ -19,3 +19,4 @@ microvm/sandbox-vm-gpu-probe
 
 # The patched gVisor, when built into the checkout.
 virtual-gpu/gvisor/runtime/
+virtual-gpu/gvisor/xwayland-fresh-buffers.so
