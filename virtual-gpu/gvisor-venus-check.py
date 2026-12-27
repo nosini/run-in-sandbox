@@ -5,7 +5,8 @@ Run from the checkout on x86-64 openSUSE with runsc (including gvisor-bin),
 bubblewrap, gcc, vulkan-headers, vulkan-devel, libvulkan_virtio and
 virglrenderer-test-server.
 --lavapipe needs libvulkan_lvp and access to /dev/udmabuf. --display also needs
-Xvfb, vkcube and libvulkan_lvp. Only the bundled tests run here.
+Xvfb, vkcube and libvulkan_lvp. --gamescope needs gamescope, Xwayland and
+vkcube. Only the bundled tests run here.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -70,10 +71,10 @@ def display(tmp):
                                                 MESA_VK_WSI_DEBUG="sw")
 
 
-def renderer(tmp, software):
+def gpu_sandbox(software):
     args = ["bwrap", "--unshare-all", "--die-with-parent", "--ro-bind", "/usr", "/usr",
             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
-            "--tmpfs", "/tmp", "--bind", tmp / "socket", "/socket", "--clearenv",
+            "--tmpfs", "/tmp", "--clearenv", "--setenv", "PATH", "/usr/bin",
             "--setenv", "HOME", "/tmp", "--setenv", "XDG_RUNTIME_DIR", "/tmp"]
     if software:
         args += ["--setenv", "VK_DRIVER_FILES", LVP]
@@ -85,8 +86,54 @@ def renderer(tmp, software):
         args += ["--ro-bind", "/sys", "/sys", "--setenv", "VK_LOADER_DRIVERS_DISABLE", "*lvp*"]
         for node in nodes:
             args += ["--dev-bind", node, node]
+    return args
+
+
+def renderer(tmp, software):
+    args = gpu_sandbox(software) + ["--bind", tmp / "socket", "/socket"]
     return args + ["--", shutil.which("virgl_test_server"), "--venus", "--no-virgl",
                    "--socket-path", "/socket/venus"]
+
+
+@contextlib.contextmanager
+def gamescope(tmp, backend, software):
+    # Private mount and network namespaces separate both filesystem
+    # and abstract X11 sockets from the desktop, even for the same :N.
+    x11 = tmp / "x11"
+    x11.mkdir(mode=0o700)
+    cmd = gpu_sandbox(software) + [
+        "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+        "--ro-bind", "/etc", "/etc", "--bind", x11, "/tmp/.X11-unix",
+        "--perms", "0700", "--dir", "/run/gs", "--setenv", "XDG_RUNTIME_DIR", "/run/gs",
+        "--ro-bind", shutil.which("Xwayland"), "/run/xwayland-real",
+        "--ro-bind", HERE / "xwayland-no-glamor", "/usr/bin/Xwayland",
+    ]
+    if backend == "wayland":
+        parent = Path(os.environ["XDG_RUNTIME_DIR"]) / os.environ["WAYLAND_DISPLAY"]
+        if not parent.is_socket():
+            raise RuntimeError(f"No desktop Wayland socket at {parent}")
+        cmd += ["--ro-bind", parent, "/run/gs/parent", "--setenv", "WAYLAND_DISPLAY", "parent"]
+        for node in Path("/dev/dri").glob("card*"):
+            cmd += ["--dev-bind", node, node]
+
+    # Let gamescope announce its own DISPLAY after Xwayland is ready.
+    # Connecting a readiness probe and closing it can terminate Xwayland.
+    cmd += ["--", "gamescope", "--backend", backend, "-W", "800", "-H", "600",
+            "-w", "800", "-h", "600", "-r", "60", "--", "sh", "-c",
+            'touch "/tmp/.X11-unix/ready$DISPLAY"; exec sleep infinity']
+    with (tmp / "gamescope.log").open("w") as log, service(
+            cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log) as gs:
+        for _ in range(300):
+            if gs.poll() is not None:
+                raise RuntimeError(f"gamescope exited during startup ({gs.returncode})")
+            for marker in x11.glob("ready:*"):
+                number = marker.name.removeprefix("ready:")
+                sock = x11 / ("X" + number)
+                if number.isdecimal() and not sock.is_symlink() and sock.is_socket():
+                    yield {f"/tmp/.X11-unix/{sock.name}": sock}, f":{number}"
+                    return
+            time.sleep(.05)
+        raise RuntimeError("Timed out waiting for gamescope's Xwayland socket")
 
 
 def report_failure(logs, debug):
@@ -110,7 +157,7 @@ def report_failure(logs, debug):
                 print(line[:500])
 
 
-def sandbox(tmp, label, command, env, mounts, dmabuf=False, debug=False):
+def sandbox(tmp, label, command, env, mounts, dmabuf=False, debug=False, timeout=30):
     # runsc bwrap in release-20261226.0 loses --host-uds=open when it
     # re-execs runsc. Use the rootless OCI path with an empty root instead.
     paths = {"/usr/lib64": "/usr/lib64", "/lib64": "/lib64",
@@ -141,7 +188,7 @@ def sandbox(tmp, label, command, env, mounts, dmabuf=False, debug=False):
         # A terminal opened with TIOCGPTPEER can return O_CLOEXEC in
         # F_GETFL. The Sentry copies it into F_SETFL to enable nonblocking
         # I/O and its seccomp filter kills it. These tests need no terminal.
-        result = subprocess.run([*runsc, *logging, "run", label], cwd=tmp, timeout=30,
+        result = subprocess.run([*runsc, *logging, "run", label], cwd=tmp, timeout=timeout,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT)
         code, output = result.returncode, result.stdout
@@ -239,15 +286,15 @@ def checks(tmp, args):
     venus_socket = tmp / "socket" / "venus"
     guest = dict(common, VTEST_SOCKET_NAME="/socket/venus")
 
-    def check(label, command, *, native=False, env=guest, mounts=None, dmabuf=args.dmabuf):
+    def check(label, command, *, native=False, env=guest, mounts=None, dmabuf=args.dmabuf, timeout=30):
         print(f"\n== {label}", flush=True)
         try:
             if native:
                 code = subprocess.run(command, env=dict(env, VTEST_SOCKET_NAME=str(venus_socket)),
-                                      timeout=30).returncode
+                                      timeout=timeout).returncode
             else:
                 code = sandbox(tmp, label, command, env, mounts or {"/socket": venus_socket.parent},
-                               dmabuf=dmabuf, debug=args.debug)
+                               dmabuf=dmabuf, debug=args.debug, timeout=timeout)
         except subprocess.TimeoutExpired:
             code = "timeout"
         print(f"{label}: " + (f"FAIL ({code})" if code else "PASS"), flush=True)
@@ -296,6 +343,17 @@ def checks(tmp, args):
                         failures.append(label + "-pixels")
                     elif passed:
                         print(f"{label}: verified changing pixels", flush=True)
+        if args.gamescope and not failures:
+            with gamescope(tmp, args.gamescope, args.lavapipe) as (mounts, name):
+                mounts["/socket"] = venus_socket.parent
+                env = dict(guest, DISPLAY=name, MESA_VK_WSI_DEBUG="sw")
+                cube = ["/usr/bin/vkcube", "--wsi", "xcb", "--width", "800", "--height", "600"]
+                if args.gamescope == "headless":
+                    cube += ["--c", "60"]
+                else:
+                    print("Focus the gamescope window. Space pauses or resumes the cube. "
+                          "Press Escape to finish within 2 minutes.", flush=True)
+                check("gvisor-gamescope-cube", cube, mounts=mounts, env=env, timeout=120)
     if failures:
         raise RuntimeError("Failed: " + ", ".join(failures))
 
@@ -306,6 +364,8 @@ def main():
                         help="test runsc startup first and show runtime logs on failure")
     parser.add_argument("--lavapipe", action="store_true", help="use a software Vulkan server")
     parser.add_argument("--display", action="store_true", help="also try 60 frames on private Xvfb")
+    parser.add_argument("--gamescope", nargs="?", const="wayland", choices=("wayland", "headless"),
+                        help="run an interactive Venus cube in nested gamescope (headless for 60 frames)")
     parser.add_argument("--dmabuf", action="store_true",
                         help="enable DMA-BUF import in a locally patched runsc")
     args = parser.parse_args()
@@ -314,6 +374,15 @@ def main():
     tools = ["runsc", "cc", "bwrap", "virgl_test_server"]
     if args.display:
         tools.extend(["Xvfb", "vkcube"])
+    if args.gamescope:
+        if not args.dmabuf:
+            parser.error("--gamescope requires --dmabuf")
+        if not os.access(HERE / "xwayland-no-glamor", os.X_OK):
+            parser.error("--gamescope needs the executable virtual-gpu/xwayland-no-glamor")
+        if args.gamescope == "wayland" and not (
+                os.environ.get("WAYLAND_DISPLAY") and os.environ.get("XDG_RUNTIME_DIR")):
+            parser.error("--gamescope needs a Wayland session")
+        tools.extend(["gamescope", "Xwayland", "vkcube"])
     for tool in tools:
         if not shutil.which(tool):
             parser.error(f"{tool} missing from PATH")

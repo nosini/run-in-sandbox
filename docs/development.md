@@ -115,9 +115,9 @@ The optional KVM microVM backend lives under `microvm/`:
 ## Venus under gVisor
 
 This standalone test runs a Vulkan client under rootless gVisor with systrap
-and no network. Only the render server in its own bubblewrap sandbox gets
-render nodes. The test runs bundled probes and vkcube. It is separate from
-`sandbox-game`.
+and no network. The render server and optional gamescope run in separate
+bubblewrap sandboxes with GPU access. The gVisor client has no GPU device
+nodes. The test runs bundled probes and vkcube separately from `sandbox-game`.
 
 On x86-64 openSUSE the build needs Go 1.27.4 or newer, gcc, patch and Python 3.
 The test needs bubblewrap, vulkan-headers, vulkan-devel, libvulkan_virtio and
@@ -140,6 +140,22 @@ alone. A fence can pass even when mapping a buffer fails, so the readback
 test checks every pixel of 32 alternating red and green images. The display
 test checks for changing pixels on a private Xvfb screen using XCB and CPU
 copies. It does not test Wayland, zero-copy presentation or game performance.
+
+For a visible cube in a Wayland session, install gamescope, Xwayland and
+vulkan-tools. With the same runtime, run
+
+```sh
+PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --gamescope
+```
+
+Focus the 800×600 window. Space should pause the cube and Space again
+should resume rotation. Press Escape within two minutes to finish. A pass
+means the client exited successfully. Check the image and input by eye.
+
+Only gamescope gets the desktop Wayland socket. Its private Xwayland runs
+with DRI3 disabled. The cube renders through Venus and copies frames over
+X11. For an automated 60-frame run without a desktop, use
+`--gamescope headless`. Both gamescope modes require `--dmabuf`.
 
 If runsc exits during startup, add `--debug`. This runs `/usr/bin/true` in
 gVisor first, without a display, renderer socket or DMA-BUF support. Failed
