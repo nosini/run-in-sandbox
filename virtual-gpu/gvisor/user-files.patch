@@ -1,0 +1,59 @@
+diff --git orig/pkg/sentry/fsimpl/gofer/gofer.go mod/pkg/sentry/fsimpl/gofer/gofer.go
+index 1cecb3b..1892c27 100644
+--- orig/pkg/sentry/fsimpl/gofer/gofer.go
++++ mod/pkg/sentry/fsimpl/gofer/gofer.go
+@@ -1784,0 +1785,8 @@ func (i *inode) updateSizeAndUnlockDataMuLocked(newSize uint64) {
++// hostGroups is set once, before any filesystem is mounted.
++var hostGroups bool
++
++// SetHostGroups leaves access through a group or an ACL to the host.
++func SetHostGroups(enabled bool) {
++	hostGroups = enabled
++}
++
+@@ -1786 +1794,8 @@ func (d *dentry) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes)
+-	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.inode.mode.Load()), nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()))
++	mode := linux.FileMode(d.inode.mode.Load())
++	if hostGroups {
++		// The Sentry doesn't know the host user's groups. With an ACL, the
++		// group bits are the most it grants to anyone. Pass on whatever they
++		// allow. The host checks when it opens or changes the file.
++		mode |= mode >> 3 & 7
++	}
++	return vfs.GenericCheckPermissions(creds, ats, mode, nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()))
+diff --git orig/runsc/boot/vfs.go mod/runsc/boot/vfs.go
+index 7894d41..c0f8041 100644
+--- orig/runsc/boot/vfs.go
++++ mod/runsc/boot/vfs.go
+@@ -106,0 +107 @@ func registerFilesystems(k *kernel.Kernel, info *containerInfo, rdmaSnapshot *rd
++	gofer.SetHostGroups(info.conf.UserFiles)
+diff --git orig/runsc/cmd/gofer.go mod/runsc/cmd/gofer.go
+index fb90f3a..20e2d9d 100644
+--- orig/runsc/cmd/gofer.go
++++ mod/runsc/cmd/gofer.go
+@@ -595,0 +596,6 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
++	// With --user-files the application writes to the root mount and can find
++	// other programs' sockets there. It may connect to those with a mount of
++	// their own.
++	rootFsgoferConf := *fsgoferConf
++	rootFsgoferConf.HostUDS = config.HostUDSNone
++
+@@ -619,0 +626,2 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
++			} else if conf.UserFiles && cfg.mountPath == "/" {
++				connConf = &rootFsgoferConf
+diff --git orig/runsc/config/config.go mod/runsc/config/config.go
+index 6e1b3e4..246f2ce 100644
+--- orig/runsc/config/config.go
++++ mod/runsc/config/config.go
+@@ -114,0 +115,5 @@ type Config struct {
++	// UserFiles is for an application that works on the host user's own files.
++	// It limits --host-uds to mounts other than the root, and leaves access
++	// through host groups and ACLs to the host.
++	UserFiles bool `flag:"user-files"`
++
+diff --git orig/runsc/config/flags.go mod/runsc/config/flags.go
+index 289c338..d7b4bc5 100644
+--- orig/runsc/config/flags.go
++++ mod/runsc/config/flags.go
+@@ -160,0 +161 @@ func RegisterFlags(flagSet *flag.FlagSet) {
++	flagSet.Bool("user-files", false, "for the user's own files as the root mount: refuse connections to host sockets lying in there, and leave access through groups and ACLs to the host.")

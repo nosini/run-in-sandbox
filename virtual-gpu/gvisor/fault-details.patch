@@ -1,0 +1,85 @@
+diff --git orig/pkg/sentry/arch/arch_amd64.go mod/pkg/sentry/arch/arch_amd64.go
+index ad68cf4..47ff532 100644
+--- orig/pkg/sentry/arch/arch_amd64.go
++++ mod/pkg/sentry/arch/arch_amd64.go
+@@ -108,0 +109 @@ type Context64 struct {
++	fault fault
+diff --git orig/pkg/sentry/arch/arch_x86.go mod/pkg/sentry/arch/arch_x86.go
+index 3aef3e4..699bb26 100644
+--- orig/pkg/sentry/arch/arch_x86.go
++++ mod/pkg/sentry/arch/arch_x86.go
+@@ -400 +400 @@ func New(arch Arch) *Context64 {
+-			State{
++			State: State{
+diff --git mod/pkg/sentry/arch/fault_amd64.go mod/pkg/sentry/arch/fault_amd64.go
+new file mode 100644
+index 0000000..bdc3b9c
+--- /dev/null
++++ mod/pkg/sentry/arch/fault_amd64.go
+@@ -0,0 +1,48 @@
++//go:build amd64
++// +build amd64
++
++package arch
++
++import (
++	"gvisor.dev/gvisor/pkg/abi/linux"
++	"gvisor.dev/gvisor/pkg/hostarch"
++)
++
++// fault is what Linux keeps in thread_struct about a thread's last fault, for
++// signal frames. Wine tells a page fault from other exceptions by it.
++type fault struct {
++	trapno uint64
++	err    uint64
++}
++
++// SetFault records the fault behind a synchronous signal. at is the access of
++// a page fault, and empty for any other fault.
++func (c *Context64) SetFault(sig linux.Signal, code int32, at hostarch.AccessType) {
++	c.fault = fault{}
++	switch {
++	case at.Any():
++		c.fault.trapno = 14  // X86_TRAP_PF
++		c.fault.err = 1 << 2 // X86_PF_USER
++		if sig == linux.SIGSEGV && code == linux.SEGV_ACCERR {
++			c.fault.err |= 1 << 0 // X86_PF_PROT
++		}
++		if at.Write {
++			c.fault.err |= 1 << 1 // X86_PF_WRITE
++		}
++		if at.Execute {
++			c.fault.err |= 1 << 4 // X86_PF_INSTR
++		}
++	case sig == linux.SIGSEGV:
++		c.fault.trapno = 13 // X86_TRAP_GP
++	case sig == linux.SIGILL:
++		c.fault.trapno = 6 // X86_TRAP_UD
++	case sig == linux.SIGBUS:
++		c.fault.trapno = 17 // X86_TRAP_AC
++	case sig == linux.SIGTRAP && code == linux.SI_KERNEL:
++		c.fault.trapno = 3 // X86_TRAP_BP
++	case sig == linux.SIGTRAP:
++		c.fault.trapno = 1 // X86_TRAP_DB
++	case sig == linux.SIGFPE && code != 1: // FPE_INTDIV is X86_TRAP_DE, 0
++		c.fault.trapno = 19 // X86_TRAP_XF
++	}
++}
+diff --git orig/pkg/sentry/arch/signal_amd64.go mod/pkg/sentry/arch/signal_amd64.go
+index bb8545d..aa3bd57 100644
+--- orig/pkg/sentry/arch/signal_amd64.go
++++ mod/pkg/sentry/arch/signal_amd64.go
+@@ -146,4 +146,3 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
+-	// TODO(gvisor.dev/issue/159): Set SignalContext64.Err, Trapno, and Cr2
+-	// based on the fault that caused the signal. For now, leave Err and
+-	// Trapno unset and assume CR2 == info.Addr() for SIGSEGVs and
+-	// SIGBUSes.
++	uc.MContext.Trapno = c.fault.trapno
++	uc.MContext.Err = c.fault.err
++	// Assume CR2 == info.Addr() for SIGSEGVs and SIGBUSes.
+diff --git orig/pkg/sentry/kernel/task_run.go mod/pkg/sentry/kernel/task_run.go
+index 12f51a8..6cc786b 100644
+--- orig/pkg/sentry/kernel/task_run.go
++++ mod/pkg/sentry/kernel/task_run.go
+@@ -375,0 +376 @@ func (app *runApp) execute(t *Task) taskRunState {
++			t.Arch().SetFault(sig, info.Code, at)

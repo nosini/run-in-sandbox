@@ -29,7 +29,7 @@ PY
 cp -R "$source_dir" src
 chmod -R u+w src
 cd src
-for name in venus-dmabuf safecopy-send; do
+for name in venus-dmabuf safecopy-send user-files fault-details; do
     patch -p1 --batch --fuzz=0 < "$here/$name.patch"
 done
 mkdir "$out/gvisor-bin"
