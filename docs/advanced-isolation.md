@@ -375,4 +375,6 @@ Key properties:
   Venus command-stream serialization overhead in `virgl_render_server` (roughly
   half of direct-GPU frame rate in heavy DX12 titles), so this mode is best
   suited for lighter-weight titles or launches where KVM and kernel-driver
-  isolation matter more than peak frame rate.
+  isolation matter more than peak frame rate. Games whose anti-cheat refuses
+  virtual machines, such as NIKKE, do not start. `--virtual-gpu` isolates the
+  graphics driver without one.
