@@ -115,8 +115,12 @@ def gamescope(tmp, backend, software):
         if not parent.is_socket():
             raise RuntimeError(f"No desktop Wayland socket at {parent}")
         cmd += ["--ro-bind", parent, "/run/gs/parent", "--setenv", "WAYLAND_DISPLAY", "parent"]
+    if not software:
+        # Gamescope needs primary node metadata for Vulkan device discovery
+        # even without a desktop. Bubblewrap's ordinary bind sets nodev.
         for node in Path("/dev/dri").glob("card*"):
-            cmd += ["--dev-bind", node, node]
+            if node.is_char_device():
+                cmd += ["--ro-bind", node, node]
 
     # Let gamescope announce its own DISPLAY after Xwayland is ready.
     # Connecting a readiness probe and closing it can terminate Xwayland.
@@ -154,9 +158,9 @@ def report_failure(logs, debug):
             errors = [line for line in lines[:split] if any(msg in line for msg in markers)]
             excerpt = errors[:8] + lines[split:]
         if excerpt:
-            print(f"--- {log.name} ---")
+            print(f"--- {log.name} ---", file=sys.stderr)
             for line in excerpt:
-                print(line[:500])
+                print(line[:500], file=sys.stderr)
 
 
 def run_client(command, tmp, timeout):
@@ -546,9 +550,12 @@ def main():
                 if log.name == "xvfb.log" and "Xvfb" not in str(exc):
                     continue
                 diagnostics = log.read_text(errors="replace").splitlines()
-                for line in diagnostics[-20:]:
-                    if "client context created" not in line and "VTEST_CLIENT_DISCONNECTED" not in line:
-                        print(line, flush=True)
+                lines = [line for line in diagnostics if "client context created" not in line
+                         and "VTEST_CLIENT_DISCONNECTED" not in line]
+                if lines:
+                    print(f"--- {log.name} ---", file=sys.stderr)
+                    for line in lines[-60:]:
+                        print(line, file=sys.stderr)
             raise SystemExit(str(exc)) from None
 
 
