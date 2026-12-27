@@ -125,6 +125,8 @@ virglrenderer-test-server. For `--display` add xorg-x11-server-Xvfb,
 vulkan-tools and libvulkan_lvp. Run as an ordinary user from the checkout.
 The build downloads pinned gVisor sources and Go dependencies and puts
 the test runtime in a new directory. Keep `gvisor-bin` beside `runsc`.
+The pinned module includes prebuilt parts, such as the systrap signal
+handler. Its checksum covers them but the build does not reproduce them.
 
 ```sh
 out="$(mktemp -d)/venus"
@@ -161,7 +163,9 @@ To compare the same client without gamescope, replace `--gamescope`
 with `--xwayland`. This opens a private 800×600 Xwayland window on the
 Wayland desktop. For a larger window add `--size 1920x1080` and give the
 game the same resolution. Xwayland uses shared memory (`-shm`) and has no GPU
-devices. Only the render server needs GPU access. There is no window
+devices. Only the render server needs GPU access. This Xwayland gets the
+desktop Wayland socket without restrictions, so a client that takes over
+Xwayland reaches the desktop. There is no window
 manager inside this window, so use a single-window game. Both display
 options require `--dmabuf`.
 
@@ -175,20 +179,42 @@ with stock runsc. Expect a failed readback with `vkMapMemory` returning
 
 The patch adds `--venus-dmabuf` for systrap with `--host-uds=open`.
 It affects **every reachable host Unix socket**. Only expose trusted
-peers. A buffer can reach the host driver's mapping code and the Sentry
-can map its pages for system call copies. The patch checks the DMA-BUF
-filesystem type and size, accepts shared non-executable mappings from
-offset zero, and provides no device ioctl forwarding. It assumes coherent
-memory. Checkpointing imported buffers is unsupported. Keep this build
-for tests with trusted programs.
+peers. From those sockets the client accepts DMA-BUFs, memfds and other
+regular files on tmpfs, and eventfds. The kernel gives other anonymous
+descriptors such as timerfds the same device number, so they pass as
+eventfds. The patch makes them non-blocking, since a blocking read would
+hang the Sentry. Devices, sockets, pipes, directories and files on disk are
+refused.
+
+A buffer can reach the host driver's mapping code and the Sentry can map
+its pages for system call copies. The patch checks the DMA-BUF filesystem
+type and size, accepts shared non-executable mappings that start at offset
+zero, and provides no device ioctl forwarding. After unmapping or faulting
+part of such a mapping, the host can see mappings at other offsets inside
+the buffer. Children do not inherit the mappings by default, but a client
+can change that. It assumes coherent memory. Checkpointing imported buffers
+is unsupported.
 
 A second patch, `safecopy-send.patch`, speeds up large socket writes from
 such buffers. The Sentry copies device memory before sending it. Without
 the patch it copies the whole unsent rest of a frame for every part the
 socket accepts, so the cost grows with the square of the frame size. The
-patch copies and sends at most 64 KiB at a time. It applies to all stream
-Unix sockets, also without `--venus-dmabuf`, and leaves writes from
-ordinary memory and writes that pass descriptors unchanged.
+patch copies and sends at most 64 KiB at a time and releases the client's
+memory map lock in between. It applies to all stream Unix sockets, also
+without `--venus-dmabuf`, and to writes from mapped host files as well as
+device memory. Each piece carries the client's credentials when the receiver
+asks for them, and descriptors go with the first. Another writer's data can
+land between pieces. Writes from ordinary memory are unchanged.
+
+Keep this build for tests with trusted programs. Before it can run untrusted
+games it needs at least:
+
+- a restricted Wayland connection for the window, as `sandbox-game` sets up
+- seccomp, Landlock and limits on clients, processes and memory for the
+  render server, and seccomp and limits for the X server
+- memory and process limits for gVisor, which runs with `--ignore-cgroups`,
+  and a separate user ID
+- a way to get gVisor security updates, since the source is pinned and patched
 
 ### A native Linux game under gVisor
 
@@ -215,6 +241,8 @@ Only its socket is mounted for audio. The probe never falls back to the
 desktop's Pulse or PipeWire socket. SDL and OpenAL use Pulse with shared
 memory disabled. A relay inside gVisor forwards the byte stream because
 the rootless Sentry refuses to send the client's credentials to the host.
+The relay and the shared memory setting are not restrictions: the game can
+connect to the `sandbox-pulse` socket itself.
 
 ### Timing Venus and X11 separately
 
