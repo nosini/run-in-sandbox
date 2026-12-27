@@ -10104,6 +10104,51 @@ time.sleep(600)
                                       "--x11-backend=satellite", "--proton=" + str(proton))
         self.assertNotIn("/dev/dri/renderD128", sat_args)
 
+    def test_systemd_backend_says_what_draws_without_render_node_copies(self):
+        # Without the administrator's copies the game draws on the CPU; with
+        # the virtualized GPU it has no use for them, only gamescope does.
+        self.venus_stub()
+        scripts = self.base / "no-copies"
+        scripts.mkdir()
+        for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock", "sandbox-attach"):
+            shutil.copy2(repo_path(name), scripts / name)
+        (scripts / "virtual-gpu").mkdir()
+        shutil.copy2(self.no_glamor, scripts / "virtual-gpu/xwayland-no-glamor")
+        (scripts / "sandbox-uid").write_text(
+            '#!/usr/bin/python3\n'
+            'import os, sys\n'
+            'if sys.argv[1] == "managed-launch":\n'
+            '    command = sys.argv[sys.argv.index("--") + 1:]\n'
+            '    os.execvp(command[0], command)\n')
+        (scripts / "sandbox-uid").chmod(0o755)
+        source = repo_path("sandbox-game").read_text()
+        for old, new in (
+                ('VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"',
+                 f'VIRTIO_ICD="{self.virtio_icd}"'),
+                ('for device in /dev/dri/renderD*; do\n            [ ! -c "$device" ] || '
+                 'DEVICE_ARGS+=( --dev-bind "$device" "$device" )\n        done',
+                 'DEVICE_ARGS+=( --dev-bind /dev/dri/renderD128 /dev/dri/renderD128 )'),
+                ('RENDER_COPIES="/run/sandboxgame/render/$(id -u)"',
+                 f'RENDER_COPIES="{self.base}/no-render-copies"')):
+            self.assertEqual(source.count(old), 1, old)
+            source = source.replace(old, new)
+        self.sandbox_game = scripts / "sandbox-game"
+        self.sandbox_game.write_text(source)
+        self.sandbox_game.chmod(0o755)
+        self.recorded_args()                # its stand-ins for bwrap and gamescope
+        self.env["SANDBOX_SEPARATE_UID"] = "systemd"
+        self.addCleanup(self.env.pop, "SANDBOX_SEPARATE_UID", None)
+        for options, drawing in (((), "the game draws"),
+                                 (("--virtual-gpu",), "the private display server draws"),
+                                 (("--virtual-gpu", "--wayland"), None)):
+            with self.subTest(options=options):
+                result = self.cli(*options, self.game, "/bin/true")
+                self.assertNotIn("/dev/dri/renderD128", json.loads(result.stdout))
+                if drawing:
+                    self.assertIn(f"so {drawing} without the GPU", result.stderr)
+                else:
+                    self.assertNotIn("without the GPU", result.stderr)
+
     def test_virtualized_gpu_with_discord_full(self):
         # Combining --virtual-gpu with --discord full grants inner-domain
         # --unix-connect for both /run/sandbox-venus/venus.sock and
