@@ -207,6 +207,41 @@ desktop's Pulse or PipeWire socket. SDL and OpenAL use Pulse with shared
 memory disabled. A relay inside gVisor forwards the byte stream because
 the rootless Sentry refuses to send the client's credentials to the host.
 
+### Comparing SuperTuxKart race FPS
+
+Install the openSUSE `supertuxkart` package and use the patched runsc
+built above. Run this from a Wayland session with the desktop idle.
+
+```sh
+PATH="$out:$PATH" virtual-gpu/stk-benchmark.py --runs 3
+```
+
+Each mode runs a warm-up followed by three measured races. The order
+rotates each round. The race uses Lighthouse at 800×600 with two karts,
+seed 1, Vulkan, sound off and Mesa's shader disk cache disabled. Leave
+the windows open until they close themselves. The script prints the
+median and range of the game's average FPS. The printed results folder
+contains one log per race and `results.csv`. Round zero is the warm-up.
+A failed mode drops out of later rounds and the script exits nonzero.
+
+- `direct` and `venus` use minimal bwrap test environments. The former
+  exposes the render nodes. The latter uses a private vtest server.
+- `gvisor` uses that same server setup with the patched Sentry. These
+  three modes use private Xwayland windows with software presentation.
+  The percentage compares gVisor with bwrap running Venus. It includes
+  differences in filesystem and syscall handling. The race excludes
+  launch time and measures rendered frames, not monitor refreshes.
+- `microvm` needs the installed [microVM backend](advanced-isolation.md).
+  It creates a capture under `~/game-sandboxes` named after the results
+  folder. Its guest uses virtio-gpu, Sommelier, Xwayland and the launcher's
+  default CPU and RAM allocation. Treat this as a separate configuration.
+
+Use `--modes direct venus gvisor` to skip the VM. For a software-only
+smoke test use `--lavapipe --runs 1`. This skips the VM and needs
+`/dev/udmabuf`. Check the printed GPU names before comparing results.
+
+### Running an individual race
+
 For a repeatable Vulkan test with the openSUSE `supertuxkart` package,
 run a short automatically driven race.
 

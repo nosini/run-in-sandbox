@@ -412,6 +412,22 @@ def sample_game(path, done, rootful, d3d11=False):
     return changes >= 3
 
 
+@contextlib.contextmanager
+def venus_server(tmp, software):
+    venus_socket = tmp / "socket" / "venus"
+    with (tmp / "server.log").open("w") as log, service(renderer(tmp, software),
+                                                        stdout=log, stderr=log) as server:
+        for _ in range(100):
+            if venus_socket.is_socket():
+                break
+            if server.poll() is not None:
+                raise RuntimeError("vtest server exited")
+            time.sleep(.05)
+        else:
+            raise RuntimeError("Timed out waiting for vtest socket")
+        yield
+
+
 def checks(tmp, args):
     failures = []
     if args.dmabuf and args.lavapipe:
@@ -439,16 +455,7 @@ def checks(tmp, args):
             failures.append(label)
         return not code
 
-    with (tmp / "server.log").open("w") as log, service(renderer(tmp, args.lavapipe),
-                                                        stdout=log, stderr=log) as server:
-        for _ in range(100):
-            if venus_socket.is_socket():
-                break
-            if server.poll() is not None:
-                raise RuntimeError("vtest server exited")
-            time.sleep(.05)
-        else:
-            raise RuntimeError("Timed out waiting for vtest socket")
+    with venus_server(tmp, args.lavapipe):
         if not check("native-fence", [tmp / "fence"], native=True) or not check(
                 "native-readback", [tmp / "readback"], native=True):
             raise RuntimeError("Native Venus failed. Cannot evaluate gVisor.")
