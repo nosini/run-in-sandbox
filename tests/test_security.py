@@ -12175,6 +12175,37 @@ class SeparateUidTests(unittest.TestCase):
                 self.assert_gone(int(said[1]))
                 self.assertEqual(proc.stdout.read(), "", "the sandbox started")
 
+    def test_a_launch_killed_while_it_hands_files_over_leaves_them_ours(self):
+        # What it had already given the sandbox's user, without the entries
+        # that let us in as well, no later launch would have looked at again.
+        bindir = self.venus_stub()
+        setfacl = bindir / "setfacl"
+        home = self.home / "game-sandboxes/cut-short/home"
+        home.mkdir(parents=True)
+        # The first launch hands everything over, a later one what is new.
+        for name in ("there-before", "moved-in"):
+            with self.subTest(name=name):
+                source = self.base / name
+                source.write_text("ours")
+                source.chmod(0o600)
+                moved = home / name
+                source.rename(moved)
+                # What sandbox-uid runs; the launcher has uses for it too.
+                setfacl.write_text('#!/bin/sh\n'
+                                   'case " $* " in *" u:0:rwX,"*) kill -9 $PPID; exit 1 ;; esac\n'
+                                   'exec /usr/bin/setfacl "$@"\n')
+                setfacl.chmod(0o755)
+                result = self.cli("--headless", "--name", "cut-short", self.game, "/bin/true",
+                                  check=False)
+                self.assertNotEqual(result.returncode, 0)
+                moved.write_text("still ours")
+                setfacl.unlink()
+                self.cli("--headless", "--name", "cut-short", self.game,
+                         "/bin/sh", "-c", f'echo theirs >> "$HOME/{name}"')
+                self.assertEqual(moved.stat().st_uid, self.sandbox_uid("cut-short"))
+                self.assertEqual(moved.read_text(), "still ourstheirs\n")
+                moved.write_text("ours again")
+
     save_prefs = SecurityTests.save_prefs
     launch_marked = SecurityTests.launch_marked
     renpy_windows_release = SecurityTests.renpy_windows_release

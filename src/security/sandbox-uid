@@ -556,7 +556,11 @@ def own(cap, srcs, uid, gid, user):
     """The capture's writable folders become the sandbox user's, and are
     shared with you: in full the first time, and again whenever HANDED_OVER is
     gone; otherwise only what has become yours since -- a file you moved in,
-    which has no ACL of its own."""
+    which has no ACL of its own.
+
+    All of it is shared before any of it changes owner. A launch may be killed
+    at any point here: what is still yours then, the next one finds, and what
+    is not has its ACL entries."""
     cap = os.path.realpath(cap)
     stamp = os.path.join(cap, HANDED_OVER)
     whole = not os.path.exists(stamp)
@@ -572,20 +576,22 @@ def own(cap, srcs, uid, gid, user):
             fail(f"{real} belongs to a uid this sandbox does not have; to give the "
                  f"capture back to you, as root: chown -R {user}: {cap}")
         if st.st_uid == 0:
-            os.lchown(real, uid, gid)
             given.append(real)
         shared.append(real)
         if stat.S_ISDIR(st.st_mode):
-            hand_over(real, st.st_dev, uid, gid, given)
+            find_yours(real, st.st_dev, given)
     if whole:
         share(shared, uid, recurse=True)
+    else:
+        share(given, uid)
+    for path in given:
+        os.lchown(path, uid, gid)
+    if whole:
         os.close(os.open(stamp, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o644))
         try:
             os.unlink(os.path.join(cap, OLD_HANDED_OVER))
         except FileNotFoundError:
             pass
-    else:
-        share(given, uid)
 
 
 def share(paths, uid, recurse=False):
@@ -893,10 +899,9 @@ def keep_shared(rw, uid, gid):
     os._exit(0)
 
 
-def hand_over(top, dev, uid, gid, given):
-    """Everything under TOP that is yours (outer 0) -- never a stranger's,
-    nor anything mounted there -- becomes the sandbox user's, and is added
-    to GIVEN."""
+def find_yours(top, dev, found):
+    """Adds to FOUND everything under TOP that is yours (outer 0) -- never a
+    stranger's, nor anything mounted there."""
     todo = [top]
     while todo:
         try:
@@ -909,8 +914,7 @@ def hand_over(top, dev, uid, gid, given):
             if st.st_dev != dev:
                 continue
             if st.st_uid == 0:
-                os.lchown(e.path, uid, gid)
-                given.append(e.path)
+                found.append(e.path)
             if stat.S_ISDIR(st.st_mode):
                 todo.append(e.path)
 
