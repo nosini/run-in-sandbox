@@ -6170,7 +6170,12 @@ fi
 # every sandbox user is in, with an ACL entry their owner may add. The X socket
 # is different: it outlives the game in a folder open to everyone, so it is
 # granted to this sandbox's uid alone, and only while the game runs.
+#
+# Under either backend sandbox-uid ends with this shell, also when that is
+# gone before sandbox-uid runs. With the virtualized GPU it is the render
+# server's wrapper that does, and sandbox-uid ends with the wrapper.
 UID_WRAP=()
+UID_PARENT=( --parent "$$" ); [ "$VENUS" = 0 ] || UID_PARENT=()
 if [ "$SEPARATE_UID" = 1 ]; then
     UIDHELPER="$(helper sandbox-uid)"
     [ -n "$UIDHELPER" ] || { echo "sandbox-uid not found; run install.sh" >&2; exit 1; }
@@ -6194,7 +6199,7 @@ if [ "$SEPARATE_UID" = 1 ]; then
         echo "sandbox-game: warning: no playback-only sound server, so no sound under SANDBOX_SEPARATE_UID" >&2
         echo "                       ($PULSE_HINT)" >&2
     fi
-    UID_WRAP=( "$(command -v python3)" -I "$UIDHELPER" launch "$CAP" -- )
+    UID_WRAP=( "$(command -v python3)" -I "$UIDHELPER" launch "$CAP" "${UID_PARENT[@]}" -- )
     RECLAIMED=0                       # handed over again at launch
 # SANDBOX_SEPARATE_UID=systemd: a transient uid of systemd-nsresourced's (see
 # sandbox-uid). The sockets, the virtualized GPU's render server's too, need no
@@ -6272,7 +6277,7 @@ elif [ "$SEPARATE_UID" = systemd ]; then
     fi
     # Through env -i: the phases of managed-launch, timed (see SANDBOX_GAME_TRACE).
     UID_WRAP=( ${SANDBOX_GAME_TRACE:+SANDBOX_GAME_TRACE=1}
-               "$(command -v python3)" -I "$UIDHELPER" managed-launch "$CAP" "${MANAGED_NET[@]}" -- )
+               "$(command -v python3)" -I "$UIDHELPER" managed-launch "$CAP" "${UID_PARENT[@]}" "${MANAGED_NET[@]}" -- )
 fi
 
 # ---- the virtualized GPU's render server ------------------------------------
@@ -6359,19 +6364,21 @@ if [ "$VENUS" = 1 ]; then
     VENUS_SERVER_BWRAP+=( --chdir / )
     python3 -I - "$VENUS_DIR/server.json" "$VENUS_HOST_SOCK" /run/venus-sock/venus.sock \
         /run/venus-cache "$CAP/venus-server.log" "$(command -v bwrap)" "$VENUS_SERVER_EXEC" \
-        "$VENUS_ACL" "$VENUS_SECCOMP_BPF" "${#VENUS_SERVER_BWRAP[@]}" \
+        "$VENUS_ACL" "$VENUS_SECCOMP_BPF" "$$" "${#VENUS_SERVER_BWRAP[@]}" \
         "${VENUS_SERVER_BWRAP[@]}" "${VENUS_RULES[@]}" 18>&- <<'PY'
 import json, os, sys
-path, sock, server_sock, server_cache, log, bwrap, server_exec, acl, seccomp_bpf, n = sys.argv[1:11]
+(path, sock, server_sock, server_cache, log, bwrap, server_exec, acl, seccomp_bpf,
+ launcher, n) = sys.argv[1:12]
 n = int(n)
-bwrap_args = sys.argv[11:11 + n]
-rules = sys.argv[11 + n:]
+bwrap_args = sys.argv[12:12 + n]
+rules = sys.argv[12 + n:]
 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as stream:
     json.dump({"socket": sock, "server_socket": server_sock,
                "server_cache": server_cache, "log": log, "bwrap": bwrap,
                "bwrap_args": bwrap_args, "server_exec": server_exec,
-               "acl": acl, "seccomp_bpf": seccomp_bpf, "rules": rules}, stream)
+               "acl": acl, "seccomp_bpf": seccomp_bpf, "rules": rules,
+               "launcher": int(launcher)}, stream)
 PY
     cat > "$VENUS_DIR/server.py" 18>&- <<'PY'
 #!/usr/bin/python3 -I
@@ -6629,7 +6636,9 @@ def supervise(bwrap, server, launcher, log):
 
 def main():
     config = json.loads((Path(__file__).resolve().parent / "server.json").read_text())
-    launcher = os.getppid()
+    # Named, not asked for: one that died while systemd-run or Python was still
+    # starting has left us another parent by now.
+    launcher = config["launcher"]
     die_with(launcher)
     for sig in HANDLED_SIGNALS:
         signal.signal(sig, on_signal)
@@ -6764,6 +6773,16 @@ if [ "${#UID_WRAP[@]}" -gt 0 ]; then
     [ -z "${PATH:-}" ] || UID_ENV+=( "PATH=$PATH" )
     [ -z "${XDG_RUNTIME_DIR:-}" ] || UID_ENV+=( "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" )
 fi
+# bwrap's --die-with-parent takes whichever parent it has for the one to stay
+# with. Should this shell be gone before bwrap runs -- killed while systemd-run
+# was still making the scope -- nothing starts: the kernel's signal is set
+# first, and then the parent looked at. sandbox-uid and the render server's
+# wrapper see to it themselves.
+PARENT_WRAP=()
+if [ "${#UID_WRAP[@]}" = 0 ] && [ "$VENUS" = 0 ]; then
+    ! command -v setpriv >/dev/null || PARENT_WRAP=( setpriv --pdeathsig KILL )
+    PARENT_WRAP+=( /bin/sh -c '[ "$PPID" = "$0" ] || exit 1; exec "$@"' "$$" )
+fi
 # In two-domain launches (OUTER_DISPLAY=1), user --env variables are applied in
 # INNER_DISPLAY_ENV after gamescope/satellite so per-game loader/layer/WSI
 # settings never reach the outer display domain (which holds direct GPU and
@@ -6774,7 +6793,7 @@ BWRAP_ENV_ARGS=()
 # gVisor's kernel, and the filter refuses the display server any.
 NO_USERNS=( --disable-userns )
 [ "$GVISOR" = 0 ] || NO_USERNS=()
-BWRAP=( "${SCOPE[@]}" ${VENUS_LAUNCH[@]+"${VENUS_LAUNCH[@]}"} env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwrap)"
+BWRAP=( "${SCOPE[@]}" ${VENUS_LAUNCH[@]+"${VENUS_LAUNCH[@]}"} "${PARENT_WRAP[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwrap)"
     --unshare-all --unshare-user ${NO_USERNS[@]+"${NO_USERNS[@]}"} --seccomp 9
     --die-with-parent --new-session
     "${BASE_ENV[@]}"

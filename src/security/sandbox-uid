@@ -53,7 +53,9 @@ Commands:
   sandbox-uid index CAP            print CAP's index, allocating it once
   sandbox-uid ids CAP              print "UID CLIENTS_GID" on the host,
                                    allocating CAP's index once
-  sandbox-uid launch CAP -- BWRAP...
+  sandbox-uid launch CAP [--parent PID] -- BWRAP...
+                                   ends with PID, which must be its parent
+                                   (default: whichever that is)
   sandbox-uid run CAP -- CMD...    CMD as outer root: owner of your files and
                                    the sandbox's alike (like `podman unshare`);
                                    only for a CAP that has an index (one of
@@ -66,7 +68,7 @@ Commands:
                                    answer
   sandbox-uid managed-adopt CAP    make CAP's overlay readable to the kernel's
                                    overlayfs (once, on switching to systemd)
-  sandbox-uid managed-launch CAP [--net SPEC] -- BWRAP...
+  sandbox-uid managed-launch CAP [--parent PID] [--net SPEC] -- BWRAP...
                                    SPEC: sandbox-game's network rules (see
                                    NET_HELPER there), as JSON
   sandbox-uid managed-owns CAP PID  whether PID is the outer bwrap of CAP's
@@ -167,6 +169,17 @@ def exec_bwrap(argv, bwrap=None):
     bwrap = bwrap or resolve_executable(argv[0])
     reset_exec_signals()
     os.execve(bwrap, without_gone_devices(argv), {})
+
+
+def end_with(parent):
+    """SIGKILL for this process when PARENT, its parent, dies. bwrap's
+    --die-with-parent sees to that only from its own start: a parent already
+    gone by then goes unnoticed, and the game would run on with nothing above
+    it -- no launcher to clean up after it, no render server. The kernel
+    forgets the signal at every change of uid or gid."""
+    check(libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0), "PR_SET_PDEATHSIG")
+    if os.getppid() != parent:              # it died before this
+        sys.exit(1)
 
 
 def option_index(argv, option):
@@ -543,7 +556,11 @@ def own(cap, srcs, uid, gid, user):
     """The capture's writable folders become the sandbox user's, and are
     shared with you: in full the first time, and again whenever HANDED_OVER is
     gone; otherwise only what has become yours since -- a file you moved in,
-    which has no ACL of its own."""
+    which has no ACL of its own.
+
+    All of it is shared before any of it changes owner. A launch may be killed
+    at any point here: what is still yours then, the next one finds, and what
+    is not has its ACL entries."""
     cap = os.path.realpath(cap)
     stamp = os.path.join(cap, HANDED_OVER)
     whole = not os.path.exists(stamp)
@@ -559,20 +576,22 @@ def own(cap, srcs, uid, gid, user):
             fail(f"{real} belongs to a uid this sandbox does not have; to give the "
                  f"capture back to you, as root: chown -R {user}: {cap}")
         if st.st_uid == 0:
-            os.lchown(real, uid, gid)
             given.append(real)
         shared.append(real)
         if stat.S_ISDIR(st.st_mode):
-            hand_over(real, st.st_dev, uid, gid, given)
+            find_yours(real, st.st_dev, given)
     if whole:
         share(shared, uid, recurse=True)
+    else:
+        share(given, uid)
+    for path in given:
+        os.lchown(path, uid, gid)
+    if whole:
         os.close(os.open(stamp, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o644))
         try:
             os.unlink(os.path.join(cap, OLD_HANDED_OVER))
         except FileNotFoundError:
             pass
-    else:
-        share(given, uid)
 
 
 def share(paths, uid, recurse=False):
@@ -880,10 +899,9 @@ def keep_shared(rw, uid, gid):
     os._exit(0)
 
 
-def hand_over(top, dev, uid, gid, given):
-    """Everything under TOP that is yours (outer 0) -- never a stranger's,
-    nor anything mounted there -- becomes the sandbox user's, and is added
-    to GIVEN."""
+def find_yours(top, dev, found):
+    """Adds to FOUND everything under TOP that is yours (outer 0) -- never a
+    stranger's, nor anything mounted there."""
     todo = [top]
     while todo:
         try:
@@ -896,8 +914,7 @@ def hand_over(top, dev, uid, gid, given):
             if st.st_dev != dev:
                 continue
             if st.st_uid == 0:
-                os.lchown(e.path, uid, gid)
-                given.append(e.path)
+                found.append(e.path)
             if stat.S_ISDIR(st.st_mode):
                 todo.append(e.path)
 
@@ -1124,6 +1141,7 @@ def inside_launch(cap, argv):
     os.setgroups(groups)
     os.setgid(g_gid)
     os.setuid(g_uid)                        # drops every capability with root
+    end_with(lay["parent"])                 # again, under the new uid
     relay_output(g_uid)
     # What it makes is then open to its group, and so to you (see share()).
     os.umask(0o002)
@@ -1918,18 +1936,8 @@ def managed_network(net):
             fail("could not apply the sandbox's network rules")
 
 
-def end_with(parent):
-    """SIGKILL for this process when PARENT, its parent, dies. bwrap's
-    --die-with-parent sees to that only from its own start: a parent already
-    gone by then goes unnoticed, and the game would run on with nothing above
-    it -- no launcher to clean up after it, no render server."""
-    check(libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0), "PR_SET_PDEATHSIG")
-    if os.getppid() != parent:              # it died before this
-        sys.exit(1)
-
-
 def managed_launch(cap, argv, net=None):
-    parent = os.getppid()
+    parent = os.getppid()                   # main() has seen to it so far
     if why := managed_identity_error():
         fail(why)
     me, my_gid = os.getuid(), os.getgid()
@@ -2012,7 +2020,7 @@ def managed_launch(cap, argv, net=None):
     os.setgroups([])
     os.setresgid(0, 0, 0)
     os.setresuid(0, 0, 0)
-    end_with(parent)                        # only now: a new uid clears it
+    end_with(parent)                        # again, under the new uid
     unshare(CLONE_NEWNS)
     mount(None, "/", None, MS_REC | MS_PRIVATE)
     place(delegated)
@@ -2306,6 +2314,18 @@ def managed_enter(pid, argv):
         fail(f"cannot enter the sandbox of process {pid}: {e}")
 
 
+def launch_parent(rest):
+    """The process a launch ends with (see end_with()), and what follows its
+    --parent PID. sandbox-game names it: one that died while systemd-run or
+    Python was still starting has left us another by now."""
+    parent = os.getppid()
+    if rest[:1] == ["--parent"] and len(rest) > 1:
+        if not valid_pid(rest[1]):
+            fail(f"invalid process id: {rest[1]}")
+        parent, rest = int(rest[1]), rest[2:]
+    return parent, rest
+
+
 def main():
     occupy_stdio()
     args = sys.argv[1:]
@@ -2333,6 +2353,9 @@ def main():
         return
     if len(args) >= 2 and args[0] in ("managed-adopt", "managed-launch"):
         cap, rest, net = args[1], args[2:], None
+        if args[0] == "managed-launch":
+            parent, rest = launch_parent(rest)
+            end_with(parent)
         if args[0] == "managed-launch" and rest[:1] == ["--net"] and len(rest) > 1:
             net, rest = json.loads(rest[1]), rest[2:]
         if rest[:1] == ["--"]:
@@ -2346,6 +2369,9 @@ def main():
     if len(args) < 2:
         fail(__doc__.split("Commands:")[1])
     cmd, cap, rest = args[0], args[1], args[2:]
+    if cmd == "launch":
+        parent, rest = launch_parent(rest)
+        end_with(parent)
     if rest[:1] == ["--"]:
         rest = rest[1:]
     if cmd not in ("index", "ids", "run", "launch", "share", "forget"):
@@ -2410,7 +2436,8 @@ def main():
     # sandbox's uid, only one with that capability there may look into it --
     # in yours, root alone. This way the output relay (forked after that)
     # stays open to you, as bwrap and the rest of the sandbox are.
-    os.environ["SANDBOX_UID_LAYOUT"] = json.dumps({**lay, "outer_uid": uid, "outer_gid": gid})
+    os.environ["SANDBOX_UID_LAYOUT"] = json.dumps({**lay, "outer_uid": uid, "outer_gid": gid,
+                                                   "parent": parent})
     reset_exec_signals()
     os.execv(sys.executable, [sys.executable, "-I", os.path.realpath(__file__),
                               "--inside", cap, "--", *rest])

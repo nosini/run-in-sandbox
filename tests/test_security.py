@@ -7,6 +7,7 @@ recorders for display policy checks, without opening a game window.
 import contextlib
 import ctypes
 import errno
+import fcntl
 import glob
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -1006,6 +1007,11 @@ def command_line(pid):
         return Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return b""
+
+
+def cmdline(process):
+    """The words of a process's command line, PROCESS its folder in /proc."""
+    return command_line(process.name).decode(errors="replace").split("\0")[:-1]
 
 
 class SecurityTests(unittest.TestCase):
@@ -10112,6 +10118,159 @@ time.sleep(600)
                                       "--x11-backend=satellite", "--proton=" + str(proton))
         self.assertNotIn("/dev/dri/renderD128", sat_args)
 
+    def test_systemd_backend_says_what_draws_without_render_node_copies(self):
+        # Without the administrator's copies the game draws on the CPU; with
+        # the virtualized GPU it has no use for them, only gamescope does.
+        self.venus_stub()
+        scripts = self.base / "no-copies"
+        scripts.mkdir()
+        for name in ("sandbox-game-lib", "sandbox-seccomp", "sandbox-landlock", "sandbox-attach"):
+            shutil.copy2(repo_path(name), scripts / name)
+        (scripts / "virtual-gpu").mkdir()
+        shutil.copy2(self.no_glamor, scripts / "virtual-gpu/xwayland-no-glamor")
+        (scripts / "sandbox-uid").write_text(
+            '#!/usr/bin/python3\n'
+            'import os, sys\n'
+            'if sys.argv[1] == "managed-launch":\n'
+            '    command = sys.argv[sys.argv.index("--") + 1:]\n'
+            '    os.execvp(command[0], command)\n')
+        (scripts / "sandbox-uid").chmod(0o755)
+        source = repo_path("sandbox-game").read_text()
+        for old, new in (
+                ('VIRTIO_ICD="/usr/share/vulkan/icd.d/virtio_icd.$(uname -m).json"',
+                 f'VIRTIO_ICD="{self.virtio_icd}"'),
+                ('for device in /dev/dri/renderD*; do\n            [ ! -c "$device" ] || '
+                 'DEVICE_ARGS+=( --dev-bind "$device" "$device" )\n        done',
+                 'DEVICE_ARGS+=( --dev-bind /dev/dri/renderD128 /dev/dri/renderD128 )'),
+                ('RENDER_COPIES="/run/sandboxgame/render/$(id -u)"',
+                 f'RENDER_COPIES="{self.base}/no-render-copies"')):
+            self.assertEqual(source.count(old), 1, old)
+            source = source.replace(old, new)
+        self.sandbox_game = scripts / "sandbox-game"
+        self.sandbox_game.write_text(source)
+        self.sandbox_game.chmod(0o755)
+        self.recorded_args()                # its stand-ins for bwrap and gamescope
+        self.env["SANDBOX_SEPARATE_UID"] = "systemd"
+        self.addCleanup(self.env.pop, "SANDBOX_SEPARATE_UID", None)
+        for options, drawing in (((), "the game draws"),
+                                 (("--virtual-gpu",), "the private display server draws"),
+                                 (("--virtual-gpu", "--wayland"), None)):
+            with self.subTest(options=options):
+                result = self.cli(*options, self.game, "/bin/true")
+                self.assertNotIn("/dev/dri/renderD128", json.loads(result.stdout))
+                if drawing:
+                    self.assertIn(f"so {drawing} without the GPU", result.stderr)
+                else:
+                    self.assertNotIn("without the GPU", result.stderr)
+
+    def running_uid(self, *command):
+        """The host uid of the one process whose command line is COMMAND, once
+        there is one: a script may still be on its way to it."""
+        deadline = time.monotonic() + 5
+        while True:
+            for p in Path("/proc").glob("[0-9]*"):
+                try:
+                    if cmdline(p) == list(command):
+                        return p.stat().st_uid
+                except OSError:
+                    continue
+            if time.monotonic() > deadline:
+                self.fail(f"no process {command}")
+            time.sleep(0.05)
+
+    def bwrap_stand_in(self, bindir):
+        """A bwrap that says "ready" and its pid where the sandbox's would
+        start, and then sleeps: unlike bwrap, it never ends with its parent
+        by itself. The render server's is the real one. Returns the command
+        it becomes."""
+        length = f"30.{os.getpid()}"
+        bwrap = bindir / "bwrap"
+        bwrap.write_text(
+            '#!/bin/sh\n'
+            'case " $* " in\n'
+            '    *" /run/venus-sock "*) ;;\n'
+            f'    *" --die-with-parent "*) echo ready $$; exec /usr/bin/sleep {length} ;;\n'
+            'esac\n'
+            'exec /usr/bin/bwrap "$@"\n')
+        bwrap.chmod(0o755)
+        return "/usr/bin/sleep", length
+
+    def start_launch(self, name, *options):
+        proc = subprocess.Popen(
+            [str(self.sandbox_game), "--headless", "--name", name, *options,
+             str(self.game), "/bin/true"],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def assert_gone(self, pid):
+        deadline = time.monotonic() + 8
+        while cmdline(Path(f"/proc/{pid}")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        left = cmdline(Path(f"/proc/{pid}"))
+        if left:
+            os.kill(pid, signal.SIGKILL)
+        self.assertEqual(left, [], "it outlived its parent")
+
+    def test_sandbox_ends_with_a_parent_killed_before_bwrap_starts(self):
+        # bwrap's --die-with-parent takes a parent that is already gone for
+        # the one to stay with, and a change to the sandbox's own uid clears a
+        # parent-death signal set before it.
+        command = self.bwrap_stand_in(self.venus_stub())
+        for victim, options in (("launcher", ()), ("wrapper", ("--virtual-gpu",))):
+            with self.subTest(victim=victim):
+                proc = self.start_launch(victim, *options)
+                said = proc.stdout.readline().split()
+                self.assertEqual(said[:1], ["ready"])
+                deadline = time.monotonic() + 5
+                while cmdline(Path("/proc") / said[1]) != list(command) \
+                        and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(self.running_uid(*command) == os.getuid(),
+                                 self.env.get("SANDBOX_SEPARATE_UID", "0") == "0")
+                if victim == "launcher":
+                    proc.kill()
+                    proc.wait(timeout=10)
+                else:
+                    # Its folder is named after the sandbox, or a hash of that
+                    # where the runtime folder's path is long.
+                    wrappers = list((self.runtime / "sandbox-venus").glob("*/server.py"))
+                    self.assertEqual(len(wrappers), 1)
+                    pids = [int(p.name) for p in Path("/proc").glob("[0-9]*")
+                            if str(wrappers[0]) in cmdline(p)[:3]]
+                    self.assertEqual(len(pids), 1)
+                    os.kill(pids[0], signal.SIGKILL)
+                self.assert_gone(int(said[1]))
+
+    def test_no_sandbox_starts_for_a_launcher_killed_before_it(self):
+        # Killed while systemd-run still makes the scope: what it then starts
+        # has another parent from the beginning, and must not settle for it.
+        bindir = self.venus_stub()
+        self.bwrap_stand_in(bindir)
+        systemd_run = bindir / "systemd-run"
+        systemd_run.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = --help ]; then echo "--expand-environment=BOOL"; exit 0; fi\n'
+            'case " $* " in *" --unit "*)\n'
+            '    echo "scope $$"\n'
+            '    while [ -d "/proc/$PPID" ]; do sleep 0.02; done ;;\n'
+            'esac\n'
+            'while [ "$1" != -- ]; do shift; done; shift; exec "$@"\n')
+        systemd_run.chmod(0o755)
+        for name, options in (("plain", ()), ("venus", ("--virtual-gpu",))):
+            with self.subTest(name=name):
+                proc = self.start_launch(name, *options)
+                said = proc.stdout.readline().split()
+                self.assertEqual(said[:1], ["scope"])
+                proc.kill()
+                proc.wait(timeout=10)
+                self.assert_gone(int(said[1]))
+                self.assertEqual(proc.stdout.read(), "", "the sandbox started")
+                # Nor is anything done for it: this marks files handed over.
+                self.assertFalse((self.home / "game-sandboxes" / name / ".shared").exists())
+
     def test_virtualized_gpu_with_discord_full(self):
         # Combining --virtual-gpu with --discord full grants inner-domain
         # --unix-connect for both /run/sandbox-venus/venus.sock and
@@ -10414,7 +10573,7 @@ time.sleep(600)
             "bwrap": str(server_bwrap),
             "bwrap_args": [],
             "server_exec": str(server),
-            "acl": "", "policy": "", "rules": []}))
+            "acl": "", "policy": "", "rules": [], "launcher": os.getpid()}))
 
         info_r, info_w = os.pipe()
         go_r, go_w = os.pipe()
@@ -10519,7 +10678,7 @@ time.sleep(600)
             "bwrap": str(server_bwrap),
             "bwrap_args": [],
             "server_exec": str(server),
-            "acl": "", "policy": "", "rules": []}))
+            "acl": "", "policy": "", "rules": [], "launcher": os.getpid()}))
         return work, wrapper, game
 
     def test_virtualized_gpu_readiness_does_not_connect_to_socket(self):
@@ -12221,6 +12380,64 @@ class SeparateUidTests(unittest.TestCase):
                              capture_output=True, text=True, check=True).stdout.split()
         return int(out[0])
 
+    venus_stub = SecurityTests.venus_stub
+    running_uid = SecurityTests.running_uid
+    bwrap_stand_in = SecurityTests.bwrap_stand_in
+    start_launch = SecurityTests.start_launch
+    assert_gone = SecurityTests.assert_gone
+    test_sandbox_ends_with_a_parent_killed_before_bwrap_starts = \
+        SecurityTests.test_sandbox_ends_with_a_parent_killed_before_bwrap_starts
+    test_no_sandbox_starts_for_a_launcher_killed_before_it = \
+        SecurityTests.test_no_sandbox_starts_for_a_launcher_killed_before_it
+
+    def test_a_launch_killed_while_it_hands_files_over_leaves_them_ours(self):
+        # What it had already given the sandbox's user, without the entries
+        # that let us in as well, no later launch would have looked at again.
+        bindir = self.venus_stub()
+        setfacl = bindir / "setfacl"
+        home = self.home / "game-sandboxes/cut-short/home"
+        home.mkdir(parents=True)
+        # The first launch hands everything over, a later one what is new.
+        for name in ("there-before", "moved-in"):
+            with self.subTest(name=name):
+                source = self.base / name
+                source.write_text("ours")
+                source.chmod(0o600)
+                moved = home / name
+                source.rename(moved)
+                # What sandbox-uid runs; the launcher has uses for it too.
+                setfacl.write_text('#!/bin/sh\n'
+                                   'case " $* " in *" u:0:rwX,"*) kill -9 $PPID; exit 1 ;; esac\n'
+                                   'exec /usr/bin/setfacl "$@"\n')
+                setfacl.chmod(0o755)
+                result = self.cli("--headless", "--name", "cut-short", self.game, "/bin/true",
+                                  check=False)
+                self.assertNotEqual(result.returncode, 0)
+                moved.write_text("still ours")
+                setfacl.unlink()
+                self.cli("--headless", "--name", "cut-short", self.game,
+                         "/bin/sh", "-c", f'echo theirs >> "$HOME/{name}"')
+                self.assertEqual(moved.stat().st_uid, self.sandbox_uid("cut-short"))
+                self.assertEqual(moved.read_text(), "still ourstheirs\n")
+                moved.write_text("ours again")
+
+    def test_launch_ends_with_its_launcher_while_it_hands_files_over(self):
+        # Not only once it has the sandbox's uid: a large capture takes time.
+        setfacl = self.venus_stub() / "setfacl"
+        setfacl.write_text('#!/bin/sh\n'
+                           'case " $* " in *" u:0:rwX,"*)\n'
+                           '    echo "sharing $PPID"\n'
+                           '    while [ -d "/proc/$PPID" ]; do sleep 0.02; done; exit 1 ;;\n'
+                           'esac\n'
+                           'exec /usr/bin/setfacl "$@"\n')
+        setfacl.chmod(0o755)
+        proc = self.start_launch("sharing")
+        said = proc.stdout.readline().split()
+        self.assertEqual(said[:1], ["sharing"])
+        proc.kill()
+        proc.wait(timeout=10)
+        self.assert_gone(int(said[1]))
+
     save_prefs = SecurityTests.save_prefs
     launch_marked = SecurityTests.launch_marked
     renpy_windows_release = SecurityTests.renpy_windows_release
@@ -12811,17 +13028,6 @@ print(json.dumps([before, original.read_text(), replacement_errno,
                               '/bin/sh', '-ec', 'cat /game/original; echo; cat "$HOME/save"')
             self.assertEqual(result.stdout.split(), [value, value])
 
-    def running_uid(self, *cmdline):
-        """The host uid of the one process whose command line is CMDLINE."""
-        want = "\0".join(cmdline) + "\0"
-        for p in Path("/proc").glob("[0-9]*"):
-            try:
-                if (p / "cmdline").read_text() == want:
-                    return p.stat().st_uid
-            except OSError:
-                continue
-        self.fail(f"no process {cmdline}")
-
     def test_game_runs_as_a_transient_user_and_its_files_stay_ours(self):
         (self.game / "original").write_text("original")
         (self.game / "gone").write_text("gone")
@@ -13052,57 +13258,39 @@ print(json.dumps({"owner": st.st_uid, "mode": stat.S_IMODE(st.st_mode), "peer": 
                 self.assertTrue((self.home / "game-sandboxes/venus/managed-uid").exists())
                 self.assertFalse((self.runtime / "sandbox-venus").exists())
 
-    def test_sandbox_ends_with_a_parent_killed_before_bwrap_starts(self):
-        # Changing to the managed root clears the parent-death signal, and
-        # bwrap's --die-with-parent takes a parent that is already gone for
-        # the one to stay with. A stand-in that never sets it stands where
-        # bwrap starts.
-        bindir = self.venus_stub()
-        bwrap = bindir / "bwrap"
-        for victim, options in (("launcher", ()), ("wrapper", ("--virtual-gpu",))):
-            with self.subTest(victim=victim):
-                length = f"30.{os.getpid()}{len(options)}"
-                bwrap.write_text(
-                    '#!/bin/sh\n'
-                    'case " $* " in\n'
-                    '    *" /run/venus-sock "*) ;;\n'
-                    f'    *" --die-with-parent "*) echo ready; exec /usr/bin/sleep {length} ;;\n'
-                    'esac\n'
-                    'exec /usr/bin/bwrap "$@"\n')
-                bwrap.chmod(0o755)
-                name = f"{victim}-{self.base.name}"
-                proc = subprocess.Popen(
-                    [str(self.sandbox_game), "--headless", "--name", name, *options,
-                     str(self.game), "/bin/true"],
-                    env=self.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-                self.addCleanup(proc.stdout.close)
-                self.addCleanup(proc.wait, 10)
-                self.addCleanup(proc.kill)
-                self.assertEqual(proc.stdout.readline().strip(), "ready")
-                command = ("/usr/bin/sleep", length)
-                self.assertNotEqual(self.running_uid(*command), os.getuid())
-                if victim == "launcher":
-                    proc.kill()
-                else:
-                    wrapper = str(self.runtime / f"sandbox-venus/n-{name}/server.py")
-                    pids = [int(p.name) for p in Path("/proc").glob("[0-9]*")
-                            if wrapper in self.cmdline(p)[:3]]
-                    self.assertEqual(len(pids), 1)
-                    os.kill(pids[0], signal.SIGKILL)
-                deadline = time.monotonic() + 5
-                def left():
-                    return [p for p in Path("/proc").glob("[0-9]*")
-                            if self.cmdline(p) == list(command)]
-                while left() and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertEqual(left(), [], "the sandbox outlived its parent")
+    running_uid = SeparateUidTests.running_uid
+    bwrap_stand_in = SeparateUidTests.bwrap_stand_in
+    start_launch = SeparateUidTests.start_launch
+    assert_gone = SeparateUidTests.assert_gone
+    test_sandbox_ends_with_a_parent_killed_before_bwrap_starts = \
+        SeparateUidTests.test_sandbox_ends_with_a_parent_killed_before_bwrap_starts
+    test_no_sandbox_starts_for_a_launcher_killed_before_it = \
+        SeparateUidTests.test_no_sandbox_starts_for_a_launcher_killed_before_it
 
-    @staticmethod
-    def cmdline(process):
-        try:
-            return (process / "cmdline").read_bytes().decode(errors="replace").split("\0")[:-1]
-        except OSError:
-            return []
+    def test_launch_ends_with_its_launcher_while_it_waits_for_its_turn(self):
+        # Not only once it has a namespace and every folder: until then it
+        # would hold up this user's other launches.
+        path = self.runtime / "sandbox-game-nsresourced.lock"
+
+        def has_it_open(process):
+            try:
+                return any(os.readlink(fd) == str(path) for fd in (process / "fd").iterdir())
+            except OSError:
+                return False
+
+        with path.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proc = self.start_launch("waiting")
+            deadline = time.monotonic() + 15
+            waiting = []
+            while not waiting and time.monotonic() < deadline:
+                time.sleep(0.05)
+                waiting = [int(p.name) for p in Path("/proc").glob("[0-9]*")
+                           if "managed-launch" in cmdline(p) and has_it_open(p)]
+            self.assertEqual(len(waiting), 1)
+            proc.kill()
+            proc.wait(timeout=10)
+            self.assert_gone(waiting[0])
 
 
 class InstallScriptTests(unittest.TestCase):
