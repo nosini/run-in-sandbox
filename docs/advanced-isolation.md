@@ -152,10 +152,11 @@ updates, use [`sandbox-attach
 The game still runs as a uid that is neither the user's nor another sandbox's, a
 different one at every launch. Only what the sandbox binds in is shared with it:
 the capture, the game's folder, Proton, the launcher's helpers, and from the
-user's runtime folder only the Wayland and sound sockets, each bound from a
-per-launch folder under `$XDG_RUNTIME_DIR/sandbox-game-sockets/` that holds
-nothing else. Everything else of the user's stays as closed to it as its
-permissions make it.
+user's runtime folder only the Wayland and sound sockets, and with the
+[virtualized GPU](#virtualized-gpu) the render server's. Each is bound from a
+per-launch folder that holds nothing else, under `sandbox-game-sockets/` or
+`sandbox-venus/` in `$XDG_RUNTIME_DIR`. Everything else of the user's stays as
+closed to it as its permissions make it.
 
 The setting sticks to a capture, as `1` does. Switching a capture between
 `1`, `systemd` and `0` keeps its files: from `1` they are given back to the user
