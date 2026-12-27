@@ -10150,14 +10150,19 @@ time.sleep(600)
                     self.assertNotIn("without the GPU", result.stderr)
 
     def running_uid(self, *command):
-        """The host uid of the one process whose command line is COMMAND."""
-        for p in Path("/proc").glob("[0-9]*"):
-            try:
-                if cmdline(p) == list(command):
-                    return p.stat().st_uid
-            except OSError:
-                continue
-        self.fail(f"no process {command}")
+        """The host uid of the one process whose command line is COMMAND, once
+        there is one: a script may still be on its way to it."""
+        deadline = time.monotonic() + 5
+        while True:
+            for p in Path("/proc").glob("[0-9]*"):
+                try:
+                    if cmdline(p) == list(command):
+                        return p.stat().st_uid
+                except OSError:
+                    continue
+            if time.monotonic() > deadline:
+                self.fail(f"no process {command}")
+            time.sleep(0.05)
 
     def bwrap_stand_in(self, bindir):
         """A bwrap that says "ready" and its pid where the sandbox's would
