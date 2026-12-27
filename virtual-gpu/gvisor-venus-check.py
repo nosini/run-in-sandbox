@@ -8,7 +8,8 @@ virglrenderer-test-server.
 Xvfb, vkcube and libvulkan_lvp. Window tests need Xwayland and, for the cube,
 vkcube. --gamescope also needs gamescope. --audio needs the project's
 playback-only sandbox-pulse server. --dxvk uses the openSUSE wine and dxvk
-packages and needs mingw64-cross-gcc for the built-in D3D11 test.
+packages. --proton DIR uses DWProton with its own DXVK. Both need
+mingw64-cross-gcc for the built-in D3D11 test.
 Use only trusted programs here.
 """
 import argparse
@@ -489,16 +490,25 @@ def checks(tmp, args):
                     folder, *command = args.game
                     env.update(PATH="/usr/bin:/bin", LANG="C.UTF-8", USER="player",
                                SDL_VIDEODRIVER="x11")
-                    if args.dxvk:
-                        # Only expose the 64-bit Wine runtime. With the i386 DLLs
-                        # mounted, Wine can hang in a 32-bit prefix setup helper.
-                        mounts["/usr/share/wine"] = "/usr/share/wine"
-                        mounts["/dxvk"] = DXVK
+                    if args.dxvk or args.proton:
+                        if args.proton:
+                            mounts["/proton"] = args.proton
+                            machine_id = tmp / "machine-id"
+                            machine_id.write_text(os.urandom(16).hex() + "\n")
+                            mounts["/etc/machine-id"] = machine_id
+                            env.update(STEAM_COMPAT_DATA_PATH="/tmp/compat",
+                                       STEAM_COMPAT_CLIENT_INSTALL_PATH="/tmp/steamclient",
+                                       STEAM_COMPAT_INSTALL_PATH="/game", UMU_ID="umu-default",
+                                       PROTON_NO_FSYNC="1", PROTON_USE_XALIA="0", DXVK_LOG_LEVEL="info")
+                        else:
+                            env["WINEPREFIX"] = "/tmp/pfx"
+                            mounts["/usr/share/wine"] = "/usr/share/wine"
+                            mounts["/dxvk"] = DXVK
                         mounts["/dxvk.sh"] = HERE / "gvisor/dxvk.sh"
                         for path in ("/usr/share/xkeyboard-config-2", "/usr/share/glvnd"):
                             if Path(path).is_dir():
                                 mounts[path] = path
-                        env.update(WINEARCH="win64", WINEPREFIX="/tmp/pfx", WINE_GRAPHICS_DRIVER="x11",
+                        env.update(WINEARCH="win64", WINE_GRAPHICS_DRIVER="x11",
                                    WINEDLLOVERRIDES="mscoree,mshtml=", WINEDEBUG="fixme-all" if args.debug else "-all",
                                    DXVK_LOG_PATH="none", DXVK_FILTER_DEVICE_NAME="Virtio-GPU Venus")
                         command = ["/bin/sh", "/dxvk.sh", *command]
@@ -568,23 +578,37 @@ def main():
                         help="sample the game's X11 pixels before desktop presentation")
     parser.add_argument("--audio", action="store_true",
                         help="connect the game to the playback-only sandbox-pulse server")
-    parser.add_argument("--dxvk", action="store_true",
+    windows = parser.add_mutually_exclusive_group()
+    windows.add_argument("--proton", type=Path, metavar="DIR",
+                         help="use a trusted DWProton install for the 64-bit D3D11 test or game")
+    windows.add_argument("--dxvk", action="store_true",
                         help="run a 64-bit Windows D3D11 test or --game executable with Wine and DXVK")
     parser.add_argument("--game", nargs=argparse.REMAINDER, metavar="ARG",
                         help="run a trusted game instead of the cube. "
                              "Use --game DIR /game/PROGRAM [ARGS...] last")
     args = parser.parse_args()
-    args.d3d11 = args.dxvk and args.game is None
-    if args.dxvk:
+    runner = "--proton" if args.proton else "--dxvk" if args.dxvk else None
+    args.d3d11 = bool(runner) and args.game is None
+    if runner:
         if not (args.gamescope or args.xwayland):
-            parser.error("--dxvk requires --xwayland or --gamescope")
-        for path in (HERE / "gvisor/dxvk.sh", DXVK / "d3d11.dll", DXVK / "dxgi.dll",
-                     Path("/usr/share/wine/wine.inf")):
+            parser.error(f"{runner} requires --xwayland or --gamescope")
+        required = [HERE / "gvisor/dxvk.sh"]
+        if args.proton:
+            args.proton = args.proton.resolve()
+            if Path.home().resolve().is_relative_to(args.proton):
+                parser.error("give a dedicated Proton directory")
+            for name in ("proton", "files/bin/wine", "files/bin/wineserver"):
+                path = args.proton / name
+                if not path.is_file() or not os.access(path, os.X_OK):
+                    parser.error(f"--proton needs an executable {path}")
+        else:
+            required.extend((DXVK / "d3d11.dll", DXVK / "dxgi.dll", Path("/usr/share/wine/wine.inf")))
+        for path in required:
             if not path.is_file():
-                parser.error(f"--dxvk needs {path}")
+                parser.error(f"{runner} needs {path}")
         if args.d3d11:
             if not (HERE / "gvisor/d3d11.c").is_file():
-                parser.error("--dxvk needs virtual-gpu/gvisor/d3d11.c for the built-in test")
+                parser.error(f"{runner} needs virtual-gpu/gvisor/d3d11.c for the built-in test")
             args.check_frames = True
     args.pulse_socket = None
     if args.audio:
@@ -616,10 +640,10 @@ def main():
         if not folder.is_dir() or Path.home().resolve().is_relative_to(folder):
             parser.error("give a dedicated game folder")
         args.game[0] = folder
-        if args.dxvk:
+        if runner:
             exe = Path(args.game[1])
             if not exe.is_relative_to("/game") or ".." in exe.parts or exe.suffix.lower() != ".exe":
-                parser.error("--dxvk needs a 64-bit Windows program at /game/PROGRAM.exe")
+                parser.error(f"{runner} needs a 64-bit Windows program at /game/PROGRAM.exe")
     if os.getuid() == 0:
         parser.error("run as an ordinary user")
     tools = ["runsc", "cc", "bwrap", "virgl_test_server"]
@@ -636,8 +660,9 @@ def main():
                 os.environ.get("WAYLAND_DISPLAY") and os.environ.get("XDG_RUNTIME_DIR")):
             parser.error("a visible window needs a Wayland session")
         tools.append("Xwayland")
-        if args.dxvk:
-            tools.extend(["/usr/bin/wine", "/usr/bin/wineserver"])
+        if runner:
+            if args.dxvk:
+                tools.extend(["/usr/bin/wine", "/usr/bin/wineserver"])
             if args.d3d11:
                 tools.append(MINGW)
         elif not args.game:

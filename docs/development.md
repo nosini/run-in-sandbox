@@ -279,14 +279,33 @@ PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --xwayland --dxvk \
     --game ~/Games/SomeGame /game/SomeGame.exe
 ```
 
-The test uses system Wine with a fresh prefix on each run. It omits the
+The `--dxvk` test uses system Wine with a fresh prefix on each run. It omits the
 32-bit Wine libraries because a 32-bit helper can hang during setup.
 Wine may warn about a missing `syswow64\rundll32.exe`. The 64-bit test
-can still run. Proton, 32-bit games and Direct3D 12 are outside this test.
+can still run. Both Windows modes target 64-bit D3D11 only.
+
+To test a trusted DWProton install, replace `--dxvk` with `--proton DIR`
+in either command. Use the directory containing the executable `proton`
+script and `files/`. For example, with `PROTON_DIR` set to that directory,
+
+```sh
+PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --xwayland \
+    --proton "$PROTON_DIR" --check-frames --game ~/Games/SomeGame /game/SomeGame.exe
+```
+
+This runs `proton run` with its bundled Wine and DXVK. The install is
+read-only. The prefix and empty Steam client directory live on the
+sandbox's temporary filesystem. Builds that write to their install
+directory may fail. DWProton 11.0-20 ran the disk and 3DMinesweeper
+under Xwayland with Lavapipe behind Venus. The helper passes the game
+as a Wine `Z:` path so DWProton launches it directly. With a Unix path,
+its umu.exe helper exited successfully without showing the disk.
+FSync and Xalia are disabled. Some background Wine services reported
+signal handling errors even on a successful run.
 
 FIFO presentation can stall after the first frame. The Wine helper sets
 `dxgi.syncInterval = 0`, caps DXVK at 60 FPS and sets
-`VN_PERF=no_async_present`. These settings also apply to `--dxvk --game`.
+`VN_PERF=no_async_present`. Both Windows modes use these settings with games too.
 Use the frame count only to check rendering.
 
 ## Probes for the systemd backend
