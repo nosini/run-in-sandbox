@@ -169,6 +169,17 @@ def exec_bwrap(argv, bwrap=None):
     os.execve(bwrap, without_gone_devices(argv), {})
 
 
+def end_with(parent):
+    """SIGKILL for this process when PARENT, its parent, dies. bwrap's
+    --die-with-parent sees to that only from its own start: a parent already
+    gone by then goes unnoticed, and the game would run on with nothing above
+    it -- no launcher to clean up after it, no render server. The kernel
+    forgets the signal at every change of uid or gid."""
+    check(libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0), "PR_SET_PDEATHSIG")
+    if os.getppid() != parent:              # it died before this
+        sys.exit(1)
+
+
 def option_index(argv, option):
     """Where OPTION comes in ARGV among bwrap's own options -- before its
     command, and never as another option's argument -- or None."""
@@ -1124,6 +1135,8 @@ def inside_launch(cap, argv):
     os.setgroups(groups)
     os.setgid(g_gid)
     os.setuid(g_uid)                        # drops every capability with root
+    # Only now: own() cut short can leave files of the sandbox's not shared with you.
+    end_with(lay["parent"])
     relay_output(g_uid)
     # What it makes is then open to its group, and so to you (see share()).
     os.umask(0o002)
@@ -1918,16 +1931,6 @@ def managed_network(net):
             fail("could not apply the sandbox's network rules")
 
 
-def end_with(parent):
-    """SIGKILL for this process when PARENT, its parent, dies. bwrap's
-    --die-with-parent sees to that only from its own start: a parent already
-    gone by then goes unnoticed, and the game would run on with nothing above
-    it -- no launcher to clean up after it, no render server."""
-    check(libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0), "PR_SET_PDEATHSIG")
-    if os.getppid() != parent:              # it died before this
-        sys.exit(1)
-
-
 def managed_launch(cap, argv, net=None):
     parent = os.getppid()
     if why := managed_identity_error():
@@ -2410,7 +2413,8 @@ def main():
     # sandbox's uid, only one with that capability there may look into it --
     # in yours, root alone. This way the output relay (forked after that)
     # stays open to you, as bwrap and the rest of the sandbox are.
-    os.environ["SANDBOX_UID_LAYOUT"] = json.dumps({**lay, "outer_uid": uid, "outer_gid": gid})
+    os.environ["SANDBOX_UID_LAYOUT"] = json.dumps({**lay, "outer_uid": uid, "outer_gid": gid,
+                                                   "parent": os.getppid()})
     reset_exec_signals()
     os.execv(sys.executable, [sys.executable, "-I", os.path.realpath(__file__),
                               "--inside", cap, "--", *rest])

@@ -217,7 +217,7 @@ class InsideLaunchTests(unittest.TestCase):
             bwrap.chmod(0o755)
             cap = Path(tmp) / "cap"
             cap.mkdir()
-            lay = {"outer_uid": 123450, "outer_gid": 123450, "user": "me"}
+            lay = {"outer_uid": 123450, "outer_gid": 123450, "user": "me", "parent": 4242}
             with mock.patch.dict(os.environ,
                                  {"SANDBOX_UID_LAYOUT": json.dumps(lay),
                                   "PATH": str(bindir)}), \
@@ -228,6 +228,7 @@ class InsideLaunchTests(unittest.TestCase):
                     mock.patch.object(UID.os, "setgroups"), \
                     mock.patch.object(UID.os, "setgid"), \
                     mock.patch.object(UID.os, "setuid"), \
+                    mock.patch.object(UID, "end_with") as end_with, \
                     mock.patch.object(UID, "relay_output"), \
                     mock.patch.object(UID, "exec_bwrap") as exec_bwrap:
                 self.addCleanup(os.chdir, os.getcwd())
@@ -236,6 +237,7 @@ class InsideLaunchTests(unittest.TestCase):
                 self.addCleanup(os.umask, current)
                 UID.inside_launch(str(cap), ["bwrap"])
             exec_bwrap.assert_called_once_with(["bwrap"], str(bwrap))
+            end_with.assert_called_once_with(4242)
             self.assertIn(str(bwrap), staged.call_args.args[0])
 
 
