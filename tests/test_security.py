@@ -6177,9 +6177,10 @@ print('X11 windows closed independently; desktop Wayland works; satellite socket
         self.save_prefs("pair", "isolation=microvm\nseparate_uid=1\nrequire=microvm,separate-uid\n")
         self.save_prefs("two", "isolation=vtest\nseparate_uid=systemd\nrequire=virtual-gpu\n")
         got = check()
+        self.assertEqual(got["pair"][0], "!!")
         self.assertIn("a microVM cannot run under a separate uid", got["pair"][1])
-        self.assertIn("does not work under separate_uid=systemd", got["two"][1])
-        self.assertEqual({got["pair"][0], got["two"][0]}, {"!!"})
+        # A virtual GPU goes with either separate uid.
+        self.assertNotIn("separate_uid", got["two"][1])
 
     def test_check_fails_a_required_allowlist_that_cannot_be_built(self):
         scripts = self.base / "check-allowlist"
@@ -9277,16 +9278,6 @@ print(json.dumps([tcp(host, int(port)) for host, port in zip(sys.argv[1::2], sys
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot be combined with --host-x11", result.stderr)
 
-    def test_virtualized_gpu_refuses_the_systemd_backend(self):
-        # Its transient uid cannot connect to the render server's socket, and
-        # the refusal comes before the capture is switched to that backend.
-        self.env["SANDBOX_SEPARATE_UID"] = "systemd"
-        self.addCleanup(self.env.pop, "SANDBOX_SEPARATE_UID", None)
-        result = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("does not work under SANDBOX_SEPARATE_UID=systemd", result.stderr)
-        self.assertFalse((self.home / "game-sandboxes" / "game" / "managed-uid").exists())
-
     def test_virtualized_gpu_refuses_the_card_nodes(self):
         # The mode exists to keep the game off the GPU's nodes; asking for
         # both makes no sense and is refused before anything starts.
@@ -10106,26 +10097,6 @@ time.sleep(600)
         sat_args = self.recorded_args("--virtual-gpu", "--wayland-x11",
                                       "--x11-backend=satellite", "--proton=" + str(proton))
         self.assertNotIn("/dev/dri/renderD128", sat_args)
-
-    def test_virtualized_gpu_refuses_managed_uid_capture_and_saved_systemd_pref(self):
-        # --virtual-gpu must refuse both an existing $CAP/managed-uid capture
-        # (with SANDBOX_SEPARATE_UID unset) and a saved separate_uid=systemd
-        # preference before starting anything.
-        self.env.pop("SANDBOX_SEPARATE_UID", None)
-        cap = self.home / "game-sandboxes/game"
-        cap.mkdir(parents=True)
-        (cap / "managed-uid").write_text("1\n")
-        res = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("does not work under SANDBOX_SEPARATE_UID=systemd", res.stderr)
-        (cap / "managed-uid").unlink()
-
-        prefs = self.home / ".config/sandbox-game/games/game"
-        prefs.parent.mkdir(parents=True, exist_ok=True)
-        prefs.write_text("separate_uid=systemd\n")
-        res2 = self.cli("--virtual-gpu", "--headless", self.game, "/bin/true", check=False)
-        self.assertNotEqual(res2.returncode, 0)
-        self.assertIn("does not work under SANDBOX_SEPARATE_UID=systemd", res2.stderr)
 
     def test_virtualized_gpu_with_discord_full(self):
         # Combining --virtual-gpu with --discord full grants inner-domain
@@ -12839,6 +12810,48 @@ print(json.dumps([before, original.read_text(), replacement_errno,
         self.assertRegex(self.cli("--list").stdout, rf"{name}.*running")
         self.cli("--stop", name)
         proc.communicate(timeout=10)
+
+    venus_stub = SecurityTests.venus_stub
+
+    def test_virtualized_gpu_game_connects_as_the_transient_user(self):
+        # The render server runs as us, the game as a uid that is not ours:
+        # the socket is the game's own through the idmapped mount of its
+        # folder, open to nobody else, and no ACL entry is needed.
+        self.venus_stub()
+        SecurityTests.save_prefs(self, None, "separate_uid=systemd\n")
+        del self.env["SANDBOX_SEPARATE_UID"]
+        script = """
+import json, os, socket, stat, struct
+path = os.environ["VTEST_SOCKET_NAME"]
+st = os.lstat(path)
+s = socket.socket(socket.AF_UNIX)
+s.connect(path)
+peer = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+try:
+    os.chmod(path, 0o666)
+    changed = True
+except OSError:
+    changed = False
+print(json.dumps({"owner": st.st_uid, "mode": stat.S_IMODE(st.st_mode), "peer": peer[1],
+                  "folder": os.listdir(os.path.dirname(path)), "changed": changed,
+                  "dri": os.path.exists("/dev/dri")}))
+"""
+        # A new capture, and one that is this backend's already.
+        for saved in (True, False):
+            with self.subTest(saved=saved):
+                if not saved:
+                    SecurityTests.save_prefs(self, None, "")
+                result = self.cli("--virtual-gpu", "--headless", "--name", "venus", self.game,
+                                  "/usr/bin/python3", "-I", "-c", script)
+                seen = json.loads(result.stdout)
+                self.assertEqual((seen["owner"], seen["mode"]), (os.getuid(), 0o600))
+                overflow = int(Path("/proc/sys/kernel/overflowuid").read_text())
+                self.assertEqual(seen["peer"], overflow, "the server shares the game's uid")
+                self.assertEqual(seen["folder"], ["venus.sock"])
+                self.assertFalse(seen["changed"], "the game changed the socket's mode")
+                self.assertFalse(seen["dri"])
+                self.assertTrue((self.home / "game-sandboxes/venus/managed-uid").exists())
+                self.assertFalse((self.runtime / "sandbox-venus").exists())
 
 
 class InstallScriptTests(unittest.TestCase):

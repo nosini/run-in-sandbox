@@ -244,10 +244,15 @@ It needs Mesa's Venus driver and virglrenderer's server (openSUSE:
   vkd3d-proton.
 
 It is refused with **host X11**, whose X server would hand the game a render
-node anyway, with the **systemd separate uid backend**, whose uid cannot reach
-the render server, and with `SANDBOX_GPU_CARD=1`. Under gamescope and
-satellite, their Xwayland runs without glamor for the same reason: X11
-programs inside then draw on the CPU, while Vulkan still reaches the GPU.
+node anyway, and with `SANDBOX_GPU_CARD=1`. Under gamescope and satellite,
+their Xwayland runs without glamor for the same reason: X11 programs inside
+then draw on the CPU, while Vulkan still reaches the GPU.
+
+It works with either [separate uid](#a-uid-of-its-own). The game then connects
+to the render server as its own uid, while the server keeps running as the
+user. Under the systemd backend, only gamescope, and Xwayland with **X11
+windows can use the GPU too**, still need the administrator's copies of the
+render nodes; the game and the render server do not.
 
 #### Split display
 

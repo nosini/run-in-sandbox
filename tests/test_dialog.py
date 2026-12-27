@@ -659,15 +659,15 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertIn("host X11", state.error())
         state.display = "x11"
         self.assertIsNone(state.error())
-        # The systemd backend's uid cannot reach the render server, whether
-        # chosen here or this sandbox's backend already.
-        state.values["separate_uid"] = "systemd"
-        self.assertIn("systemd", state.error())
+        # Either separate uid goes with it, chosen here or this sandbox's
+        # backend already.
+        for backend in ("1", "systemd"):
+            state.values["separate_uid"] = backend
+            self.assertIsNone(state.error())
+            kept = Preferences({"engine": "native", "uid_backend": backend,
+                                "values": {"virtual_gpu": "1"}})
+            self.assertIsNone(kept.error())
         state.values["separate_uid"] = ""
-        self.assertIsNone(state.error())
-        managed = Preferences({"engine": "native", "uid_backend": "systemd",
-                               "values": {"virtual_gpu": "1"}})
-        self.assertIn("systemd", managed.error())
         # MicroVM refuses host-x11, split display, and separate host uids,
         # and validates vm_memory / vm_cpus.
         state.choose("isolation", "microvm")
@@ -716,13 +716,16 @@ class PreferencePolicyTests(unittest.TestCase):
         self.assertEqual(scoped.result()["isolation"], "microvm")
         scoped.set_scope("clear")
         self.assertIsNone(scoped.error())
-        # Defaults editor refuses virtual_gpu=1 with host-x11 or systemd backend.
+        # Defaults editor refuses virtual_gpu=1 with host-x11, and microvm with
+        # the systemd backend.
         editor = Preferences({"defaults": True, "values": {"virtual_gpu": "1", "host_x11": "1"}})
         self.assertIn("host X11", editor.error())
         editor.display = "x11"
         self.assertIsNone(editor.error())
         editor.values["separate_uid"] = "systemd"
-        self.assertIn("systemd", editor.error())
+        self.assertIsNone(editor.error())
+        editor.choose("isolation", "microvm")
+        self.assertIn("separate host uids", editor.error())
 
     def test_gpu_dri3_only_for_split_display_under_the_virtual_gpu(self):
         own = {"wayland": "1", "wayland_x11": "1", "isolation": "vtest"}

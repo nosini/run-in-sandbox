@@ -1579,7 +1579,6 @@ check_host() {
                        [ "${SEPARATE_UID:-${SANDBOX_SEPARATE_UID:-0}}" = 0 ] || echo "isolation: a microVM cannot run under a separate uid"
                        [ "${#_mvm_missing[@]}" = 0 ] || echo "isolation: --microvm is unavailable"
                    elif [ "$VENUS" = 1 ]; then
-                       [ "${SEPARATE_UID:-${SANDBOX_SEPARATE_UID:-0}}" != systemd ] || echo "isolation: --virtual-gpu does not work under separate_uid=systemd"
                        [ "${#_venus_missing[@]}" = 0 ] || echo "isolation: --virtual-gpu is unavailable"
                    fi
                    requirement_failures $R_REQUIRE)"
@@ -1779,8 +1778,7 @@ Other
   --virtual-gpu         reach the GPU only through a render server of the
                         launch's own, never its device nodes: Vulkan only
                         (OpenGL draws on the CPU, 32-bit programs too); not
-                        with --host-x11, SANDBOX_SEPARATE_UID=systemd or
-                        SANDBOX_GPU_CARD=1
+                        with --host-x11 or SANDBOX_GPU_CARD=1
   --microvm             run inside a KVM microVM (libkrun) with virtio-gpu
                         Venus through an independently confined render server;
                         not with --virtual-gpu, --host-x11, --wayland-x11,
@@ -2537,17 +2535,12 @@ esac
 { [ "$VENUS" = 1 ] && [ "$WAYLAND_X11" = 1 ]; } || GPU_DRI3=0
 # The virtualized GPU mode's own refusals, before a capture is switched to
 # the systemd backend or anything is mounted: the host X server would answer
-# DRI3 with a render node outside the game's domain, the systemd backend's
-# transient uid cannot connect to the render server's socket, and the card
-# nodes are what the mode exists to keep from the game.
+# DRI3 with a render node outside the game's domain, and the card nodes are
+# what the mode exists to keep from the game.
 if [ "$VENUS" = 1 ]; then
     [ "$HOST_X11" = 0 ] || {
         echo "--virtual-gpu cannot be combined with --host-x11: the host X" >&2
         echo "server would answer DRI3 with a render node outside the game's domain" >&2
-        exit 1; }
-    [ "$SEPARATE_UID" != systemd ] || {
-        echo "--virtual-gpu does not work under SANDBOX_SEPARATE_UID=systemd:" >&2
-        echo "the sandbox's transient uid cannot connect to the render server's socket" >&2
         exit 1; }
     [ "${SANDBOX_GPU_CARD:-0}" != 1 ] || {
         echo "--virtual-gpu cannot be combined with SANDBOX_GPU_CARD=1: the" >&2
@@ -4894,9 +4887,10 @@ if [ "$VENUS" = 1 ]; then
     # A folder of this launch's own, apart from sandbox-game/ (which --net
     # delegates whole under the systemd backend). The socket lives in a
     # subfolder so the render server can bind it without ever seeing server.py
-    # or server.json. The socket path must fit in sun_path (108 bytes with the
-    # terminating NUL); literal and hashed names use distinct prefixes so they
-    # cannot collide.
+    # or server.json, and so that the systemd backend hands the sandbox a folder
+    # with nothing else in it. The socket path must fit in sun_path (108 bytes
+    # with the terminating NUL); literal and hashed names use distinct prefixes
+    # so they cannot collide.
     VENUS_BASE="$RT/sandbox-venus"
     VENUS_DIR="$VENUS_BASE/n-$NAME"
     if [ "$(printf '%s' "$VENUS_DIR/sock/venus.sock" | wc -c)" -gt 107 ]; then
@@ -6139,11 +6133,12 @@ if [ "$SEPARATE_UID" = 1 ]; then
     UID_WRAP=( "$(command -v python3)" -I "$UIDHELPER" launch "$CAP" -- )
     RECLAIMED=0                       # handed over again at launch
 # SANDBOX_SEPARATE_UID=systemd: a transient uid of systemd-nsresourced's (see
-# sandbox-uid). The sockets need no ACL: sandbox-uid has their folder mounted
-# for the sandbox, idmapped, and the game connects as their owner. Neither
-# does the game get the render group: the render nodes stay closed to it, and
-# it draws through the copies of them that an administrator's helper keeps
-# for you (see systemd-backend/render-devices.md).
+# sandbox-uid). The sockets, the virtualized GPU's render server's too, need no
+# ACL: sandbox-uid has their folder mounted for the sandbox, idmapped, and the
+# game connects as their owner. Neither does the game get the render group: the
+# render nodes stay closed to it, and it draws through the copies of them that
+# an administrator's helper keeps for you (see
+# systemd-backend/render-devices.md).
 elif [ "$SEPARATE_UID" = systemd ]; then
     if [ "$PULSE_UP" = 0 ]; then
         AUDIO_ARGS=()
@@ -6188,8 +6183,11 @@ elif [ "$SEPARATE_UID" = systemd ]; then
         esac
     done
     DEVICE_ARGS=( "${GPU_ARGS[@]}" )
+    # In the virtualized GPU mode only the private display server has them.
+    _draws="the game draws"
+    [ "$VENUS" = 0 ] || _draws="the private display server draws"
     [ "$NO_GPU" = 0 ] || echo "sandbox-game: warning: no copy of the GPU's render nodes for you in $RENDER_COPIES," \
-        "so the game draws without the GPU under SANDBOX_SEPARATE_UID=systemd" >&2
+        "so $_draws without the GPU under SANDBOX_SEPARATE_UID=systemd" >&2
     # The network too is sandbox-uid's to make, in the namespace it makes,
     # before bwrap starts: the same rules, from here, and pasta beside it as a
     # child that ends with the sandbox. bwrap then neither waits for it nor
