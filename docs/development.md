@@ -213,16 +213,41 @@ Install the openSUSE `supertuxkart` package and use the patched runsc
 built above. Run this from a Wayland session with the desktop idle.
 
 ```sh
-PATH="$out:$PATH" virtual-gpu/stk-benchmark.py --runs 3
+PATH="$out:$PATH" virtual-gpu/stk-benchmark.py --heavy --runs 3
 ```
 
+The heavy preset requests 1920×1080 with 16 karts, HD textures, particles,
+animated characters, 16× anisotropic filtering and 2048 shadows. The Vulkan
+renderer can ignore individual effects. Omit `--heavy` for 800×600 with
+two karts. Both use Lighthouse, seed 1, Vulkan, sound off and Mesa's shader
+disk cache disabled. Use `--seconds 20` for a longer sample. The default is
+ten seconds of race time after the countdown.
+
 Each mode runs a warm-up followed by three measured races. The order
-rotates each round. The race uses Lighthouse at 800×600 with two karts,
-seed 1, Vulkan, sound off and Mesa's shader disk cache disabled. Leave
-the windows open until they close themselves. The script prints the
-median and range of the game's average FPS. The printed results folder
-contains one log per race and `results.csv`. Round zero is the warm-up.
-A failed mode drops out of later rounds and the script exits nonzero.
+rotates each round. Leave the windows open until they close themselves.
+Round zero is the warm-up. A failed mode drops out of later rounds and
+the script exits nonzero. The microVM needs separate UID disabled.
+If the desktop is too small, the game can shrink its window. The
+benchmark rejects this warning. In a headless compositor set the
+virtual output larger than the requested window before testing.
+
+In SuperTuxKart 1.5 the [profile summary](https://github.com/supertuxkart/stk-code/blob/1.5/src/modes/profile_world.cpp)
+counts physics updates. Discard old results based on its average FPS.
+The script now collects `--fps-debug` intervals from the
+[main loop](https://github.com/supertuxkart/stk-code/blob/1.5/src/main_loop.cpp)
+while the race clock is positive. These measure render-loop pacing
+including logging overhead. They cannot detect frames dropped during
+presentation. Profile mode skips the game's FPS throttle. The benchmark
+requests immediate presentation through Mesa and checks for rejection.
+An average above 121 FPS rules out a sustained 120 FPS ceiling for that
+sample. A slower run leaves that question open.
+
+The results folder contains the command, logs, per-race interval CSVs
+and `results.csv`. Average FPS is the sample count divided by elapsed
+wall time. The 1% low is the reciprocal of the mean of the slowest 1%
+of intervals, rounded up to whole samples. Each race needs at least 100
+samples. The output also gives the 99th percentile and longest interval
+in milliseconds. Medians exclude warm-ups.
 
 - `direct` and `venus` use minimal bwrap test environments. The former
   exposes the render nodes. The latter uses a private vtest server.
@@ -230,7 +255,7 @@ A failed mode drops out of later rounds and the script exits nonzero.
   three modes use private Xwayland windows with software presentation.
   The percentage compares gVisor with bwrap running Venus. It includes
   differences in filesystem and syscall handling. The race excludes
-  launch time and measures rendered frames, not monitor refreshes.
+  launch time.
 - `microvm` needs the installed [microVM backend](advanced-isolation.md).
   It creates a capture under `~/game-sandboxes` named after the results
   folder. Its guest uses virtio-gpu, Sommelier, Xwayland and the launcher's

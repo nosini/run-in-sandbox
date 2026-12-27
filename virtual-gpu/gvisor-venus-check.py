@@ -124,12 +124,12 @@ def display_sandbox(tmp, cmd, wayland):
 
 
 @contextlib.contextmanager
-def xwayland(tmp):
+def xwayland(tmp, geometry="800x600"):
     # A single root window presented with wl_shm. Only the vtest server
     # needs a GPU in this mode.
     cmd = base_sandbox()
     x11 = display_sandbox(tmp, cmd, True)
-    cmd += ["--", "Xwayland", "-shm", "-geometry", "800x600", "-noreset",
+    cmd += ["--", "Xwayland", "-shm", "-geometry", geometry, "-noreset",
             "-nolisten", "tcp", "-displayfd", "1"]
     with (tmp / "xwayland.log").open("w") as log, service(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log) as server:
