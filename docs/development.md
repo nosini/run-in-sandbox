@@ -120,7 +120,7 @@ render nodes. The test runs bundled probes and vkcube. It is separate from
 `sandbox-game`.
 
 On x86-64 openSUSE the build needs Go 1.27.4 or newer, gcc, patch and Python 3.
-The test needs bubblewrap, vulkan-devel, libvulkan_virtio and
+The test needs bubblewrap, vulkan-headers, vulkan-devel, libvulkan_virtio and
 virglrenderer-test-server. For `--display` add xorg-x11-server-Xvfb,
 vulkan-tools and libvulkan_lvp. Run as an ordinary user from the checkout.
 The build downloads pinned gVisor sources and Go dependencies and puts
@@ -140,6 +140,10 @@ alone. A fence can pass even when mapping a buffer fails, so the readback
 test checks every pixel of 32 alternating red and green images. The display
 test checks for changing pixels on a private Xvfb screen using XCB and CPU
 copies. It does not test Wayland, zero-copy presentation or game performance.
+
+If runsc exits during startup, add `--debug`. This runs `/usr/bin/true` in
+gVisor first, without a display, renderer socket or DMA-BUF support. Failed
+tests print excerpts from the runtime logs before cleanup.
 
 Omitting `--dmabuf` leaves the patch off and also works as a comparison
 with stock runsc. Expect a failed readback with `vkMapMemory` returning

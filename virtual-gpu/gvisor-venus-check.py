@@ -2,7 +2,8 @@
 """Compare native and rootless gVisor Venus clients on one private vtest server.
 
 Run from the checkout on x86-64 openSUSE with runsc (including gvisor-bin),
-bubblewrap, gcc, vulkan-devel, libvulkan_virtio and virglrenderer-test-server.
+bubblewrap, gcc, vulkan-headers, vulkan-devel, libvulkan_virtio and
+virglrenderer-test-server.
 --lavapipe needs libvulkan_lvp and access to /dev/udmabuf. --display also needs
 Xvfb, vkcube and libvulkan_lvp. Only the bundled tests run here.
 """
@@ -88,7 +89,28 @@ def renderer(tmp, software):
                    "--socket-path", "/socket/venus"]
 
 
-def sandbox(tmp, label, command, env, mounts, dmabuf=False):
+def report_failure(logs, debug):
+    # StartRoot can report only EOF if the Sentry exits during startup.
+    # The first lines of a Go panic identify the failure before the stacks
+    # of unrelated goroutines. Keep the end of the other logs for context.
+    for log in sorted(logs.glob("*.txt")):
+        lines = log.read_text(errors="replace").splitlines()
+        if log.name == "panic.txt":
+            excerpt = lines[:36]
+        else:
+            count = 16 if log.name.endswith(".boot.txt") else 5
+            split = max(0, len(lines) - count) if debug else len(lines)
+            markers = ("cannot import host fd", "Error creating file from host FD",
+                       "FATAL ERROR", "panic:", "fatal error:")
+            errors = [line for line in lines[:split] if any(msg in line for msg in markers)]
+            excerpt = errors[:8] + lines[split:]
+        if excerpt:
+            print(f"--- {log.name} ---")
+            for line in excerpt:
+                print(line[:500])
+
+
+def sandbox(tmp, label, command, env, mounts, dmabuf=False, debug=False):
     # runsc bwrap in release-20261226.0 loses --host-uds=open when it
     # re-execs runsc. Use the rootless OCI path with an empty root instead.
     paths = {"/usr/lib64": "/usr/lib64", "/lib64": "/lib64",
@@ -111,22 +133,21 @@ def sandbox(tmp, label, command, env, mounts, dmabuf=False):
              "--platform=systrap", "--network=none", "--host-uds=open"]
     if dmabuf:
         runsc.append("--venus-dmabuf")
+    logging = [f"--debug-log={logs}/", f"--panic-log={logs}/panic.txt"]
+    if debug:
+        logging.append("--debug")
     code = None
     try:
-        code = subprocess.run([*runsc, f"--debug-log={logs}/", "run", label],
-                              cwd=tmp, timeout=30).returncode
+        code = subprocess.run([*runsc, *logging, "run", label], cwd=tmp, timeout=30).returncode
         return code
     finally:
         if any((tmp / "state").glob(f"{label}_*.state")):
             subprocess.run([*runsc, "delete", "--force", label], cwd=tmp, timeout=10)
-        for log in logs.glob("*.txt") if code != 0 else ():
-            for line in log.read_text(errors="replace").splitlines():
-                if any(msg in line for msg in ("cannot import host fd", "Error creating file from host FD",
-                                               "FATAL ERROR")):
-                    print(line)
+        if code != 0:
+            report_failure(logs, debug)
 
 
-def check_imports(tmp):
+def check_imports(tmp, debug):
     # A pidfd from a dead process has no file type on pidfs, like a DMA-BUF.
     # It must still be refused. Send it first so a failed import cannot
     # masquerade as success by just dropping the connection.
@@ -164,7 +185,7 @@ def check_imports(tmp):
                 mode = "enabled" if enabled else "disabled"
                 task = pool.submit(serve)
                 code = sandbox(tmp, "import-" + mode, ["/test/import", mode], {},
-                               {"/fixture": fixture}, dmabuf=enabled)
+                               {"/fixture": fixture}, dmabuf=enabled, debug=debug)
                 if code:
                     raise RuntimeError(f"Import test failed with flag {mode} ({code})")
                 task.result()
@@ -201,7 +222,7 @@ def watch_pixels(path, done):
 def checks(tmp, args):
     failures = []
     if args.dmabuf and args.lavapipe:
-        check_imports(tmp)
+        check_imports(tmp, args.debug)
     common = dict(HOME="/tmp", XDG_RUNTIME_DIR="/tmp", PATH="/usr/bin",
                   MESA_SHADER_CACHE_DISABLE="true", VK_DRIVER_FILES=str(VENUS), VN_DEBUG="vtest")
     venus_socket = tmp / "socket" / "venus"
@@ -215,7 +236,7 @@ def checks(tmp, args):
                                       timeout=30).returncode
             else:
                 code = sandbox(tmp, label, command, env, mounts or {"/socket": venus_socket.parent},
-                               dmabuf=dmabuf)
+                               dmabuf=dmabuf, debug=args.debug)
         except subprocess.TimeoutExpired:
             code = "timeout"
         print(f"{label}: " + (f"FAIL ({code})" if code else "PASS"), flush=True)
@@ -270,6 +291,8 @@ def checks(tmp, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--debug", action="store_true",
+                        help="test runsc startup first and show runtime logs on failure")
     parser.add_argument("--lavapipe", action="store_true", help="use a software Vulkan server")
     parser.add_argument("--display", action="store_true", help="also try 60 frames on private Xvfb")
     parser.add_argument("--dmabuf", action="store_true",
@@ -298,6 +321,15 @@ def main():
         tmp = Path(folder).resolve()
         for name in ("rootfs", "state", "socket"):
             (tmp / name).mkdir(mode=0o700)
+        if args.debug:
+            print("\n== gvisor-startup (/usr/bin/true, no GPU or socket)", flush=True)
+            try:
+                code = sandbox(tmp, "gvisor-startup", ["/usr/bin/true"], {}, {}, debug=True)
+            except subprocess.TimeoutExpired:
+                raise SystemExit("gvisor-startup: timeout") from None
+            if code:
+                raise SystemExit(f"gvisor-startup: FAIL ({code})")
+            print("gvisor-startup: PASS", flush=True)
         cc = ["cc", "-O2", "-Wall", "-Wextra"]
         subprocess.run([*cc, HERE.parent / "microvm/sandbox-vm-gpu-probe.c", "-ldl",
                         "-o", tmp / "fence"], check=True)
