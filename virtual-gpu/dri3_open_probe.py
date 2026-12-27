@@ -34,10 +34,20 @@ def recv_exact(sock, n, fds):
     return data
 
 
+MAX_REPLY = 64 << 20
+
+
 class XError(RuntimeError):
     def __init__(self, code):
         super().__init__(f"X error {code}")
         self.code = code
+
+
+def extra_size(head):
+    size = struct.unpack("<I", head[4:8])[0] * 4
+    if size > MAX_REPLY:
+        raise RuntimeError("X server sent an oversized reply")
+    return size
 
 
 def reply(sock, fds):
@@ -47,11 +57,10 @@ def reply(sock, fds):
         if kind == 0:
             raise XError(head[1])
         if kind == 1:
-            extra = struct.unpack("<I", head[4:8])[0] * 4
-            return head + recv_exact(sock, extra, fds)
+            return head + recv_exact(sock, extra_size(head), fds)
         # XGE GenericEvent (type 35) carries an extra 4-byte length field.
         if kind == 35:
-            extra = struct.unpack("<I", head[4:8])[0] * 4
+            extra = extra_size(head)
             if extra:
                 recv_exact(sock, extra, fds)
         # other events are fixed 32 bytes: skip

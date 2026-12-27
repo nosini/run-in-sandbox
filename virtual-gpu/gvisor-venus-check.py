@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
 """Compare native and rootless gVisor Venus clients on one private vtest server.
 
 Run from the checkout on x86-64 openSUSE with runsc (including gvisor-bin),
@@ -21,6 +21,7 @@ import mmap
 import os
 from pathlib import Path
 import re
+import resource
 import runpy
 import secrets
 import select
@@ -64,8 +65,13 @@ def display(tmp):
     auth = tmp / "Xauthority"
     auth.write_bytes(struct.pack(">HHHH18sH16s", 65535, 0, 0, 18, b"MIT-MAGIC-COOKIE-1",
                                  16, secrets.token_bytes(16)))
-    command = ["Xvfb", "-fbdir", str(tmp), "-displayfd", "1", "-screen", "0", "640x480x24",
-               "-nolisten", "tcp", "-auth", auth]
+    x11, screen = tmp / "xvfb", tmp / "screen"
+    for path in (x11, screen):
+        path.mkdir(mode=0o700, exist_ok=True)
+    command = base_sandbox() + ["--bind", x11, "/tmp/.X11-unix", "--bind", screen, "/screen",
+               "--ro-bind", auth, "/auth", "--symlink", "usr/bin", "/bin", "--",
+               "Xvfb", "-fbdir", "/screen", "-displayfd", "1", "-screen", "0", "640x480x24",
+               "-nolisten", "tcp", "-auth", "/auth"]
     with (tmp / "xvfb.log").open("w") as log, service(
             command, stdout=subprocess.PIPE, stderr=log) as xvfb:
         if not select.select([xvfb.stdout], [], [], 10)[0]:
@@ -75,9 +81,8 @@ def display(tmp):
             raise RuntimeError("Xvfb did not return a display number")
         number = int(number)
         name = f":{number}"
-        sock = f"/tmp/.X11-unix/X{number}"
-        yield {sock: sock, "/auth": auth}, dict(DISPLAY=name, XAUTHORITY="/auth",
-                                                MESA_VK_WSI_DEBUG="sw")
+        mounts = {f"/tmp/.X11-unix/X{number}": x11 / f"X{number}", "/auth": auth}
+        yield mounts, dict(DISPLAY=name, XAUTHORITY="/auth", MESA_VK_WSI_DEBUG="sw")
 
 
 def base_sandbox():
@@ -199,12 +204,19 @@ def report_failure(logs, debug):
                 print(line[:500], file=sys.stderr)
 
 
-def run_client(command, tmp, timeout):
+def confine():
+    """Keep crashes out of the core dump service and clean up on SIGTERM."""
+    # A pipe handler such as systemd-coredump ignores 0.
+    resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
+
+
+def run_client(command, tmp, timeout, env=None):
     # A terminal opened with TIOCGPTPEER can return O_CLOEXEC in
     # F_GETFL. The Sentry copies it into F_SETFL to enable nonblocking
     # I/O and its seccomp filter kills it. These tests need no terminal.
     # Stream game output as it arrives, including on long runs.
-    with subprocess.Popen(command, cwd=tmp,
+    with subprocess.Popen(command, cwd=tmp, env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as proc:
         deadline = time.monotonic() + timeout
@@ -253,7 +265,7 @@ def sandbox(tmp, label, command, env, mounts, dmabuf=False, debug=False, timeout
     # writable /tmp on a read-only root. Mount it before the socket.
     if game_dir is not None:
         spec["mounts"].insert(0, {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
-                                  "options": ["mode=1777", "nosuid", "nodev"]})
+                                  "options": ["mode=1777", "size=4g", "nosuid", "nodev"]})
     (tmp / "config.json").write_text(json.dumps(spec))
     logs = tmp / label
     logs.mkdir()
@@ -265,12 +277,14 @@ def sandbox(tmp, label, command, env, mounts, dmabuf=False, debug=False, timeout
     if debug:
         logging.append("--debug")
     code = None
+    # runsc hands its environment to the Sentry and the gofer.
+    host_env = {"PATH": "/usr/bin:/bin"}
     try:
-        code = run_client([*runsc, *logging, "run", label], tmp, timeout)
+        code = run_client([*runsc, *logging, "run", label], tmp, timeout, host_env)
         return code
     finally:
         if any((tmp / "state").glob(f"{label}_*.state")):
-            subprocess.run([*runsc, "delete", "--force", label], cwd=tmp, timeout=10)
+            subprocess.run([*runsc, "delete", "--force", label], cwd=tmp, timeout=10, env=host_env)
         if code != 0:
             report_failure(logs, debug)
 
@@ -311,6 +325,10 @@ def check_imports(tmp, debug):
             conn, _ = server.accept()
             with conn:
                 socket.send_fds(conn, [b"p"], [pidfd])
+                if extra:
+                    for tag, fd in ((b"c", device), (b"s", server.fileno()), (b"f", disk),
+                                    (b"t", timer), (b"m", shm)):
+                        socket.send_fds(conn, [tag], [fd])
                 socket.send_fds(conn, [b"d"], [dma])
                 conn.settimeout(10)
                 data = bytearray()
@@ -325,10 +343,6 @@ def check_imports(tmp, debug):
 
         with ThreadPoolExecutor(1) as pool:
             for enabled in (False, True):
-                if extra:
-                    for tag, fd in ((b"c", device), (b"s", server.fileno()), (b"f", disk),
-                                    (b"t", timer), (b"m", shm)):
-                        socket.send_fds(conn, [tag], [fd])
                 mode = "enabled" if enabled else "disabled"
                 task = pool.submit(serve, enabled)
                 code = sandbox(tmp, "import-" + mode, ["/test/import", mode], {},
@@ -499,7 +513,7 @@ def checks(tmp, args):
                         mounts["/socket"] = venus_socket.parent
                         env = dict(guest, **xenv)
                     done = threading.Event()
-                    samples = pool.submit(watch_pixels, tmp / "Xvfb_screen0", done)
+                    samples = pool.submit(watch_pixels, tmp / "screen" / "Xvfb_screen0", done)
                     try:
                         passed = check(label, cube, mounts=mounts, env=env,
                                        dmabuf=args.dmabuf and not software)
@@ -712,6 +726,7 @@ def main():
     for icd in [VENUS] + ([LVP] if args.lavapipe or args.display else []):
         if not icd.is_file():
             parser.error(f"missing {icd}")
+    confine()
     subprocess.run(["runsc", "--version"], check=True)
     if args.dmabuf:
         flags = subprocess.run(["runsc", "flags"], stdout=subprocess.PIPE,

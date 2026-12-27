@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
 """Compare SuperTuxKart render-loop timings. Run in a Wayland session."""
 import argparse
 import contextlib
@@ -157,6 +157,7 @@ def main():
         parser.error("need at least one mode and one measured round")
     if not os.getenv("WAYLAND_DISPLAY") or not os.getenv("XDG_RUNTIME_DIR"):
         parser.error("run in a Wayland session")
+    probe.confine()
     out = Path(tempfile.mkdtemp(prefix="stk-", dir=".")).resolve()
     print(f"Results in {out}", flush=True)
     sizes = list(dict.fromkeys(args.sizes or ["1920x1080" if args.heavy else "800x600"]))
