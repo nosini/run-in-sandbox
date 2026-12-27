@@ -1141,8 +1141,7 @@ def inside_launch(cap, argv):
     os.setgroups(groups)
     os.setgid(g_gid)
     os.setuid(g_uid)                        # drops every capability with root
-    # Only now: own() cut short can leave files of the sandbox's not shared with you.
-    end_with(lay["parent"])
+    end_with(lay["parent"])                 # again, under the new uid
     relay_output(g_uid)
     # What it makes is then open to its group, and so to you (see share()).
     os.umask(0o002)
@@ -2372,6 +2371,7 @@ def main():
     cmd, cap, rest = args[0], args[1], args[2:]
     if cmd == "launch":
         parent, rest = launch_parent(rest)
+        end_with(parent)
     if rest[:1] == ["--"]:
         rest = rest[1:]
     if cmd not in ("index", "ids", "run", "launch", "share", "forget"):

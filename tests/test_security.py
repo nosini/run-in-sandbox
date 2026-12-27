@@ -12174,6 +12174,8 @@ class SeparateUidTests(unittest.TestCase):
                 proc.wait(timeout=10)
                 self.assert_gone(int(said[1]))
                 self.assertEqual(proc.stdout.read(), "", "the sandbox started")
+                # Nor is anything done for it: this marks files handed over.
+                self.assertFalse((self.home / "game-sandboxes" / name / ".shared").exists())
 
     def test_a_launch_killed_while_it_hands_files_over_leaves_them_ours(self):
         # What it had already given the sandbox's user, without the entries
@@ -12205,6 +12207,23 @@ class SeparateUidTests(unittest.TestCase):
                 self.assertEqual(moved.stat().st_uid, self.sandbox_uid("cut-short"))
                 self.assertEqual(moved.read_text(), "still ourstheirs\n")
                 moved.write_text("ours again")
+
+    def test_launch_ends_with_its_launcher_while_it_hands_files_over(self):
+        # Not only once it has the sandbox's uid: a large capture takes time.
+        setfacl = self.venus_stub() / "setfacl"
+        setfacl.write_text('#!/bin/sh\n'
+                           'case " $* " in *" u:0:rwX,"*)\n'
+                           '    echo "sharing $PPID"\n'
+                           '    while [ -d "/proc/$PPID" ]; do sleep 0.02; done; exit 1 ;;\n'
+                           'esac\n'
+                           'exec /usr/bin/setfacl "$@"\n')
+        setfacl.chmod(0o755)
+        proc = self.start_launch("sharing")
+        said = proc.stdout.readline().split()
+        self.assertEqual(said[:1], ["sharing"])
+        proc.kill()
+        proc.wait(timeout=10)
+        self.assert_gone(int(said[1]))
 
     save_prefs = SecurityTests.save_prefs
     launch_marked = SecurityTests.launch_marked
