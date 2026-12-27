@@ -152,10 +152,17 @@ Focus the 800×600 window. Space should pause the cube and Space again
 should resume rotation. Press Escape within two minutes to finish. A pass
 means the client exited successfully. Check the image and input by eye.
 
-Only gamescope gets the desktop Wayland socket. Its private Xwayland runs
-with DRI3 disabled. The cube renders through Venus and copies frames over
-X11. For an automated 60-frame run without a desktop, use
-`--gamescope headless`. Both gamescope modes require `--dmabuf`.
+With `--gamescope`, only gamescope gets the desktop Wayland socket.
+Its private Xwayland runs with DRI3 disabled. The cube renders through
+Venus and copies frames over X11. For an automated 60-frame run without
+a desktop, use `--gamescope headless`.
+
+To compare the same client without gamescope, replace `--gamescope`
+with `--xwayland`. This opens a private 800×600 Xwayland window on the
+Wayland desktop. Xwayland uses shared memory (`-shm`) and has no GPU
+devices. Only the render server needs GPU access. There is no window
+manager inside this window, so use a single-window game. Both display
+options require `--dmabuf`.
 
 If runsc exits during startup, add `--debug`. This runs `/usr/bin/true` in
 gVisor first, without a display, renderer socket or DMA-BUF support. Failed
@@ -178,7 +185,8 @@ for tests with trusted programs.
 
 Use a **trusted x86-64 Linux game** with an X11 Vulkan renderer. Put
 `--game` last, followed by the host game folder and the command as it
-runs inside gVisor. This runs the game in place of the gamescope cube.
+runs inside gVisor. This runs the game in place of the cube with either
+`--gamescope` or `--xwayland`.
 The folder appears read-only at `/game`, the game's working directory.
 Arguments after the program go straight to it.
 
@@ -210,7 +218,9 @@ nothing about the displayed image. For keyboard control, replace
 To investigate flashing without opening a desktop window, replace
 `--gamescope` with `--gamescope headless --check-frames`. The probe
 samples a 320×8 strip through the centre of the focused 800×600 X11
-window before gamescope composites it. It requires three or more changes
+window before gamescope composites it. With `--xwayland --check-frames`
+the probe samples the private X11 root window instead, so focus changes
+are not counted. It requires three or more changes
 and reports the number of near-uniform grey, black or white samples
 (`flat`), mean RGB changes of at least 64 out of 255 (`brightness-jumps`)
 and changes of focused window. It skips initial blank samples and ignores

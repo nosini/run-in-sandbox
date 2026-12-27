@@ -5,8 +5,8 @@ Run from the checkout on x86-64 openSUSE with runsc (including gvisor-bin),
 bubblewrap, gcc, vulkan-headers, vulkan-devel, libvulkan_virtio and
 virglrenderer-test-server.
 --lavapipe needs libvulkan_lvp and access to /dev/udmabuf. --display also needs
-Xvfb, vkcube and libvulkan_lvp. --gamescope needs gamescope, Xwayland and
-vkcube (unless running a game). Use only trusted programs with this test build.
+Xvfb, vkcube and libvulkan_lvp. Window tests need Xwayland and, for the cube,
+vkcube. --gamescope also needs gamescope. Use only trusted programs here.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -73,11 +73,15 @@ def display(tmp):
                                                 MESA_VK_WSI_DEBUG="sw")
 
 
-def gpu_sandbox(software):
-    args = ["bwrap", "--unshare-all", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+def base_sandbox():
+    return ["bwrap", "--unshare-all", "--die-with-parent", "--ro-bind", "/usr", "/usr",
             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
             "--tmpfs", "/tmp", "--clearenv", "--setenv", "PATH", "/usr/bin",
             "--setenv", "HOME", "/tmp", "--setenv", "XDG_RUNTIME_DIR", "/tmp"]
+
+
+def gpu_sandbox(software):
+    args = base_sandbox()
     if software:
         args += ["--setenv", "VK_DRIVER_FILES", LVP]
         args += ["--dev-bind", "/dev/udmabuf", "/dev/udmabuf"]
@@ -97,24 +101,49 @@ def renderer(tmp, software):
                    "--socket-path", "/socket/venus"]
 
 
-@contextlib.contextmanager
-def gamescope(tmp, backend, software):
+def display_sandbox(tmp, cmd, wayland):
     # Private mount and network namespaces separate both filesystem
     # and abstract X11 sockets from the desktop, even for the same :N.
     x11 = tmp / "x11"
     x11.mkdir(mode=0o700)
-    cmd = gpu_sandbox(software) + [
-        "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-        "--ro-bind", "/etc", "/etc", "--bind", x11, "/tmp/.X11-unix",
-        "--perms", "0700", "--dir", "/run/gs", "--setenv", "XDG_RUNTIME_DIR", "/run/gs",
-        "--ro-bind", shutil.which("Xwayland"), "/run/xwayland-real",
-        "--ro-bind", HERE / "xwayland-no-glamor", "/usr/bin/Xwayland",
-    ]
-    if backend == "wayland":
+    cmd += ["--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+            "--ro-bind", "/etc", "/etc", "--bind", x11, "/tmp/.X11-unix",
+            "--perms", "0700", "--dir", "/run/gs", "--setenv", "XDG_RUNTIME_DIR", "/run/gs"]
+    if wayland:
         parent = Path(os.environ["XDG_RUNTIME_DIR"]) / os.environ["WAYLAND_DISPLAY"]
         if not parent.is_socket():
             raise RuntimeError(f"No desktop Wayland socket at {parent}")
         cmd += ["--ro-bind", parent, "/run/gs/parent", "--setenv", "WAYLAND_DISPLAY", "parent"]
+    return x11
+
+
+@contextlib.contextmanager
+def xwayland(tmp):
+    # A single root window presented with wl_shm. Only the vtest server
+    # needs a GPU in this mode.
+    cmd = base_sandbox()
+    x11 = display_sandbox(tmp, cmd, True)
+    cmd += ["--", "Xwayland", "-shm", "-geometry", "800x600", "-noreset",
+            "-nolisten", "tcp", "-displayfd", "1"]
+    with (tmp / "xwayland.log").open("w") as log, service(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log) as server:
+        if not select.select([server.stdout], [], [], 15)[0]:
+            raise RuntimeError("Timed out waiting for Xwayland")
+        number = server.stdout.readline().strip()
+        if not number.isdigit():
+            raise RuntimeError("Xwayland did not return a display number")
+        sock = x11 / f"X{int(number)}"
+        if sock.is_symlink() or not sock.is_socket():
+            raise RuntimeError("Missing private Xwayland socket")
+        yield {f"/tmp/.X11-unix/{sock.name}": sock}, f":{int(number)}"
+
+
+@contextlib.contextmanager
+def gamescope(tmp, backend, software):
+    cmd = gpu_sandbox(software)
+    x11 = display_sandbox(tmp, cmd, backend == "wayland")
+    cmd += ["--ro-bind", shutil.which("Xwayland"), "/run/xwayland-real",
+            "--ro-bind", HERE / "xwayland-no-glamor", "/usr/bin/Xwayland"]
     if not software:
         # Gamescope needs primary node metadata for Vulkan device discovery
         # even without a desktop. Bubblewrap's ordinary bind sets nodev.
@@ -311,21 +340,23 @@ def watch_pixels(path, done):
     return False
 
 
-def sample_game(path, done):
+def sample_game(path, done, rootful):
     # Connect only to the private Xwayland socket. Keep the connection
-    # open during startup because Xwayland terminates with its last client.
+    # open during startup because gamescope's Xwayland terminates with its last client.
     x11 = runpy.run_path(str(HERE / "dri3_open_probe.py"))
     reply = x11["reply"]
     samples = changes = blanks = jumps = switches = 0
     previous = level = window = None
     try:
-        sock, _, _, _ = x11["connect"](str(path), timeout=2)
+        sock, _, root, _ = x11["connect"](str(path), timeout=2)
         with sock:
             while not done.wait(.005):
-                sock.sendall(struct.pack("<BxH", 43, 1))  # GetInputFocus
-                focus, = struct.unpack_from("<I", reply(sock, []), 8)
-                if focus < 2:
-                    continue
+                focus = root
+                if not rootful:
+                    sock.sendall(struct.pack("<BxH", 43, 1))  # GetInputFocus
+                    focus, = struct.unpack_from("<I", reply(sock, []), 8)
+                    if focus < 2:
+                        continue
                 # GetImage on a strip through the middle of an 800x600 game.
                 sock.sendall(struct.pack("<BBHIhhHHI", 73, 2, 5, focus, 240, 296, 320, 8, 0xFFFFFFFF))
                 try:
@@ -431,8 +462,10 @@ def checks(tmp, args):
                         failures.append(label + "-pixels")
                     elif passed:
                         print(f"{label}: verified changing pixels", flush=True)
-        if args.gamescope and not failures:
-            with gamescope(tmp, args.gamescope, args.lavapipe) as (mounts, name):
+        if (args.gamescope or args.xwayland) and not failures:
+            mode = "xwayland" if args.xwayland else "gamescope"
+            window = xwayland(tmp) if args.xwayland else gamescope(tmp, args.gamescope, args.lavapipe)
+            with window as (mounts, name):
                 mounts["/socket"] = venus_socket.parent
                 env = dict(guest, DISPLAY=name, MESA_VK_WSI_DEBUG="sw")
                 if args.game:
@@ -445,9 +478,9 @@ def checks(tmp, args):
                         done = threading.Event()
                         if args.check_frames:
                             path = mounts[f"/tmp/.X11-unix/X{name[1:]}"]
-                            samples = pool.submit(sample_game, path, done)
+                            samples = pool.submit(sample_game, path, done, args.xwayland)
                         try:
-                            passed = check("gvisor-gamescope-game", command, mounts=mounts, env=env,
+                            passed = check(f"gvisor-{mode}-game", command, mounts=mounts, env=env,
                                            timeout=300, game_dir=folder)
                         finally:
                             done.set()
@@ -460,9 +493,9 @@ def checks(tmp, args):
                     if args.gamescope == "headless":
                         cube += ["--c", "60"]
                     else:
-                        print("Focus the gamescope window. Space pauses or resumes the cube. "
+                        print("Focus the window. Space pauses or resumes the cube. "
                               "Press Escape to finish within 2 minutes.", flush=True)
-                    check("gvisor-gamescope-cube", cube, mounts=mounts, env=env, timeout=120)
+                    check(f"gvisor-{mode}-cube", cube, mounts=mounts, env=env, timeout=120)
     if failures:
         raise RuntimeError("Failed: " + ", ".join(failures))
 
@@ -473,14 +506,17 @@ def main():
                         help="test runsc startup first and show runtime logs on failure")
     parser.add_argument("--lavapipe", action="store_true", help="use a software Vulkan server")
     parser.add_argument("--display", action="store_true", help="also try 60 frames on private Xvfb")
-    parser.add_argument("--gamescope", nargs="?", const="wayland", choices=("wayland", "headless"),
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument("--xwayland", action="store_true",
+                        help="present in a private Xwayland window on Wayland without gamescope")
+    window.add_argument("--gamescope", nargs="?", const="wayland", choices=("wayland", "headless"),
                         help="run the game or cube in nested gamescope (60 frames for the headless cube)")
     parser.add_argument("--dmabuf", action="store_true",
                         help="enable DMA-BUF import in a locally patched runsc")
     parser.add_argument("--check-frames", action="store_true",
-                        help="sample the focused game's X11 pixels before gamescope composition")
+                        help="sample the game's X11 pixels before desktop presentation")
     parser.add_argument("--game", nargs=argparse.REMAINDER, metavar="ARG",
-                        help="run a trusted native game instead of the gamescope cube. "
+                        help="run a trusted native game instead of the cube. "
                              "Use --game DIR /game/PROGRAM [ARGS...] last")
     args = parser.parse_args()
     if args.check_frames and not args.game:
@@ -488,8 +524,8 @@ def main():
     if args.check_frames and not (HERE / "dri3_open_probe.py").is_file():
         parser.error("--check-frames needs virtual-gpu/dri3_open_probe.py")
     if args.game is not None:
-        if not args.gamescope or len(args.game) < 2 or not all(args.game[:2]):
-            parser.error("use --gamescope --game DIR /game/PROGRAM [ARGS...]")
+        if not (args.gamescope or args.xwayland) or len(args.game) < 2 or not all(args.game[:2]):
+            parser.error("use --gamescope or --xwayland followed by --game DIR /game/PROGRAM [ARGS...]")
         folder = Path(args.game[0]).resolve()
         if not folder.is_dir() or Path.home().resolve().is_relative_to(folder):
             parser.error("give a dedicated game folder")
@@ -499,15 +535,17 @@ def main():
     tools = ["runsc", "cc", "bwrap", "virgl_test_server"]
     if args.display:
         tools.extend(["Xvfb", "vkcube"])
-    if args.gamescope:
+    if args.gamescope or args.xwayland:
         if not args.dmabuf:
-            parser.error("--gamescope requires --dmabuf")
-        if not os.access(HERE / "xwayland-no-glamor", os.X_OK):
-            parser.error("--gamescope needs the executable virtual-gpu/xwayland-no-glamor")
-        if args.gamescope == "wayland" and not (
+            parser.error("--gamescope and --xwayland require --dmabuf")
+        if args.gamescope:
+            if not os.access(HERE / "xwayland-no-glamor", os.X_OK):
+                parser.error("--gamescope needs the executable virtual-gpu/xwayland-no-glamor")
+            tools.append("gamescope")
+        if args.gamescope != "headless" and not (
                 os.environ.get("WAYLAND_DISPLAY") and os.environ.get("XDG_RUNTIME_DIR")):
-            parser.error("--gamescope needs a Wayland session")
-        tools.extend(["gamescope", "Xwayland"])
+            parser.error("a visible window needs a Wayland session")
+        tools.append("Xwayland")
         if not args.game:
             tools.append("vkcube")
     for tool in tools:
