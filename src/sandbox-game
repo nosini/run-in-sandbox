@@ -4994,7 +4994,8 @@ fi
 # The render server's folder; a killed earlier launch may have left one.
 if [ -n "$VENUS_DIR" ]; then
     [ -d "$VENUS_CACHE" ] || mkdir -m 0700 -- "$VENUS_CACHE"
-    [ -d "$VENUS_BASE" ] || mkdir -m 0700 -- "$VENUS_BASE"
+    # Another launch may be making it as well.
+    [ -d "$VENUS_BASE" ] || mkdir -m 0700 -- "$VENUS_BASE" 2>/dev/null || [ -d "$VENUS_BASE" ]
     rm -rf -- "$VENUS_DIR"
     mkdir -m 0700 -- "$VENUS_DIR" "$VENUS_SOCK_DIR"
 fi

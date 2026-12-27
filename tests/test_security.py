@@ -10137,6 +10137,16 @@ time.sleep(600)
         self.assertIn(("--unix-connect", "/run/sandbox-venus/venus.sock"), inner_pairs)
         self.assertIn(("--unix-connect", f"{self.runtime}/discord-ipc-0"), inner_pairs)
 
+    def test_virtualized_gpu_launches_can_start_together(self):
+        # Another launch makes the folder both use after this one looked.
+        self.venus_stub()
+        mkdir = self.base / "bin/mkdir"
+        mkdir.write_text('#!/bin/sh\nfor last; do :; done\n'
+                         f'[ "$last" != {self.runtime}/sandbox-venus ] || /usr/bin/mkdir "$last"\n'
+                         'exec /usr/bin/mkdir "$@"\n')
+        mkdir.chmod(0o755)
+        self.recorded_args("--virtual-gpu", "--headless")
+
     def test_virtualized_gpu_socket_path_fits_sun_path(self):
         # sun_path holds 108 bytes including its NUL; a long sandbox name
         # must not make the launch fail with a path the kernel cannot take.
