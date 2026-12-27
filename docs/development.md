@@ -159,7 +159,8 @@ a desktop, use `--gamescope headless`.
 
 To compare the same client without gamescope, replace `--gamescope`
 with `--xwayland`. This opens a private 800×600 Xwayland window on the
-Wayland desktop. Xwayland uses shared memory (`-shm`) and has no GPU
+Wayland desktop. For a larger window add `--size 1920x1080` and give the
+game the same resolution. Xwayland uses shared memory (`-shm`) and has no GPU
 devices. Only the render server needs GPU access. There is no window
 manager inside this window, so use a single-window game. Both display
 options require `--dmabuf`.

@@ -20,6 +20,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import re
 import runpy
 import secrets
 import select
@@ -502,7 +503,7 @@ def checks(tmp, args):
                         print(f"{label}: verified changing pixels", flush=True)
         if (args.gamescope or args.xwayland) and not failures:
             mode = "xwayland" if args.xwayland else "gamescope"
-            window = xwayland(tmp) if args.xwayland else gamescope(tmp, args.gamescope, args.lavapipe)
+            window = xwayland(tmp, args.size) if args.xwayland else gamescope(tmp, args.gamescope, args.lavapipe)
             with window as (mounts, name):
                 mounts["/socket"] = venus_socket.parent
                 env = dict(guest, DISPLAY=name, MESA_VK_WSI_DEBUG="sw")
@@ -570,7 +571,8 @@ def checks(tmp, args):
                     elif passed:
                         print("Check the game's renderer for Virtio-GPU Venus.")
                 else:
-                    cube = ["/usr/bin/vkcube", "--wsi", "xcb", "--width", "800", "--height", "600"]
+                    width, height = args.size.split("x")
+                    cube = ["/usr/bin/vkcube", "--wsi", "xcb", "--width", width, "--height", height]
                     if args.gamescope == "headless":
                         cube += ["--c", "60"]
                     else:
@@ -592,6 +594,9 @@ def main():
                         help="present in a private Xwayland window on Wayland without gamescope")
     window.add_argument("--gamescope", nargs="?", const="wayland", choices=("wayland", "headless"),
                         help="run the game or cube in nested gamescope (60 frames for the headless cube)")
+    parser.add_argument("--size", default="800x600", metavar="WxH",
+                        help="size of the --xwayland window (default 800x600). "
+                             "Set the game's own resolution to match")
     parser.add_argument("--dmabuf", action="store_true",
                         help="enable DMA-BUF import in a locally patched runsc")
     parser.add_argument("--check-frames", action="store_true",
@@ -607,6 +612,11 @@ def main():
                         help="run a trusted game instead of the cube. "
                              "Use --game DIR /game/PROGRAM [ARGS...] last")
     args = parser.parse_args()
+    size = re.fullmatch(r"([1-9]\d{2,3})x([1-9]\d{2,3})", args.size)
+    if not size or int(size[1]) < 800 or int(size[2]) < 600:
+        parser.error("--size needs WxH of at least 800x600")
+    if args.size != "800x600" and not args.xwayland:
+        parser.error("--size requires --xwayland")
     runner = "--proton" if args.proton else "--dxvk" if args.dxvk else None
     args.d3d11 = bool(runner) and args.game is None
     if runner:
