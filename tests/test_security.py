@@ -7,6 +7,7 @@ recorders for display policy checks, without opening a game window.
 import contextlib
 import ctypes
 import errno
+import fcntl
 import glob
 import importlib.util
 from importlib.machinery import SourceFileLoader
@@ -10220,7 +10221,7 @@ time.sleep(600)
             "bwrap": str(server_bwrap),
             "bwrap_args": [],
             "server_exec": str(server),
-            "acl": "", "policy": "", "rules": []}))
+            "acl": "", "policy": "", "rules": [], "launcher": os.getpid()}))
 
         info_r, info_w = os.pipe()
         go_r, go_w = os.pipe()
@@ -10325,7 +10326,7 @@ time.sleep(600)
             "bwrap": str(server_bwrap),
             "bwrap_args": [],
             "server_exec": str(server),
-            "acl": "", "policy": "", "rules": []}))
+            "acl": "", "policy": "", "rules": [], "launcher": os.getpid()}))
         return work, wrapper, game
 
     def test_virtualized_gpu_readiness_does_not_connect_to_socket(self):
@@ -12104,6 +12105,31 @@ class SeparateUidTests(unittest.TestCase):
                     os.kill(pids[0], signal.SIGKILL)
                 self.assert_gone(int(said[1]))
 
+    def test_no_sandbox_starts_for_a_launcher_killed_before_it(self):
+        # Killed while systemd-run still makes the scope: what it then starts
+        # has another parent from the beginning, and must not settle for it.
+        bindir = self.venus_stub()
+        self.bwrap_stand_in(bindir)
+        systemd_run = bindir / "systemd-run"
+        systemd_run.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = --help ]; then echo "--expand-environment=BOOL"; exit 0; fi\n'
+            'case " $* " in *" --unit "*)\n'
+            '    echo "scope $$"\n'
+            '    while [ -d "/proc/$PPID" ]; do sleep 0.02; done ;;\n'
+            'esac\n'
+            'while [ "$1" != -- ]; do shift; done; shift; exec "$@"\n')
+        systemd_run.chmod(0o755)
+        for name, options in (("plain", ()), ("venus", ("--virtual-gpu",))):
+            with self.subTest(name=name):
+                proc = self.start_launch(name, *options)
+                said = proc.stdout.readline().split()
+                self.assertEqual(said[:1], ["scope"])
+                proc.kill()
+                proc.wait(timeout=10)
+                self.assert_gone(int(said[1]))
+                self.assertEqual(proc.stdout.read(), "", "the sandbox started")
+
     save_prefs = SecurityTests.save_prefs
     launch_marked = SecurityTests.launch_marked
     renpy_windows_release = SecurityTests.renpy_windows_release
@@ -12930,6 +12956,33 @@ print(json.dumps({"owner": st.st_uid, "mode": stat.S_IMODE(st.st_mode), "peer": 
     assert_gone = SeparateUidTests.assert_gone
     test_sandbox_ends_with_a_parent_killed_before_bwrap_starts = \
         SeparateUidTests.test_sandbox_ends_with_a_parent_killed_before_bwrap_starts
+    test_no_sandbox_starts_for_a_launcher_killed_before_it = \
+        SeparateUidTests.test_no_sandbox_starts_for_a_launcher_killed_before_it
+
+    def test_launch_ends_with_its_launcher_while_it_waits_for_its_turn(self):
+        # Not only once it has a namespace and every folder: until then it
+        # would hold up this user's other launches.
+        path = self.runtime / "sandbox-game-nsresourced.lock"
+
+        def has_it_open(process):
+            try:
+                return any(os.readlink(fd) == str(path) for fd in (process / "fd").iterdir())
+            except OSError:
+                return False
+
+        with path.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proc = self.start_launch("waiting")
+            deadline = time.monotonic() + 15
+            waiting = []
+            while not waiting and time.monotonic() < deadline:
+                time.sleep(0.05)
+                waiting = [int(p.name) for p in Path("/proc").glob("[0-9]*")
+                           if "managed-launch" in cmdline(p) and has_it_open(p)]
+            self.assertEqual(len(waiting), 1)
+            proc.kill()
+            proc.wait(timeout=10)
+            self.assert_gone(waiting[0])
 
 
 class InstallScriptTests(unittest.TestCase):
