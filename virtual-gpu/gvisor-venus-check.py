@@ -7,7 +7,9 @@ virglrenderer-test-server.
 --lavapipe needs libvulkan_lvp and access to /dev/udmabuf. --display also needs
 Xvfb, vkcube and libvulkan_lvp. Window tests need Xwayland and, for the cube,
 vkcube. --gamescope also needs gamescope. --audio needs the project's
-playback-only sandbox-pulse server. Use only trusted programs here.
+playback-only sandbox-pulse server. --dxvk uses the openSUSE wine and dxvk
+packages and needs mingw64-cross-gcc for the built-in D3D11 test.
+Use only trusted programs here.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +36,8 @@ HERE = Path(__file__).resolve().parent
 ICDS = Path("/usr/share/vulkan/icd.d")
 VENUS = ICDS / "virtio_icd.x86_64.json"
 LVP = ICDS / "lvp_icd.x86_64.json"
+DXVK = Path("/usr/libexec/dxvk/lib64")
+MINGW = "x86_64-w64-mingw32-gcc"
 
 
 @contextlib.contextmanager
@@ -341,13 +345,14 @@ def watch_pixels(path, done):
     return False
 
 
-def sample_game(path, done, rootful):
+def sample_game(path, done, rootful, d3d11=False):
     # Connect only to the private Xwayland socket. Keep the connection
     # open during startup because gamescope's Xwayland terminates with its last client.
     x11 = runpy.run_path(str(HERE / "dri3_open_probe.py"))
     reply = x11["reply"]
     samples = changes = blanks = jumps = switches = 0
     previous = level = window = None
+    positions = set()
     try:
         sock, _, root, _ = x11["connect"](str(path), timeout=2)
         with sock:
@@ -376,6 +381,14 @@ def sample_game(path, done, rootful):
                 # the blank window while the game is still loading.
                 rgb = image[32::4] + image[33::4] + image[34::4]
                 samples += 1
+                if d3d11:
+                    # Wine startup can change the screen. Look for the disk
+                    # from d3d11.c at different positions on the middle row.
+                    start = 32 + 4 * 320 * 4
+                    row = image[start:start + 320 * 4]
+                    left = row.find(bytes((191, 223, 32)))  # BGR, UNORM8
+                    if left >= 0 and left % 4 == 0:
+                        positions.add(left // 4)
                 if rgb == previous:
                     continue
                 flat = max(rgb) - min(rgb) < 8
@@ -392,6 +405,9 @@ def sample_game(path, done, rootful):
         raise RuntimeError(f"X11 sampling failed: {exc}") from exc
     print(f"X11 samples={samples} changes={changes} flat={blanks} "
           f"brightness-jumps={jumps} window-switches={switches}", flush=True)
+    if d3d11:
+        print(f"D3D11 disk positions seen on X11: {len(positions)}", flush=True)
+        return len(positions) >= 10
     return changes >= 3
 
 
@@ -473,6 +489,19 @@ def checks(tmp, args):
                     folder, *command = args.game
                     env.update(PATH="/usr/bin:/bin", LANG="C.UTF-8", USER="player",
                                SDL_VIDEODRIVER="x11")
+                    if args.dxvk:
+                        # Only expose the 64-bit Wine runtime. With the i386 DLLs
+                        # mounted, Wine can hang in a 32-bit prefix setup helper.
+                        mounts["/usr/share/wine"] = "/usr/share/wine"
+                        mounts["/dxvk"] = DXVK
+                        mounts["/dxvk.sh"] = HERE / "gvisor/dxvk.sh"
+                        for path in ("/usr/share/xkeyboard-config-2", "/usr/share/glvnd"):
+                            if Path(path).is_dir():
+                                mounts[path] = path
+                        env.update(WINEARCH="win64", WINEPREFIX="/tmp/pfx", WINE_GRAPHICS_DRIVER="x11",
+                                   WINEDLLOVERRIDES="mscoree,mshtml=", WINEDEBUG="fixme-all" if args.debug else "-all",
+                                   DXVK_LOG_PATH="none", DXVK_FILTER_DEVICE_NAME="Virtio-GPU Venus")
+                        command = ["/bin/sh", "/dxvk.sh", *command]
                     if args.pulse_socket:
                         # Keep Pulse on the byte stream across the Sentry boundary.
                         config = tmp / "client.conf"
@@ -486,21 +515,29 @@ def checks(tmp, args):
                                    SDL_AUDIODRIVER="pulseaudio", ALSOFT_DRIVERS="pulse")
                     else:
                         env.update(SDL_AUDIODRIVER="dummy", ALSOFT_DRIVERS="null")
-                    print("Trusted game test. /game is read-only. Quit within 5 minutes. "
-                          "Settings and saves are discarded.", flush=True)
+                    if args.d3d11:
+                        print("Wine and DXVK test. The moving disk closes automatically.", flush=True)
+                    else:
+                        print("Trusted game test. /game is read-only. Quit within 5 minutes. "
+                              "Settings and saves are discarded.", flush=True)
                     with ThreadPoolExecutor(1) as pool:
                         done = threading.Event()
                         if args.check_frames:
                             path = mounts[f"/tmp/.X11-unix/X{name[1:]}"]
-                            samples = pool.submit(sample_game, path, done, args.xwayland)
+                            samples = pool.submit(sample_game, path, done, args.xwayland, args.d3d11)
                         try:
-                            passed = check(f"gvisor-{mode}-game", command, mounts=mounts, env=env,
-                                           timeout=300, game_dir=folder)
+                            label = f"gvisor-{mode}-" + ("d3d11" if args.d3d11 else "game")
+                            passed = check(label, command, mounts=mounts, env=env,
+                                           timeout=90 if args.d3d11 else 300, game_dir=folder)
                         finally:
                             done.set()
                         if args.check_frames and passed and not samples.result():
+                            if args.d3d11:
+                                raise RuntimeError("D3D11 disk not seen at 10 distinct positions on X11")
                             raise RuntimeError("Too few changing X11 samples")
-                    if passed:
+                    if args.d3d11 and passed:
+                        print(f"{label}: PASS (moving disk verified on X11)")
+                    elif passed:
                         print("Check the game's renderer for Virtio-GPU Venus.")
                 else:
                     cube = ["/usr/bin/vkcube", "--wsi", "xcb", "--width", "800", "--height", "600"]
@@ -531,10 +568,24 @@ def main():
                         help="sample the game's X11 pixels before desktop presentation")
     parser.add_argument("--audio", action="store_true",
                         help="connect the game to the playback-only sandbox-pulse server")
+    parser.add_argument("--dxvk", action="store_true",
+                        help="run a 64-bit Windows D3D11 test or --game executable with Wine and DXVK")
     parser.add_argument("--game", nargs=argparse.REMAINDER, metavar="ARG",
-                        help="run a trusted native game instead of the cube. "
+                        help="run a trusted game instead of the cube. "
                              "Use --game DIR /game/PROGRAM [ARGS...] last")
     args = parser.parse_args()
+    args.d3d11 = args.dxvk and args.game is None
+    if args.dxvk:
+        if not (args.gamescope or args.xwayland):
+            parser.error("--dxvk requires --xwayland or --gamescope")
+        for path in (HERE / "gvisor/dxvk.sh", DXVK / "d3d11.dll", DXVK / "dxgi.dll",
+                     Path("/usr/share/wine/wine.inf")):
+            if not path.is_file():
+                parser.error(f"--dxvk needs {path}")
+        if args.d3d11:
+            if not (HERE / "gvisor/d3d11.c").is_file():
+                parser.error("--dxvk needs virtual-gpu/gvisor/d3d11.c for the built-in test")
+            args.check_frames = True
     args.pulse_socket = None
     if args.audio:
         if not args.game:
@@ -554,7 +605,7 @@ def main():
         except OSError as exc:
             parser.error(f"cannot connect to sandbox-pulse at {pulse}: {exc}")
         args.pulse_socket = pulse
-    if args.check_frames and not args.game:
+    if args.check_frames and not (args.game or args.d3d11):
         parser.error("--check-frames requires --game")
     if args.check_frames and not (HERE / "dri3_open_probe.py").is_file():
         parser.error("--check-frames needs virtual-gpu/dri3_open_probe.py")
@@ -565,6 +616,10 @@ def main():
         if not folder.is_dir() or Path.home().resolve().is_relative_to(folder):
             parser.error("give a dedicated game folder")
         args.game[0] = folder
+        if args.dxvk:
+            exe = Path(args.game[1])
+            if not exe.is_relative_to("/game") or ".." in exe.parts or exe.suffix.lower() != ".exe":
+                parser.error("--dxvk needs a 64-bit Windows program at /game/PROGRAM.exe")
     if os.getuid() == 0:
         parser.error("run as an ordinary user")
     tools = ["runsc", "cc", "bwrap", "virgl_test_server"]
@@ -581,11 +636,15 @@ def main():
                 os.environ.get("WAYLAND_DISPLAY") and os.environ.get("XDG_RUNTIME_DIR")):
             parser.error("a visible window needs a Wayland session")
         tools.append("Xwayland")
-        if not args.game:
+        if args.dxvk:
+            tools.extend(["/usr/bin/wine", "/usr/bin/wineserver"])
+            if args.d3d11:
+                tools.append(MINGW)
+        elif not args.game:
             tools.append("vkcube")
     for tool in tools:
         if not shutil.which(tool):
-            parser.error(f"{tool} missing from PATH")
+            parser.error(f"missing executable: {tool}")
     for icd in [VENUS] + ([LVP] if args.lavapipe or args.display else []):
         if not icd.is_file():
             parser.error(f"missing {icd}")
@@ -614,6 +673,12 @@ def main():
         subprocess.run([*cc, HERE.parent / "microvm/sandbox-vm-gpu-probe.c", "-ldl",
                         "-o", tmp / "fence"], check=True)
         subprocess.run([*cc, HERE / "venus-readback.c", "-lvulkan", "-o", tmp / "readback"], check=True)
+        if args.d3d11:
+            game = tmp / "game"
+            game.mkdir()
+            subprocess.run([MINGW, "-O2", "-Wall", "-Wextra", HERE / "gvisor/d3d11.c",
+                            "-ld3d11", "-ld3dcompiler", "-o", game / "scene.exe"], check=True)
+            args.game = [game, "/game/scene.exe"]
         if args.dmabuf and args.lavapipe:
             subprocess.run([*cc, HERE / "gvisor/check-import.c", "-o", tmp / "import"], check=True)
         try:

@@ -250,6 +250,45 @@ For a comparison with synchronous Venus presentation, use the same
 immediately before `/usr/bin/supertuxkart` in the second command. The guest
 has its own environment.
 
+### Direct3D 11 under gVisor
+
+On x86-64 openSUSE Tumbleweed, add `wine`, `dxvk` and `mingw64-cross-gcc`
+to the dependencies above. The same patched runsc runs the Windows probe.
+
+```sh
+PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --xwayland --dxvk
+```
+
+The probe cross-compiles a Windows executable, starts Wine in gVisor and
+copies DXVK's 64-bit `dxgi.dll` and `d3d11.dll` into a temporary Wine prefix.
+The program compiles two shaders and presents 240 frames of a moving
+turquoise disk. The window closes automatically. A pass requires a clean
+exit and at least ten distinct disk positions in the private X11 window.
+Check the DXVK version and the `Found device: Virtio-GPU Venus` line for
+the expected GPU. For a test without a desktop or GPU, replace
+`--xwayland` with `--gamescope headless --lavapipe`.
+
+For a **trusted 64-bit Windows D3D11 game**, supply the executable as a
+path inside `/game`. This skips the cross-compiler. The read-only folder,
+five-minute timeout, optional `--audio` and `--check-frames` work as for
+native games. Quit from the game menu. Closing the outer Xwayland window
+can disconnect the game before it exits.
+
+```sh
+PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --xwayland --dxvk \
+    --game ~/Games/SomeGame /game/SomeGame.exe
+```
+
+The test uses system Wine with a fresh prefix on each run. It omits the
+32-bit Wine libraries because a 32-bit helper can hang during setup.
+Wine may warn about a missing `syswow64\rundll32.exe`. The 64-bit test
+can still run. Proton, 32-bit games and Direct3D 12 are outside this test.
+
+FIFO presentation can stall after the first frame. The Wine helper sets
+`dxgi.syncInterval = 0`, caps DXVK at 60 FPS and sets
+`VN_PERF=no_async_present`. These settings also apply to `--dxvk --game`.
+Use the frame count only to check rendering.
+
 ## Probes for the systemd backend
 
 [`systemd-backend/probes/`](../systemd-backend/probes/) holds standalone
