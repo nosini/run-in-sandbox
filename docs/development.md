@@ -117,7 +117,7 @@ The optional KVM microVM backend lives under `microvm/`:
 This standalone test runs a Vulkan client under rootless gVisor with systrap
 and no network. The render server and optional gamescope run in separate
 bubblewrap sandboxes with GPU access. The gVisor client has no GPU device
-nodes. The test runs bundled probes and vkcube separately from `sandbox-game`.
+nodes. The probes, vkcube and optional game run separately from `sandbox-game`.
 
 On x86-64 openSUSE the build needs Go 1.27.4 or newer, gcc, patch and Python 3.
 The test needs bubblewrap, vulkan-headers, vulkan-devel, libvulkan_virtio and
@@ -173,6 +173,41 @@ filesystem type and size, accepts shared non-executable mappings from
 offset zero, and provides no device ioctl forwarding. It assumes coherent
 memory. Checkpointing imported buffers is unsupported. Keep this build
 for tests with trusted programs.
+
+### A native Linux game under gVisor
+
+Use a **trusted x86-64 Linux game** with an X11 Vulkan renderer. Put
+`--game` last, followed by the host game folder and the command as it
+runs inside gVisor. This runs the game in place of the gamescope cube.
+The folder appears read-only at `/game`, the game's working directory.
+Arguments after the program go straight to it.
+
+```sh
+PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --gamescope \
+    --game ~/Games/SomeGame /game/SomeGame.x86_64
+```
+
+The client gets system binaries, libraries, fonts and X11 data. Its home
+is on a private tmpfs. There is no host audio or network. Quit within
+five minutes. All settings and saves disappear on exit. Games that write
+beside their executable may fail. OpenGL can fall back to software.
+
+For a repeatable Vulkan test with the openSUSE `supertuxkart` package,
+run a short automatically driven race.
+
+```sh
+PATH="$out:$PATH" virtual-gpu/gvisor-venus-check.py --dmabuf --gamescope \
+    --game /usr/share/supertuxkart /usr/bin/supertuxkart \
+    --render-driver=vulkan --screensize=800x600 --numkarts=2 \
+    --track=lighthouse --profile-time=5
+```
+
+Check for `Vulkan renderer: Virtio-GPU Venus` with the expected GPU,
+a moving race and a nonzero frame count. A pass alone means the program
+exited successfully. For keyboard control, replace `--profile-time=5`
+with `--race-now`. For the automated race on a machine without a GPU
+or desktop, use `--lavapipe --gamescope headless` in place of
+`--gamescope`.
 
 ## Probes for the systemd backend
 

@@ -6,7 +6,7 @@ bubblewrap, gcc, vulkan-headers, vulkan-devel, libvulkan_virtio and
 virglrenderer-test-server.
 --lavapipe needs libvulkan_lvp and access to /dev/udmabuf. --display also needs
 Xvfb, vkcube and libvulkan_lvp. --gamescope needs gamescope, Xwayland and
-vkcube. Only the bundled tests run here.
+vkcube (unless running a game). Use only trusted programs with this test build.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +23,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -157,22 +158,61 @@ def report_failure(logs, debug):
                 print(line[:500])
 
 
-def sandbox(tmp, label, command, env, mounts, dmabuf=False, debug=False, timeout=30):
+def run_client(command, tmp, timeout):
+    # A terminal opened with TIOCGPTPEER can return O_CLOEXEC in
+    # F_GETFL. The Sentry copies it into F_SETFL to enable nonblocking
+    # I/O and its seccomp filter kills it. These tests need no terminal.
+    # Stream game output as it arrives, including on long runs.
+    with subprocess.Popen(command, cwd=tmp,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as proc:
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                remaining = max(0, deadline - time.monotonic())
+                if not remaining or not select.select([proc.stdout], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired(proc.args, timeout)
+                data = proc.stdout.read1(65536)
+                if not data:
+                    break
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+            return proc.wait(timeout=max(0, deadline - time.monotonic()))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def sandbox(tmp, label, command, env, mounts, dmabuf=False, debug=False, timeout=30, game_dir=None):
     # runsc bwrap in release-20261226.0 loses --host-uds=open when it
     # re-execs runsc. Use the rootless OCI path with an empty root instead.
     paths = {"/usr/lib64": "/usr/lib64", "/lib64": "/lib64",
              "/usr/share/vulkan/icd.d": ICDS, **mounts}
-    executable = Path(command[0])
-    paths[command[0]] = tmp / executable.name if executable.parent == Path("/test") else executable
+    if game_dir is None:
+        executable = Path(command[0])
+        paths[command[0]] = tmp / executable.name if executable.parent == Path("/test") else executable
+    else:
+        # The supplied command is a guest path. Never resolve it as a
+        # host mount, even if a file with that name exists on the host.
+        paths["/game"] = game_dir
+        for path in ("/usr/bin", "/bin", "/usr/share/X11", "/usr/share/fonts", "/etc/fonts"):
+            if Path(path).is_dir():
+                paths[path] = path
     spec = {
         "ociVersion": "1.0.2",
         "root": {"path": "rootfs", "readonly": True},
         "process": {"args": command, "env": [f"{k}={v}" for k, v in env.items()],
-                    "cwd": "/", "noNewPrivileges": True, "user": {"uid": 0, "gid": 0}},
+                    "cwd": "/game" if game_dir else "/",
+                    "noNewPrivileges": True, "user": {"uid": 0, "gid": 0}},
         "mounts": [{"destination": dst, "type": "bind", "source": str(Path(src).resolve()),
                     "options": ["bind", "ro", "nosuid", "nodev"]} for dst, src in paths.items()],
         "linux": {"namespaces": [{"type": kind} for kind in ("mount", "pid", "ipc", "uts", "network")]},
     }
+    # The X11 mount under /tmp stops runsc from providing its usual
+    # writable /tmp on a read-only root. Mount it before the socket.
+    if game_dir is not None:
+        spec["mounts"].insert(0, {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs",
+                                  "options": ["mode=1777", "nosuid", "nodev"]})
     (tmp / "config.json").write_text(json.dumps(spec))
     logs = tmp / label
     logs.mkdir()
@@ -183,24 +223,13 @@ def sandbox(tmp, label, command, env, mounts, dmabuf=False, debug=False, timeout
     logging = [f"--debug-log={logs}/", f"--panic-log={logs}/panic.txt"]
     if debug:
         logging.append("--debug")
-    code = output = None
+    code = None
     try:
-        # A terminal opened with TIOCGPTPEER can return O_CLOEXEC in
-        # F_GETFL. The Sentry copies it into F_SETFL to enable nonblocking
-        # I/O and its seccomp filter kills it. These tests need no terminal.
-        result = subprocess.run([*runsc, *logging, "run", label], cwd=tmp, timeout=timeout,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT)
-        code, output = result.returncode, result.stdout
+        code = run_client([*runsc, *logging, "run", label], tmp, timeout)
         return code
-    except subprocess.TimeoutExpired as exc:
-        output = exc.stdout
-        raise
     finally:
         if any((tmp / "state").glob(f"{label}_*.state")):
             subprocess.run([*runsc, "delete", "--force", label], cwd=tmp, timeout=10)
-        if output:
-            print(output.decode(errors="replace"), end="", flush=True)
         if code != 0:
             report_failure(logs, debug)
 
@@ -286,7 +315,8 @@ def checks(tmp, args):
     venus_socket = tmp / "socket" / "venus"
     guest = dict(common, VTEST_SOCKET_NAME="/socket/venus")
 
-    def check(label, command, *, native=False, env=guest, mounts=None, dmabuf=args.dmabuf, timeout=30):
+    def check(label, command, *, native=False, env=guest, mounts=None, dmabuf=args.dmabuf,
+              timeout=30, game_dir=None):
         print(f"\n== {label}", flush=True)
         try:
             if native:
@@ -294,7 +324,7 @@ def checks(tmp, args):
                                       timeout=timeout).returncode
             else:
                 code = sandbox(tmp, label, command, env, mounts or {"/socket": venus_socket.parent},
-                               dmabuf=dmabuf, debug=args.debug, timeout=timeout)
+                               dmabuf=dmabuf, debug=args.debug, timeout=timeout, game_dir=game_dir)
         except subprocess.TimeoutExpired:
             code = "timeout"
         print(f"{label}: " + (f"FAIL ({code})" if code else "PASS"), flush=True)
@@ -347,13 +377,23 @@ def checks(tmp, args):
             with gamescope(tmp, args.gamescope, args.lavapipe) as (mounts, name):
                 mounts["/socket"] = venus_socket.parent
                 env = dict(guest, DISPLAY=name, MESA_VK_WSI_DEBUG="sw")
-                cube = ["/usr/bin/vkcube", "--wsi", "xcb", "--width", "800", "--height", "600"]
-                if args.gamescope == "headless":
-                    cube += ["--c", "60"]
+                if args.game:
+                    folder, *command = args.game
+                    env.update(PATH="/usr/bin:/bin", LANG="C.UTF-8", USER="player",
+                               SDL_VIDEODRIVER="x11", SDL_AUDIODRIVER="dummy", ALSOFT_DRIVERS="null")
+                    print("Trusted game test. /game is read-only. Quit within 5 minutes. "
+                          "Settings and saves are discarded.", flush=True)
+                    if check("gvisor-gamescope-game", command, mounts=mounts, env=env,
+                             timeout=300, game_dir=folder):
+                        print("Game exited successfully. Check the game's renderer for Virtio-GPU Venus.")
                 else:
-                    print("Focus the gamescope window. Space pauses or resumes the cube. "
-                          "Press Escape to finish within 2 minutes.", flush=True)
-                check("gvisor-gamescope-cube", cube, mounts=mounts, env=env, timeout=120)
+                    cube = ["/usr/bin/vkcube", "--wsi", "xcb", "--width", "800", "--height", "600"]
+                    if args.gamescope == "headless":
+                        cube += ["--c", "60"]
+                    else:
+                        print("Focus the gamescope window. Space pauses or resumes the cube. "
+                              "Press Escape to finish within 2 minutes.", flush=True)
+                    check("gvisor-gamescope-cube", cube, mounts=mounts, env=env, timeout=120)
     if failures:
         raise RuntimeError("Failed: " + ", ".join(failures))
 
@@ -365,10 +405,20 @@ def main():
     parser.add_argument("--lavapipe", action="store_true", help="use a software Vulkan server")
     parser.add_argument("--display", action="store_true", help="also try 60 frames on private Xvfb")
     parser.add_argument("--gamescope", nargs="?", const="wayland", choices=("wayland", "headless"),
-                        help="run an interactive Venus cube in nested gamescope (headless for 60 frames)")
+                        help="run the game or cube in nested gamescope (60 frames for the headless cube)")
     parser.add_argument("--dmabuf", action="store_true",
                         help="enable DMA-BUF import in a locally patched runsc")
+    parser.add_argument("--game", nargs=argparse.REMAINDER, metavar="ARG",
+                        help="run a trusted native game instead of the gamescope cube. "
+                             "Use --game DIR /game/PROGRAM [ARGS...] last")
     args = parser.parse_args()
+    if args.game is not None:
+        if not args.gamescope or len(args.game) < 2 or not all(args.game[:2]):
+            parser.error("use --gamescope --game DIR /game/PROGRAM [ARGS...]")
+        folder = Path(args.game[0]).resolve()
+        if not folder.is_dir() or Path.home().resolve().is_relative_to(folder):
+            parser.error("give a dedicated game folder")
+        args.game[0] = folder
     if os.getuid() == 0:
         parser.error("run as an ordinary user")
     tools = ["runsc", "cc", "bwrap", "virgl_test_server"]
@@ -382,7 +432,9 @@ def main():
         if args.gamescope == "wayland" and not (
                 os.environ.get("WAYLAND_DISPLAY") and os.environ.get("XDG_RUNTIME_DIR")):
             parser.error("--gamescope needs a Wayland session")
-        tools.extend(["gamescope", "Xwayland", "vkcube"])
+        tools.extend(["gamescope", "Xwayland"])
+        if not args.game:
+            tools.append("vkcube")
     for tool in tools:
         if not shutil.which(tool):
             parser.error(f"{tool} missing from PATH")
