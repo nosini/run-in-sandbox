@@ -6709,13 +6709,23 @@ if [ "${#UID_WRAP[@]}" -gt 0 ]; then
     [ -z "${PATH:-}" ] || UID_ENV+=( "PATH=$PATH" )
     [ -z "${XDG_RUNTIME_DIR:-}" ] || UID_ENV+=( "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" )
 fi
+# bwrap's --die-with-parent takes whichever parent it has for the one to stay
+# with. Should this shell be gone before bwrap runs -- killed while systemd-run
+# was still making the scope -- nothing starts: the kernel's signal is set
+# first, and then the parent looked at. sandbox-uid and the render server's
+# wrapper see to it themselves.
+PARENT_WRAP=()
+if [ "${#UID_WRAP[@]}" = 0 ] && [ "$VENUS" = 0 ]; then
+    ! command -v setpriv >/dev/null || PARENT_WRAP=( setpriv --pdeathsig KILL )
+    PARENT_WRAP+=( /bin/sh -c '[ "$PPID" = "$0" ] || exit 1; exec "$@"' "$$" )
+fi
 # In two-domain launches (OUTER_DISPLAY=1), user --env variables are applied in
 # INNER_DISPLAY_ENV after gamescope/satellite so per-game loader/layer/WSI
 # settings never reach the outer display domain (which holds direct GPU and
 # host Wayland access).
 BWRAP_ENV_ARGS=()
 [ "$OUTER_DISPLAY" = 1 ] || BWRAP_ENV_ARGS=( "${ENV_ARGS[@]}" )
-BWRAP=( "${SCOPE[@]}" ${VENUS_LAUNCH[@]+"${VENUS_LAUNCH[@]}"} env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwrap)"
+BWRAP=( "${SCOPE[@]}" ${VENUS_LAUNCH[@]+"${VENUS_LAUNCH[@]}"} "${PARENT_WRAP[@]}" env -i "${UID_ENV[@]}" "${UID_WRAP[@]}" "$(command -v bwrap)"
     --unshare-all --unshare-user --disable-userns --seccomp 9
     --die-with-parent --new-session
     "${BASE_ENV[@]}"
