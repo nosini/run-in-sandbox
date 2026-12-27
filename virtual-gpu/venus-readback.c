@@ -22,6 +22,15 @@ static VkDeviceMemory allocate(VkPhysicalDevice gpu, VkDevice dev,
         if (!(req.memoryTypeBits & (1u << i)) ||
             (props.memoryTypes[i].propertyFlags & flags) != flags)
             continue;
+#ifdef TIMING
+        if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+            VkMemoryPropertyFlags actual = props.memoryTypes[i].propertyFlags;
+            printf("Readback type %u heap %u flags %#x host-cached=%s device-local=%s\n",
+                   i, props.memoryTypes[i].heapIndex, actual,
+                   actual & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? "yes" : "no",
+                   actual & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? "yes" : "no");
+        }
+#endif
         VkMemoryAllocateInfo info = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize = req.size, .memoryTypeIndex = i,
@@ -141,8 +150,12 @@ int main(void)
     CHECK(vkCreateBuffer(dev, &bci, NULL, &buffer));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(dev, buffer, &req);
-    VkDeviceMemory dst = allocate(gpu, dev, req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+#ifdef REQUIRE_CACHED
+    flags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+#endif
+    VkDeviceMemory dst = allocate(gpu, dev, req, flags);
     CHECK(vkBindBufferMemory(dev, buffer, dst, 0));
     void *mapped;
     puts("Mapping readback buffer");

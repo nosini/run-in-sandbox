@@ -216,8 +216,12 @@ this in a Wayland session. The probe needs no game files.
 PATH="$out:$PATH" virtual-gpu/stk-benchmark.py --probe --sizes 800x600 1280x720 1920x1080
 ```
 
-Each size runs under bwrap and then gVisor. Add `--lavapipe` for the
-software server. The first two measurements time a Vulkan image clear
+Each size runs under bwrap and then gVisor. Add `--lavapipe` for the software server.
+With `--probe --cached`, the allocation must also be host-cached. Both
+variants print the selected readback type, heap and flags. Compare these
+before attributing a timing difference to caching.
+
+The first two measurements time a Vulkan image clear
 and fence wait, then include a full copy to a host-visible buffer.
 These exercise submission and transfer without drawing a game scene.
 The copy tests reuse the same buffers and can benefit from CPU caches.

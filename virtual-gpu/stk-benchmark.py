@@ -113,10 +113,13 @@ def metrics(samples):
             1000 * times[math.ceil(count * .99) - 1], 1000 * times[-1])
 
 
-def probes(out, sizes, software):
+def probes(out, sizes, software, cached):
     binary = out / "timing"
     source = Path(__file__).with_name("venus-readback.c")
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-DTIMING", source,
+    defines = ["-DTIMING"]
+    if cached:
+        defines.append("-DREQUIRE_CACHED")
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", *defines, source,
                     "-lvulkan", "-lxcb", "-o", binary], check=True)
     failed = False
     for size in sizes:
@@ -140,10 +143,13 @@ def main():
     parser.add_argument("--lavapipe", action="store_true", help="software smoke test, excludes microVM")
     parser.add_argument("--heavy", action="store_true", help="1920x1080 with 16 karts and higher detail")
     parser.add_argument("--seconds", type=int, default=10, choices=range(5, 31), metavar="5-30")
+    parser.add_argument("--cached", action="store_true", help="require host-cached readback memory in --probe")
     parser.add_argument("--probe", action="store_true", help="time offscreen clears, memory copies and X11 uploads")
     parser.add_argument("--sizes", nargs="+", choices=SIZES,
                         help="vary resolution only, keeping the selected race preset")
     args = parser.parse_args()
+    if args.cached and not args.probe:
+        parser.error("--cached requires --probe")
     modes = list(dict.fromkeys(args.modes))
     if args.lavapipe and "microvm" in modes:
         modes.remove("microvm")
@@ -155,7 +161,7 @@ def main():
     print(f"Results in {out}", flush=True)
     sizes = list(dict.fromkeys(args.sizes or ["1920x1080" if args.heavy else "800x600"]))
     if args.probe:
-        return probes(out, sizes, args.lavapipe)
+        return probes(out, sizes, args.lavapipe, args.cached)
     failed = False
     summary = []
     for size in sizes:
